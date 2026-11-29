@@ -500,9 +500,25 @@ async fn v0535_mid_session_non_resume_annotates_tool_result_and_injects_fresh_co
         .unwrap();
 
     let snap = snaps.lock().unwrap()[0].clone();
+    let extract_tool_results = |m: &Message| -> String {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let tool_txt = snap
         .iter()
         .filter(|m| m.role == Role::Tool)
+        .map(extract_tool_results)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let asst_txt = snap
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
@@ -517,9 +533,14 @@ async fn v0535_mid_session_non_resume_annotates_tool_result_and_injects_fresh_co
         "ToolResult lama di snapshot non-resume wajib diberi prefiks [ISI BASI]: {tool_txt}"
     );
     assert!(
+        asst_txt.contains("[ISI BASI") && asst_txt.contains("PENDING-001"),
+        "pesan asisten lama di snapshot non-resume wajib diberi prefiks [ISI BASI]: {asst_txt}"
+    );
+    assert!(
         sys_txt.contains("Isi terbaru `status.txt` per ") && sys_txt.contains("DONE-999"),
         "snapshot non-resume wajib memuat isi terbaru status.txt: {sys_txt}"
     );
     // Riwayat asli di `msgs` tetap bersih untuk audit!
-    assert_eq!(msgs[3].plain_text(), "PENDING-001");
+    assert_eq!(extract_tool_results(&msgs[3]), "PENDING-001");
+    assert_eq!(msgs[4].plain_text(), "Status masih PENDING-001.");
 }
