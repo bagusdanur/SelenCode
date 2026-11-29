@@ -153,6 +153,20 @@ pub async fn run_turn_counted(
     .await
 }
 
+/// Penanda info/log untuk retry otomatis satu kali saat model mengembalikan langkah kosong (v0.5.34).
+pub const EMPTY_REPLY_RETRY_NOTE_PREFIX: &str = "✦ Respons model kosong";
+
+/// Batas keras retry otomatis untuk langkah model kosong nol-konten (tepat 1 kali, v0.5.34).
+pub const MAX_EMPTY_REPLY_RETRIES: usize = 1;
+
+/// Deteksi penyelesaian kosong murni nol-konten (tanpa teks, tanpa panggilan tool, dan bukan
+/// generasi terpotong `finish_reason=length`/`max_tokens`) yang layak dicoba ulang 1 kali (v0.5.34).
+pub fn is_empty_zero_content_reply(reply: &crate::providers::AssistantReply) -> bool {
+    reply.tool_calls.is_empty()
+        && reply.text.trim().is_empty()
+        && !is_output_length_truncated(reply.finish_reason.as_deref())
+}
+
 /// Catatan terlihat yang direkam di transkrip & log sesi saat pengguna menonaktifkan gerbang skill
 /// secara eksplisit pada giliran berjalan (Perbaikan 1 v0.5.13).
 pub const SKILL_GATE_SKIPPED_NOTE: &str = "[gerbang-skill] dilewati: instruksi pengguna";
@@ -1421,11 +1435,13 @@ async fn run_turn_inner(
                 }
             }
         }
-        // v0.5.17 Masalah 1 (desain internal SelenCode): loop pemulihan panggilan API di dalam giliran agar
-        // stream macet (>90s/180s), koneksi putus tengah jalan, 429/5xx sementara, atau 413 overflow
-        // TIDAK langsung membunuh giliran kerja pengguna!
+        // v0.5.17 Masalah 1 + v0.5.34: loop pemulihan panggilan API di dalam langkah yang sama agar
+        // stream macet (>90s/180s), koneksi putus tengah jalan, 429/5xx sementara, 413 overflow,
+        // atau penyelesaian model kosong nol-konten (maks tepat 1x retry) pulih tanpa mengulang
+        // langkah sebelumnya maupun mencemari riwayat percakapan!
         let mut api_retry_count: usize = 0;
         let mut overflow_compactions: usize = 0;
+        let mut empty_reply_retries: usize = 0;
         let (reply, breakdown) = loop {
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
@@ -1475,7 +1491,7 @@ async fn run_turn_inner(
             }
             // Tahap 0 — Instrumentasi rincian estimasi token per komponen dari snapshot AKTUAL yang dikirim!
             let breakdown = analyze_token_breakdown(&snapshot, &tools, registry.names().len());
-            if api_retry_count == 0 && overflow_compactions == 0 {
+            if api_retry_count == 0 && overflow_compactions == 0 && empty_reply_retries == 0 {
                 if let Some(tx) = &ui {
                     let est = breakdown.total_tokens();
                     let pct = calc_context_pct(est, ctx.context_limit_tokens);
@@ -1528,6 +1544,72 @@ async fn run_turn_inner(
             match call_res {
                 Ok(r) => {
                     consecutive_stale_streams = 0;
+                    // v0.5.34: Retry otomatis TEPAT SATU KALI untuk langkah model kosong nol-konten
+                    // (tanpa teks, tanpa tool call, dan bukan terpotong `finish_reason=length`/`max_tokens`).
+                    // Percobaan ke-1 tetap dihitung secara jujur pada `usage` & `call_token_metrics`,
+                    // dicatat pada jejak `UiEvent::Info`/stderr & `audit.jsonl`, lalu langkah yang sama
+                    // diulang 1x dengan konteks identik tanpa menambah pesan palsu ke riwayat.
+                    if is_empty_zero_content_reply(&r)
+                        && empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
+                    {
+                        empty_reply_retries += 1;
+                        let (served_opt, was_fb, _) = ctx
+                            .router_telemetry
+                            .as_ref()
+                            .and_then(|t| t.lock().ok().map(|mut g| g.take_last_call_info()))
+                            .unwrap_or((None, false, None));
+                        let empty_model = served_opt
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| provider.model_name());
+                        let empty_kind = if was_fb { "fallback" } else { "main" };
+                        persist_usage_kind(ctx, empty_model, r.usage, empty_kind);
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let (act_in, act_out) = r
+                                .usage
+                                .map(|u| (u.input_tokens, u.output_tokens))
+                                .unwrap_or((0, 0));
+                            let _ = store.record_call_token_metric(&crate::store::CallTokenMetric {
+                                session_id: sid.clone(),
+                                model: empty_model.to_string(),
+                                est_system_tokens: breakdown.system_tokens,
+                                est_tools_tokens: breakdown.tools_tokens,
+                                est_history_tokens: breakdown.conversation_tokens,
+                                est_tool_results_tokens: breakdown.tool_results_tokens,
+                                actual_input_tokens: act_in,
+                                actual_output_tokens: act_out,
+                                active_tools_count: breakdown.active_tools,
+                                pruned_count: pruned_now,
+                                deduped_count: last_step_deduped,
+                            });
+                        }
+                        if let Some(u) = r.usage {
+                            turn_usage.input_tokens += u.input_tokens;
+                            turn_usage.output_tokens += u.output_tokens;
+                            turn_usage.cache_read_tokens += u.cache_read_tokens;
+                            turn_usage.cache_write_tokens += u.cache_write_tokens;
+                            have_usage = true;
+                        }
+                        ctx.sandbox.record_audit(
+                            "empty_reply_retry",
+                            &format!("session={sid_for_archive} step={}", step + 1),
+                            true,
+                            &format!(
+                                "attempt={empty_reply_retries}/{MAX_EMPTY_REPLY_RETRIES} model={empty_model}"
+                            ),
+                        );
+                        let note = format!(
+                            "{EMPTY_REPLY_RETRY_NOTE_PREFIX} (langkah {}) — mencoba ulang otomatis ({empty_reply_retries}/{MAX_EMPTY_REPLY_RETRIES})…",
+                            step + 1
+                        );
+                        match &ui {
+                            Some(tx) => {
+                                let _ = tx.send(UiEvent::Info(note)).await;
+                            }
+                            None => eprintln!("[selen] {note}"),
+                        }
+                        continue;
+                    }
                     break (r, breakdown);
                 }
                 Err(err) => {

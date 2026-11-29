@@ -2196,6 +2196,9 @@ async fn handle_telegram_chat_message(
                         UiEvent::Info(info) if info.contains("Selena improvement") => {
                             notes.push(info);
                         }
+                        UiEvent::Info(info) if info.starts_with("✦ Respons model kosong") => {
+                            eprintln!("[telegram] chat={chat_id} {info}");
+                        }
                         _ => {}
                     }
                     if changed {
