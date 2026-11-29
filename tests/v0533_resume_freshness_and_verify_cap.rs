@@ -179,7 +179,8 @@ async fn m1_dynamic_snapshot_signals_modified_and_deleted_but_not_unchanged() {
 
     // Panggilan 0: snapshot dinamis WAJIB menyebut `kata.txt` (berubah) & `hapus.txt` (terhapus),
     // dan TIDAK boleh menyebut `tetap.txt` (tidak berubah)!
-    let sys0 = &seen_sys.lock().unwrap()[0];
+    let all_sys = seen_sys.lock().unwrap().clone();
+    let sys0 = &all_sys[0];
     assert!(
         sys0.contains("--- Perubahan Berkas Sejak Terakhir Dibaca ---"),
         "snapshot dinamis wajib memuat bagian perubahan berkas: {sys0}"
@@ -201,7 +202,7 @@ async fn m1_dynamic_snapshot_signals_modified_and_deleted_but_not_unchanged() {
     );
 
     // Pada langkah 1 sesudah `kata.txt` dibaca ulang segar, `kata.txt` tidak lagi ditandai berubah!
-    let sys1 = &seen_sys.lock().unwrap()[1];
+    let sys1 = &all_sys[1];
     assert!(
         !sys1.contains("Berkas berubah sejak terakhir dibaca di sesi ini: `kata.txt`"),
         "sesudah dibaca ulang segar, kata.txt tidak boleh lagi ditandai basi di langkah berikutnya: {sys1}"
