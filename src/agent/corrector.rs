@@ -625,10 +625,14 @@ pub fn is_vendor_or_dependency_path(path: &str) -> bool {
 /// pada keluaran perintah shell yang gagal, lalu berikan panduan pemulihan ringkas ke berkas config
 /// sumber agar agen tidak berputar puluhan langkah di `node_modules/` (Masalah 2 v0.5.20).
 pub fn detect_tooling_config_error_hint(cmd: &str, output: &str) -> Option<&'static str> {
+    // Masalah 2 (v0.5.33): hanya picu panduan pemulihan bila ada exit code bukan-nol TERCATAT!
+    // Jangan pernah memicu pada `exit code: 0` atau saat exit code tidak tercatat (`None`).
     let ec = parse_exit_code(output);
-    if ec == Some(0) || output.starts_with("exit code: 0") {
-        return None;
+    match ec {
+        Some(c) if c != 0 => {}
+        _ => return None,
     }
+    let clean_out = strip_harness_annotations(output);
     let cmd_low = cmd.to_ascii_lowercase();
     let is_tooling_cmd = cmd_low.contains("check")
         || cmd_low.contains("tsc")
@@ -641,7 +645,7 @@ pub fn detect_tooling_config_error_hint(cmd: &str, output: &str) -> Option<&'sta
     if !is_tooling_cmd {
         return None;
     }
-    let out_low = output.to_ascii_lowercase();
+    let out_low = clean_out.to_ascii_lowercase();
     let has_config_err = out_low.contains("tsconfig")
         || out_low.contains("svelte-check")
         || out_low.contains(".svelte-kit/")
@@ -1294,17 +1298,83 @@ pub fn is_same_or_broader_verify_cmd(established: &str, candidate: &str) -> bool
     })
 }
 
-fn parse_exit_code(output: &str) -> Option<i32> {
-    let first = output.lines().next()?.trim();
-    let rest = first.strip_prefix("exit code:")?;
-    rest.split_whitespace().next()?.parse::<i32>().ok()
+/// Apakah satu baris merupakan teks panduan / catatan sistem yang dibangkitkan harness
+/// (BUKAN keluaran stdout/stderr asli dari perintah)? (Masalah 2 v0.5.33)
+pub fn is_harness_annotation_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("[PEMULIHAN PERKAKAS]")
+        || t.starts_with("[PANDUAN PERKAKAS")
+        || t.starts_with("[PANDUAN PATCH]")
+        || t.starts_with("[Self-Correction")
+        || t.starts_with("[PERINGATAN PENGULANGAN")
+        || t.starts_with("[Gerbang Skill Harness]")
+        || t.starts_with("[Spillover ")
+        || t.starts_with("(Catatan: bagian tengah tidak ditampilkan")
+        || t.starts_with("[Status Verifikasi Akhir")
+        || t.starts_with("[Dedup:")
+}
+
+/// Bersihkan teks keluaran perintah dari seluruh catatan panduan / pembungkus harness
+/// agar cap verifikasi HANYA mengutip stdout/stderr asli dari perintah (Masalah 2 v0.5.33).
+pub fn strip_harness_annotations(output: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        if is_harness_annotation_line(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
+/// Apakah berkas merupakan manifest / konfigurasi proyek yang bila diubah di tengah sesi
+/// dapat mengubah perintah verifikasi yang berlaku? (Masalah 2 v0.5.33)
+fn is_project_config_file(rel: &str) -> bool {
+    let fname = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "package.json"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "go.mod"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "makefile"
+    ) || fname.starts_with("vite.config.")
+        || fname.starts_with("svelte.config.")
+        || fname.starts_with("vitest.config.")
+        || fname.starts_with("jest.config.")
+        || fname.starts_with("next.config.")
+}
+
+pub fn parse_exit_code(output: &str) -> Option<i32> {
+    let mut lines = output.lines();
+    let first = lines.next()?.trim();
+    if let Some(rest) = first.strip_prefix("exit code:") {
+        return rest.split_whitespace().next()?.parse::<i32>().ok();
+    }
+    // Bila keluaran sempat dibungkus header `[Spillover ...]`, periksa hingga 4 baris berikutnya
+    // untuk menemukan baris `exit code: <angka>` asli dari `run_shell` (tidak pernah menerima `?`).
+    if first.starts_with("[Spillover ") {
+        for line in lines.take(4) {
+            if let Some(rest) = line.trim().strip_prefix("exit code:") {
+                return rest.split_whitespace().next()?.parse::<i32>().ok();
+            }
+        }
+    }
+    None
 }
 
 fn extract_verify_key_line(output: &str) -> String {
-    let lines: Vec<&str> = output
+    let clean_out = strip_harness_annotations(output);
+    let lines: Vec<&str> = clean_out
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("exit code:"))
+        .filter(|l| !l.is_empty() && !l.starts_with("exit code:") && !is_harness_annotation_line(l))
         .collect();
     if lines.is_empty() {
         return "(tanpa keluaran teks)".to_string();
@@ -1318,6 +1388,7 @@ fn extract_verify_key_line(output: &str) -> String {
             || low.contains("lulus")
             || low.contains("gagal")
             || low.contains("ok")
+            || low.contains("built in")
             || low.contains("test result:")
     });
     let chosen = interesting.copied().unwrap_or_else(|| *lines.last().unwrap());
@@ -1352,7 +1423,8 @@ fn is_code_file(rel: &str) -> bool {
 }
 
 fn cap_raw_verify_output(output: &str, max_chars: usize) -> String {
-    let trimmed = output.trim();
+    let cleaned = strip_harness_annotations(output);
+    let trimmed = cleaned.trim();
     let count = trimmed.chars().count();
     if count <= max_chars {
         return trimmed.to_string();
@@ -1367,10 +1439,10 @@ fn cap_raw_verify_output(output: &str, max_chars: usize) -> String {
     format!("{head}\n… [dipotong tengah agar fokus ke error akhir] …\n{tail}")
 }
 
-/// Pelacak verifikasi deterministik dalam satu giliran eksekusi agent (v0.5.24).
-/// Melacak berkas diubah, berkas tes, perintah verifikasi mapan, exit code, & status lulus/gagal/basi
-/// untuk mencetak baris status penutup faktual — TANPA pernah memicu putaran refleksi model tambahan
-/// di dalam giliran (peran tinjauan pasca-tugas kini dipegang sepenuhnya oleh Selena improvement di latar).
+/// Pelacak verifikasi deterministik dalam satu giliran eksekusi agent (v0.5.24 + v0.5.33).
+/// Melacak berkas diubah, berkas tes, perintah verifikasi mapan, exit code tercatat, waktu, &
+/// status lulus/gagal/belum-terverifikasi untuk mencetak baris status penutup faktual — TANPA
+/// pernah memicu putaran refleksi model tambahan dan TANPA pernah mengutip teks harness sebagai error.
 #[derive(Debug, Default)]
 pub struct VerificationTracker {
     pub edited_files: Vec<String>,
@@ -1381,18 +1453,25 @@ pub struct VerificationTracker {
     pub edited_code_file: bool,
     pub verified_after_last_edit: bool,
     pub last_verify_passed: Option<bool>,
-    /// True bila minimal satu perintah verifikasi nyata pernah dijalankan pada giliran ini.
+    /// True bila minimal satu perintah verifikasi nyata dengan exit code tercatat pernah dijalankan pada giliran ini.
     pub has_verification_run: bool,
     /// Perintah verifikasi mapan untuk giliran ini (`run_shell` / `verify_project`).
     pub last_verify_cmd: Option<String>,
     /// Nomor langkah (1-based) saat perintah verifikasi mapan terakhir dijalankan.
     pub last_verify_step: Option<usize>,
-    /// Exit code terakhir dari perintah verifikasi mapan (bila dari `run_shell`).
+    /// Cap waktu UTC RFC3339 eksekusi verifikasi terakhir yang tercatat (Masalah 2 v0.5.33).
+    pub last_verify_recorded_at: Option<String>,
+    /// Exit code terakhir dari perintah verifikasi mapan (wajib tercatat agar boleh dicap LULUS/GAGAL).
     pub last_verify_exit_code: Option<i32>,
-    /// Baris hasil kunci dari larian terakhir perintah verifikasi mapan.
+    /// Baris hasil kunci asli stdout/stderr (bebas teks harness) dari larian terakhir perintah verifikasi mapan.
     pub last_verify_key_line: Option<String>,
-    /// Keluaran mentah kegagalan verifikasi terakhir untuk ringkasan status jujur penutup.
+    /// Keluaran mentah stdout/stderr kegagalan verifikasi terakhir (bebas teks harness).
     pub last_verify_output: Option<String>,
+    /// True bila kegagalan tercatat berasal dari status HTTP 4xx/5xx pada `curl`/`wget` localhost.
+    last_verify_local_http_failed: bool,
+    /// True bila berkas konfigurasi proyek (`package.json`, `tsconfig.json`, `Cargo.toml`, dll.)
+    /// diedit sejak verifikasi terakhir sehingga perintah verifikasi baru dari proyek dapat mengganti yang basi.
+    project_config_edited_since_verify: bool,
     pub checkpoint_id: Option<usize>,
     /// True bila minimal satu perintah verifikasi nyata pernah LULUS penuh pada giliran ini.
     pub has_passed_green_verify: bool,
@@ -1442,6 +1521,9 @@ impl VerificationTracker {
                         && !self.edited_test_files.iter().any(|p| p == path)
                     {
                         self.edited_test_files.push(path.to_string());
+                    }
+                    if is_project_config_file(path) {
+                        self.project_config_edited_since_verify = true;
                     }
                 }
                 // Ada edit baru -> verifikasi lama tidak lagi berlaku sesudah edit terakhir,
@@ -1504,10 +1586,15 @@ impl VerificationTracker {
                 self.has_verification_run = true;
                 self.verified_after_last_edit = true;
                 self.last_verify_step = (step_1based > 0).then_some(step_1based);
+                self.last_verify_recorded_at = Some(
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                );
                 let no_tests = output.contains("TIDAK ADA TEST") || output.contains("NO_TESTS");
                 let timed_out = output.contains("TIMEOUT");
                 let ok = !is_error && !no_tests && !timed_out && output.contains("LULUS");
                 self.last_verify_exit_code = Some(if ok { 0 } else { 1 });
+                self.last_verify_local_http_failed = false;
+                self.project_config_edited_since_verify = false;
                 self.last_verify_key_line = Some(extract_verify_key_line(output));
                 self.last_verify_passed = Some(ok);
                 if ok {
@@ -1591,6 +1678,11 @@ impl VerificationTracker {
                 let should_update = match self.last_verify_cmd.as_deref() {
                     None => is_verification_shell_cmd(args),
                     Some(_) if established_is_stale_non_verify => is_verification_shell_cmd(args),
+                    // Masalah 2 (v0.5.33): bila konfigurasi proyek berubah di tengah sesi, perintah
+                    // verifikasi sah yang baru dilacak dari eksekusi pertamanya yang tercatat.
+                    Some(_) if self.project_config_edited_since_verify && has_real_verify_runner => {
+                        true
+                    }
                     Some(est) if self.last_verify_passed == Some(false) => {
                         is_same_or_broader_verify_cmd(est, &cmd)
                     }
@@ -1601,16 +1693,25 @@ impl VerificationTracker {
                     }
                 };
                 if should_update {
-                    let ec = parse_exit_code(output);
+                    // Masalah 2 (v0.5.33): Tanpa exit code tercatat (mis. ditolak user, timeout `?`,
+                    // galat pra-eksekusi sandbox, atau catatan bukan keluaran shell), JANGAN pernah
+                    // mencatat GAGAL maupun menimpa keberhasilan LULUS yang sudah tercatat!
+                    if is_error || output.starts_with("Ditolak user") {
+                        return;
+                    }
+                    let Some(ec) = parse_exit_code(output) else {
+                        return;
+                    };
+                    let clean_output = strip_harness_annotations(output);
                     let is_local_http = split_compound_shell_commands(&cmd)
                         .into_iter()
                         .any(is_local_http_verification_cmd);
-                    let http_ok = !is_local_http || !local_http_output_indicates_error(output);
-                    let ok = !is_error
-                        && (ec == Some(0) || output.starts_with("exit code: 0"))
-                        && http_ok;
+                    let http_ok =
+                        !is_local_http || !local_http_output_indicates_error(&clean_output);
+                    let ok = ec == 0 && http_ok;
                     if self.last_verify_cmd.is_none()
                         || established_is_stale_non_verify
+                        || self.project_config_edited_since_verify
                         || !ok
                         || has_real_verify_runner
                     {
@@ -1619,8 +1720,13 @@ impl VerificationTracker {
                     self.has_verification_run = true;
                     self.verified_after_last_edit = true;
                     self.last_verify_step = (step_1based > 0).then_some(step_1based);
-                    self.last_verify_exit_code = ec;
-                    self.last_verify_key_line = Some(extract_verify_key_line(output));
+                    self.last_verify_recorded_at = Some(
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    );
+                    self.last_verify_exit_code = Some(ec);
+                    self.last_verify_local_http_failed = is_local_http && !http_ok;
+                    self.project_config_edited_since_verify = false;
+                    self.last_verify_key_line = Some(extract_verify_key_line(&clean_output));
                     self.last_verify_passed = Some(ok);
                     if ok {
                         self.has_passed_green_verify = true;
@@ -1629,7 +1735,7 @@ impl VerificationTracker {
                     self.last_verify_output = if ok {
                         None
                     } else {
-                        Some(cap_raw_verify_output(output, 4_000))
+                        Some(cap_raw_verify_output(&clean_output, 4_000))
                     };
                 }
             }
@@ -1637,9 +1743,12 @@ impl VerificationTracker {
         }
     }
 
-    /// Catatan status jujur deterministik (v0.5.24 — tanpa putaran refleksi tambahan):
-    /// bila verifikasi terakhir masih GAGAL atau basi sesudah edit terakhir, kembalikan blok status
-    /// jujur untuk ditempel pada ringkasan penutup agar tidak pernah menyamar sebagai sukses.
+    /// Catatan status jujur deterministik (v0.5.24 + v0.5.33):
+    /// - Cap `[Status Verifikasi Akhir — GAGAL]` HANYA boleh lahir dari eksekusi verifikasi
+    ///   tercatat dengan exit code bukan-nol (atau HTTP 4xx/5xx pada probe localhost) dan
+    ///   HANYA mengutip ekor stdout/stderr asli perintah (bebas teks panduan harness).
+    /// - Tanpa exit code tercatat atau bila verifikasi terakhir sebenarnya LULUS lalu ada edit baru
+    ///   (basi): cap berbunyi `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]`, tidak pernah GAGAL.
     pub fn honest_unverified_closing_note(&self, final_reply: &str) -> Option<String> {
         let has_mutation = self.edited_code_file || !self.edited_files.is_empty();
         if !has_mutation || !self.has_verification_run {
@@ -1655,28 +1764,47 @@ impl VerificationTracker {
             .last_verify_cmd
             .as_deref()
             .unwrap_or("verifikasi terakhir");
+        let confirmed_recorded_failure = self.last_verify_passed == Some(false)
+            && match self.last_verify_exit_code {
+                Some(c) if c != 0 => true,
+                Some(0) => self.last_verify_local_http_failed,
+                _ => false,
+            };
+
+        if !confirmed_recorded_failure {
+            // Tidak ada kegagalan ber-exit-code tercatat (mis. lulus sebelumnya tetapi ada edit baru,
+            // atau exit code tidak tercatat) -> status jujur adalah BELUM TERVERIFIKASI, BUKAN GAGAL.
+            return Some(format!(
+                "\n\n[Status Verifikasi Akhir — BELUM TERVERIFIKASI] Perintah `{cmd}` belum dijalankan ulang setelah edit terakhir."
+            ));
+        }
+
+        let ec = self.last_verify_exit_code.unwrap_or(1);
         let status_desc = if !self.verified_after_last_edit {
-            match self.last_verify_passed {
-                Some(false) => "masih GAGAL dan belum dijalankan ulang setelah edit terakhir",
-                _ => "belum dijalankan ulang setelah edit terakhir",
-            }
+            "masih GAGAL dan belum dijalankan ulang setelah edit terakhir"
         } else {
             "masih GAGAL"
         };
         let snippet = self
             .last_verify_output
             .as_deref()
-            .and_then(|out| {
-                out.lines()
+            .map(strip_harness_annotations)
+            .and_then(|clean| {
+                clean
+                    .lines()
                     .rev()
                     .map(str::trim)
-                    .find(|l| !l.is_empty())
+                    .find(|l| {
+                        !l.is_empty()
+                            && !l.starts_with("exit code:")
+                            && !is_harness_annotation_line(l)
+                    })
                     .map(|l| l.chars().take(160).collect::<String>())
             })
             .map(|s| format!(" Ringkasan error terakhir: {s}"))
             .unwrap_or_default();
         Some(format!(
-            "\n\n[Status Verifikasi Akhir — GAGAL] Perintah `{cmd}` {status_desc}.{snippet}"
+            "\n\n[Status Verifikasi Akhir — GAGAL] Perintah `{cmd}` (exit code {ec}) {status_desc}.{snippet}"
         ))
     }
 
@@ -1703,44 +1831,57 @@ impl VerificationTracker {
     }
 
     /// Baris ringkasan verifikasi spesifik yang dikutip langsung dari keadaan tercatat loop
-    /// (Perbaikan 3 #2 v0.5.15: perintah mapan + exit code + baris hasil kunci, atau `belum diverifikasi`).
+    /// (Perbaikan 3 #2 v0.5.15 + Masalah 2 v0.5.33):
+    /// - HANYA mencetak LULUS / GAGAL bila ada eksekusi tercatat dengan `last_verify_exit_code = Some(c)`.
+    /// - Tanpa exit code tercatat → selalu `belum terverifikasi` / `belum diverifikasi`, TIDAK PERNAH `GAGAL`.
+    /// - Baris kunci dibersihkan dari seluruh catatan harness.
     pub fn closing_verification_summary_line(&self, turn_requests_edit: bool) -> Option<String> {
         let has_mutation = self.edited_code_file || !self.edited_files.is_empty();
         if !has_mutation {
             return None;
         }
         if self.has_verification_run {
-            let cmd = self
-                .last_verify_cmd
-                .as_deref()
-                .unwrap_or("verifikasi");
-            let ec_str = self
-                .last_verify_exit_code
-                .map(|c| format!("exit code {c}"))
-                .unwrap_or_else(|| "exit code tidak tercatat".to_string());
-            let status = if !self.verified_after_last_edit {
-                match self.last_verify_passed {
-                    Some(false) => "GAGAL / BASI: belum dijalankan ulang sesudah edit terakhir",
-                    Some(true) => "BASI: belum dijalankan ulang sesudah edit terakhir",
-                    None => "BASI",
-                }
-            } else if self.last_verify_passed == Some(true) {
-                "LULUS"
-            } else {
-                "GAGAL"
-            };
-            let key_line = self
-                .last_verify_key_line
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("(tanpa keluaran teks)");
-            return Some(format!(
-                "Verifikasi: `{cmd}` — {ec_str} ({status}) — {key_line}"
-            ));
+            if let Some(ec) = self.last_verify_exit_code {
+                let cmd = self
+                    .last_verify_cmd
+                    .as_deref()
+                    .unwrap_or("verifikasi");
+                let ec_str = format!("exit code {ec}");
+                let confirmed_fail = self.last_verify_passed == Some(false)
+                    && (ec != 0 || self.last_verify_local_http_failed);
+                let status = if !self.verified_after_last_edit {
+                    if confirmed_fail {
+                        "GAGAL / BASI: belum dijalankan ulang sesudah edit terakhir"
+                    } else if self.last_verify_passed == Some(true) {
+                        "BASI: belum dijalankan ulang sesudah edit terakhir"
+                    } else {
+                        "belum terverifikasi"
+                    }
+                } else if self.last_verify_passed == Some(true) && ec == 0 {
+                    "LULUS"
+                } else if confirmed_fail {
+                    "GAGAL"
+                } else {
+                    "belum terverifikasi"
+                };
+                let key_line = self
+                    .last_verify_key_line
+                    .as_deref()
+                    .map(strip_harness_annotations)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(tanpa keluaran teks)".to_string());
+                return Some(format!(
+                    "Verifikasi: `{cmd}` — {ec_str} ({status}) — {key_line}"
+                ));
+            }
+            return Some(
+                "Verifikasi: belum terverifikasi — belum diverifikasi (tidak ada exit code tercatat dari perintah verifikasi pada giliran ini)."
+                    .to_string(),
+            );
         }
         if turn_requests_edit {
             return Some(
-                "Verifikasi: belum diverifikasi (tidak ada perintah verifikasi yang dijalankan pada giliran ini)."
+                "Verifikasi: belum terverifikasi — belum diverifikasi (tidak ada perintah verifikasi yang dijalankan pada giliran ini)."
                     .to_string(),
             );
         }

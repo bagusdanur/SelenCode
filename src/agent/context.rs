@@ -236,14 +236,24 @@ pub fn build_resume_snapshot_with_read_status(
         return Vec::new();
     }
     let norm_rel = |p: &str| p.trim().replace('\\', "/").trim_start_matches("./").to_string();
-    let mut status_by_rel: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    #[derive(Clone, Copy)]
+    enum FileFreshKind {
+        Unchanged,
+        Modified,
+        Deleted,
+    }
+    let mut status_by_rel: std::collections::HashMap<String, FileFreshKind> =
+        std::collections::HashMap::new();
     for st in read_statuses {
         match st {
             crate::tools::read_tracker::ResumeReadStatus::Unchanged { rel_path, .. } => {
-                status_by_rel.insert(norm_rel(rel_path), true);
+                status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Unchanged);
             }
             crate::tools::read_tracker::ResumeReadStatus::Modified { rel_path, .. } => {
-                status_by_rel.insert(norm_rel(rel_path), false);
+                status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Modified);
+            }
+            crate::tools::read_tracker::ResumeReadStatus::Deleted { rel_path, .. } => {
+                status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Deleted);
             }
         }
     }
@@ -385,7 +395,7 @@ pub fn build_resume_snapshot_with_read_status(
                             if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
                                 let key = norm_rel(rel);
                                 match status_by_rel.get(&key).copied() {
-                                    Some(true) => {
+                                    Some(FileFreshKind::Unchanged) => {
                                         let inline_snippet = tool_results_by_id
                                             .get(id.as_str())
                                             .and_then(|&(content, is_err)| {
@@ -412,9 +422,14 @@ pub fn build_resume_snapshot_with_read_status(
                                             ));
                                         }
                                     }
-                                    Some(false) => {
+                                    Some(FileFreshKind::Modified) => {
                                         read_notes.push(format!(
-                                            "[berkas '{rel}' BERUBAH di disk sejak dibaca di sesi ini — baca ulang jika ditanya isi terbarunya]"
+                                            "[berkas '{rel}' BERUBAH di disk sejak dibaca di sesi ini — isi lama BASI, WAJIB baca ulang dengan read_file]"
+                                        ));
+                                    }
+                                    Some(FileFreshKind::Deleted) => {
+                                        read_notes.push(format!(
+                                            "[berkas '{rel}' TERHAPUS/HILANG di disk sejak dibaca di sesi ini — jangan mengutip isi lamanya]"
                                         ));
                                     }
                                     None => {}

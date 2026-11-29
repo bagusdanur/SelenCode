@@ -94,7 +94,7 @@ pub struct TrackedReadEntry {
     last_seq: u64,
 }
 
-/// Status kesegaran satu berkas yang sebelumnya dibaca pada sesi yang di-resume.
+/// Status kesegaran satu berkas yang sebelumnya dibaca pada sesi yang dilanjutkan / aktif.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeReadStatus {
     Unchanged {
@@ -105,6 +105,63 @@ pub enum ResumeReadStatus {
         rel_path: String,
         canonical_path: String,
     },
+    /// Berkas yang pernah dibaca sudah terhapus/hilang di disk (v0.5.33).
+    Deleted {
+        rel_path: String,
+        canonical_path: String,
+    },
+}
+
+/// Format bagian snapshot dinamis sesi untuk berkas yang berubah atau terhapus sejak terakhir dibaca
+/// (Masalah 1 v0.5.33).
+/// - Berkas `Unchanged` TIDAK pernah disebut (0 token tambahan saat tidak ada perubahan).
+/// - Mengembalikan `None` bila tidak ada berkas yang berubah maupun terhapus.
+pub fn format_changed_files_snapshot_section(statuses: &[ResumeReadStatus]) -> Option<String> {
+    let mut modified: Vec<&str> = Vec::new();
+    let mut deleted: Vec<&str> = Vec::new();
+    for st in statuses {
+        match st {
+            ResumeReadStatus::Unchanged { .. } => {}
+            ResumeReadStatus::Modified { rel_path, .. } => {
+                if !modified.contains(&rel_path.as_str()) {
+                    modified.push(rel_path.as_str());
+                }
+            }
+            ResumeReadStatus::Deleted { rel_path, .. } => {
+                if !deleted.contains(&rel_path.as_str()) {
+                    deleted.push(rel_path.as_str());
+                }
+            }
+        }
+    }
+    if modified.is_empty() && deleted.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !modified.is_empty() {
+        let list = modified
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Berkas berubah sejak terakhir dibaca di sesi ini: {list} — \
+             isi yang ada di konteksmu untuk berkas ini sudah BASI; \
+             WAJIB baca ulang berkas tersebut dengan `read_file` sebelum menjawab atau bekerja berdasarkan isinya."
+        ));
+    }
+    if !deleted.is_empty() {
+        let list = deleted
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Berkas terhapus/hilang sejak terakhir dibaca di sesi ini: {list} — \
+             berkas ini sudah tidak ada di disk; JANGAN mengutip isi lamanya sebagai masih berlaku."
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 #[derive(Debug, Default)]
@@ -429,8 +486,21 @@ impl ReadFileTracker {
         self.enforce_cap();
     }
 
+    /// Evaluasi kesegaran seluruh berkas yang terlacak terhadap isi aktual di disk
+    /// (dipakai saat resume DAN di awal tiap giliran sesi hidup agar perubahan tengah sesi terdeteksi, v0.5.33).
+    /// Hanya memeriksa berkas yang ada di pelacak / `session_read_files` — TIDAK memindai proyek.
+    /// Berkas yang berubah atau terhapus langsung diinvalidasi dari pelacak + SQLite.
+    pub fn check_tracked_freshness(
+        &mut self,
+        cwd: &Path,
+        store: Option<&Store>,
+        session_id: Option<&str>,
+    ) -> Vec<ResumeReadStatus> {
+        self.verify_freshness_for_resume(cwd, store, session_id)
+    }
+
     /// Evaluasi kesegaran berkas yang terlacak pada awal giliran resume terhadap isi aktual di disk.
-    /// Berkas yang sudah berubah di disk langsung diinvalidasi dari pelacak (dan dari SQLite bila
+    /// Berkas yang sudah berubah atau terhapus di disk langsung diinvalidasi dari pelacak (dan dari SQLite bila
     /// `store` + `session_id` tersedia) sehingga pembacaan berikutnya berjalan segar!
     pub fn verify_freshness_for_resume(
         &mut self,
@@ -467,19 +537,38 @@ impl ReadFileTracker {
                 .filter(|p| canonical_key_path(p) == canonical_path);
             let Some(p) = disk_path else {
                 stale_canons.push(canonical_path.clone());
-                statuses.push(ResumeReadStatus::Modified {
+                statuses.push(ResumeReadStatus::Deleted {
                     rel_path,
                     canonical_path,
                 });
                 continue;
             };
-            let Ok(bytes) = std::fs::read(&p) else {
+            if !p.exists() {
                 stale_canons.push(canonical_path.clone());
-                statuses.push(ResumeReadStatus::Modified {
+                statuses.push(ResumeReadStatus::Deleted {
                     rel_path,
                     canonical_path,
                 });
                 continue;
+            }
+            let bytes = match std::fs::read(&p) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    stale_canons.push(canonical_path.clone());
+                    statuses.push(ResumeReadStatus::Deleted {
+                        rel_path,
+                        canonical_path,
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    stale_canons.push(canonical_path.clone());
+                    statuses.push(ResumeReadStatus::Modified {
+                        rel_path,
+                        canonical_path,
+                    });
+                    continue;
+                }
             };
             let unchanged = if let Some(ref raw_sha) = saved_raw {
                 sha256_hex(&bytes) == *raw_sha

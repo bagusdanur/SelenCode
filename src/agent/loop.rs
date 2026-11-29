@@ -1004,7 +1004,8 @@ async fn run_turn_inner(
     let build_fresh_system_prompt = |cur_tools: &[crate::providers::ToolSpec],
                                      cur_active: &std::collections::HashSet<String>,
                                      include_folder_map: bool,
-                                     is_resume_call: bool|
+                                     is_resume_call: bool,
+                                     changed_files_section: Option<&str>|
      -> String {
         let mut sys = if is_resume_call {
             build_resume_system_prompt(&ctx.cwd, cur_tools)
@@ -1065,6 +1066,16 @@ async fn run_turn_inner(
             sys.push_str(&capped);
             sys.push('\n');
         }
+        // Masalah 1 (v0.5.33): daftar berkas terlacak yang berubah/terhapus sejak terakhir dibaca
+        // ditempatkan di luar `cap_dynamic_injection` agar tidak pernah terpotong.
+        // Bila tidak ada perubahan (`None`), nol byte ditambahkan (hemat token A+B & Resume E).
+        if let Some(changed_sec) = changed_files_section {
+            if !changed_sec.trim().is_empty() {
+                sys.push_str("\n--- Perubahan Berkas Sejak Terakhir Dibaca ---\n");
+                sys.push_str(changed_sec.trim());
+                sys.push('\n');
+            }
+        }
         // Perbaikan 1 (v0.5.23): Indeks MCP ditempatkan terpisah di luar pagu `dyn_cap` 1.500 token
         // agar server MCP ke-2+ tidak pernah terpotong ekornya secara diam-diam.
         if let Some(mcp_idx) = crate::tools::toolsets::build_mcp_compact_index(registry) {
@@ -1077,9 +1088,10 @@ async fn run_turn_inner(
 
     // Tahap 3 & Tahap 6 & Skills Tahap 2: Bekukan System Prompt statis di awal sesi (byte-identik),
     // diikuti snapshot blok dinamis (toolsets + peta folder kerja + indeks skills + indeks MCP + memori beku).
+    let had_prior_messages = !messages.is_empty();
     let mut auto_loaded_skill_msgs: Vec<Message> = Vec::new();
     if messages.is_empty() {
-        let sys = build_fresh_system_prompt(&tools, &active_toolsets, true, false);
+        let sys = build_fresh_system_prompt(&tools, &active_toolsets, true, false, None);
         let sys_msg = Message::text(Role::System, sys);
         persist_message(ctx, &sys_msg);
         messages.push(sys_msg);
@@ -1192,15 +1204,17 @@ async fn run_turn_inner(
         LoopGuard::new()
     };
     let mut dedup = ToolDedupCache::new();
-    // v0.5.32: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages` agar dedup `read_file`
-    // selamat dari `/resume` dan tetap mendeteksi perubahan berkas di disk (kontrol kesegaran).
-    let resume_read_statuses = if let Ok(mut tracker) = ctx.read_tracker.lock() {
+    // v0.5.32 + Masalah 1 v0.5.33: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages`
+    // dan periksa kesegaran berkas terlacak di awal SETIAP giliran yang sudah memiliki riwayat
+    // (mencakup baik sesi resume maupun giliran lanjutan pada sesi panjang seperti Telegram gateway).
+    // Hanya memeriksa berkas di `session_read_files`/pelacak (tidak memindai proyek).
+    let mut turn_read_statuses = if let Ok(mut tracker) = ctx.read_tracker.lock() {
         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
             tracker.hydrate_from_store(store, sid);
         }
         tracker.hydrate_from_messages(&ctx.cwd, messages);
-        if lean_resume {
-            tracker.verify_freshness_for_resume(
+        if had_prior_messages {
+            tracker.check_tracked_freshness(
                 &ctx.cwd,
                 ctx.store.as_deref(),
                 ctx.session_id.as_deref(),
@@ -1415,15 +1429,38 @@ async fn run_turn_inner(
         let (reply, breakdown) = loop {
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
+            let changed_files_sec =
+                crate::tools::read_tracker::format_changed_files_snapshot_section(&turn_read_statuses);
             let mut snapshot = if lean_resume {
-                let fresh_sys = build_fresh_system_prompt(&tools, &active_toolsets, false, true);
+                let fresh_sys = build_fresh_system_prompt(
+                    &tools,
+                    &active_toolsets,
+                    false,
+                    true,
+                    changed_files_sec.as_deref(),
+                );
                 build_resume_snapshot_with_read_status(
                     messages,
                     Some(&fresh_sys),
-                    &resume_read_statuses,
+                    &turn_read_statuses,
                 )
             } else {
-                messages.clone()
+                let mut snap = messages.clone();
+                if let Some(ref sec) = changed_files_sec {
+                    let pos = if snap.first().map(|m| m.role == Role::System).unwrap_or(false) {
+                        1
+                    } else {
+                        0
+                    };
+                    snap.insert(
+                        pos,
+                        Message::text(
+                            Role::System,
+                            format!("--- Perubahan Berkas Sejak Terakhir Dibaca ---\n{sec}"),
+                        ),
+                    );
+                }
+                snap
             };
             // PLAN_NOTE hanya disisipkan sementara pada snapshot giliran Plan (tidak
             // disimpan ke riwayat/DB) agar giliran Execute berikutnya tidak ikut
@@ -2055,6 +2092,10 @@ async fn run_turn_inner(
             // tidak pernah ditampilkan mentah ke user lokal oleh loop (hanya
             // nama tool di stderr / ringkasan teredaksi di TUI), jadi redaksi
             // di sini murni melindungi sisi provider.
+            // Masalah 2 (v0.5.33): simpan keluaran mentah teredaksi (SEBELUM spillover & SEBELUM
+            // catatan panduan harness `[PEMULIHAN PERKAKAS]`/`[PANDUAN PERKAKAS]`/hook ditempel)
+            // agar `VerificationTracker` HANYA membaca stdout/stderr & exit code asli perintah.
+            let mut raw_for_corrector: Option<String> = None;
             let (mut content, is_error) =
                 if call.name == crate::tools::toolsets::ACTIVATE_TOOLSET_NAME {
                     let requested: Vec<String> = call
@@ -2155,6 +2196,7 @@ async fn run_turn_inner(
                         }
                         (raw_or_stub, err_flag)
                     } else {
+                        raw_for_corrector = Some(raw_or_stub.clone());
                         let mut out_txt = if err_flag {
                             raw_or_stub
                         } else {
@@ -2255,6 +2297,7 @@ async fn run_turn_inner(
                                     Some(tool) => match tool.run(call.args.clone(), ctx).await {
                                         Ok(out) => {
                                             let redacted = redact_secrets(&out);
+                                            raw_for_corrector = Some(redacted.clone());
                                             let shaped = shape_tool_output(
                                                 &sid_for_archive,
                                                 &call.id,
@@ -2299,10 +2342,12 @@ async fn run_turn_inner(
                                             last_step_deduped += 1;
                                         }
                                     } else {
+                                        let raw_ref =
+                                            raw_for_corrector.as_deref().unwrap_or(&out_txt);
                                         dedup.record_success(
                                             &call.name,
                                             &call.args,
-                                            &out_txt,
+                                            raw_ref,
                                             &ctx.cwd,
                                         );
                                         if call.name == "run_shell" {
@@ -2311,11 +2356,13 @@ async fn run_turn_inner(
                                                 .get("command")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("");
-                                            if out_txt.starts_with("exit code: 0") {
+                                            let raw_ec =
+                                                super::corrector::parse_exit_code(raw_ref);
+                                            if raw_ec == Some(0) {
                                                 tooling_hint_injected = false;
                                             } else if !tooling_hint_injected {
                                                 if let Some(hint) =
-                                                    detect_tooling_config_error_hint(cmd_s, &out_txt)
+                                                    detect_tooling_config_error_hint(cmd_s, raw_ref)
                                                 {
                                                     tooling_hint_injected = true;
                                                     out_txt.push_str("\n\n");
@@ -2377,6 +2424,7 @@ async fn run_turn_inner(
                                 Some(tool) => match tool.run(call.args.clone(), ctx).await {
                                     Ok(out) => {
                                         let redacted = redact_secrets(&out);
+                                        raw_for_corrector = Some(redacted.clone());
                                         let shaped = shape_tool_output(
                                             &sid_for_archive,
                                             &call.id,
@@ -2413,7 +2461,55 @@ async fn run_turn_inner(
                     }
                 };
             let prev_test_count = corrector.edited_test_files.len();
-            corrector.observe_tool_at_step(&call.name, &call.args, &content, is_error, step + 1);
+            let corrector_input = raw_for_corrector.as_deref().unwrap_or(&content);
+            corrector.observe_tool_at_step(
+                &call.name,
+                &call.args,
+                corrector_input,
+                is_error,
+                step + 1,
+            );
+            // Masalah 1 (v0.5.33): begitu berkas yang ditandai berubah selesai dibaca ulang segar
+            // pada giliran ini, perbarui statusnya menjadi `Unchanged` agar langkah berikutnya
+            // di giliran yang sama tidak lagi menandainya sebagai basi.
+            if !is_error
+                && call.name == "read_file"
+                && !crate::tools::read_tracker::is_read_dedup_stub(corrector_input)
+            {
+                if let Some(rel) = call.args.get("path").and_then(|v| v.as_str()) {
+                    let norm_target = rel
+                        .trim()
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_string();
+                    for st in &mut turn_read_statuses {
+                        let (r, c) = match st {
+                            crate::tools::read_tracker::ResumeReadStatus::Modified {
+                                rel_path,
+                                canonical_path,
+                            }
+                            | crate::tools::read_tracker::ResumeReadStatus::Deleted {
+                                rel_path,
+                                canonical_path,
+                            } => (rel_path.clone(), canonical_path.clone()),
+                            crate::tools::read_tracker::ResumeReadStatus::Unchanged { .. } => {
+                                continue;
+                            }
+                        };
+                        let norm_r = r
+                            .trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_string();
+                        if norm_r == norm_target {
+                            *st = crate::tools::read_tracker::ResumeReadStatus::Unchanged {
+                                rel_path: r,
+                                canonical_path: c,
+                            };
+                        }
+                    }
+                }
+            }
             // Perbaikan 4 (v0.5.15): tandai langsung di transkrip sesi ketika berkas tes ikut diubah.
             if corrector.edited_test_files.len() > prev_test_count {
                 if let Some(tpath) = corrector.edited_test_files.last() {
