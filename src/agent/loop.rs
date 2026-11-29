@@ -2629,12 +2629,8 @@ async fn run_turn_inner(
                         }
                     }
                     turn_refreshed_files.retain(|rf| {
-                        let nr = rf
-                            .rel_path
-                            .trim()
-                            .replace('\\', "/")
-                            .trim_start_matches("./");
-                        nr != norm_target
+                        let replaced = rf.rel_path.trim().replace('\\', "/");
+                        replaced.trim_start_matches("./") != norm_target
                     });
                 }
             }
