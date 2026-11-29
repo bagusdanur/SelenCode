@@ -25,6 +25,14 @@ use std::time::UNIX_EPOCH;
 /// Batas maksimum entri pelacakan bacaan per sesi agar memori tetap terkendali.
 pub const MAX_TRACKED_READS: usize = 512;
 
+/// Pagu karakter bawaan per berkas saat harness menyegarkan isi berkas berubah secara otomatis
+/// (mengikuti `DEFAULT_FILE_READ_MAX_CHARS` = 16.000 char, v0.5.35).
+pub const DEFAULT_REFRESH_PER_FILE_MAX_CHARS: usize = crate::tools::file::DEFAULT_FILE_READ_MAX_CHARS;
+
+/// Pagu total karakter suntikan penyegaran otomatis per resume/giliran agar tidak menjadi
+/// kebocoran token baru ketika banyak berkas berubah sekaligus (24.000 char ≈ 8.000 token, v0.5.35).
+pub const MAX_TOTAL_REFRESH_INJECT_CHARS: usize = 24_000;
+
 /// Penanda yang menunjukkan keluaran `read_file` adalah stub dedup (bukan isi berkas asli).
 pub fn is_read_dedup_stub(output: &str) -> bool {
     let t = output.trim_start();
@@ -112,10 +120,133 @@ pub enum ResumeReadStatus {
     },
 }
 
+/// Payload isi terbaru satu berkas berubah yang disegarkan secara deterministik oleh harness (v0.5.35).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshedFilePayload {
+    pub rel_path: String,
+    pub canonical_path: String,
+    pub refreshed_at: String,
+    /// Isi terbaru teredaksi yang disuntikkan ke snapshot (`None` bila biner / rahasia / pagu total habis).
+    pub content: Option<String>,
+    pub total_chars: usize,
+    pub truncated: bool,
+    pub skipped_reason: Option<String>,
+}
+
+/// Hasil pemeriksaan & penyegaran berkas terlacak pada awal giliran / resume (v0.5.35).
+#[derive(Debug, Clone, Default)]
+pub struct TurnFreshnessResult {
+    pub statuses: Vec<ResumeReadStatus>,
+    pub refreshed_files: Vec<RefreshedFilePayload>,
+    /// Path kanonis berkas yang penyegaran penuhnya sudah memperbarui sidik SHA-256 di tracker/SQLite
+    /// agar di akhir giliran `in_current_generation` diaktifkan (mencegah penyegaran ganda pada giliran berikutnya).
+    pub refreshed_full_canons: Vec<String>,
+}
+
+/// Format bagian snapshot dinamis sesi untuk penyegaran otomatis berkas berubah & pemberitahuan
+/// berkas terhapus (v0.5.35).
+/// - Berkas `Unchanged` TIDAK pernah disebut (0 byte / 0 token saat tidak ada perubahan).
+/// - Berkas berubah yang muat di pagu: isi terbaru disuntik langsung oleh harness dengan label sumber jelas.
+/// - Berkas berubah yang melampaui pagu: potongan awal + catatan eksplisit untuk memanggil `read_file`.
+/// - Berkas terhapus: ditandai jelas sudah tidak ada di disk (tanpa suntikan isi).
+pub fn format_refreshed_files_snapshot_section(
+    statuses: &[ResumeReadStatus],
+    refreshed_files: &[RefreshedFilePayload],
+    per_file_cap: usize,
+    total_cap: usize,
+) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut handled_modified: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for rf in refreshed_files {
+        handled_modified.insert(rf.rel_path.as_str());
+        match (&rf.content, rf.truncated) {
+            (Some(body), false) => {
+                blocks.push(format!(
+                    "Isi terbaru `{}` per {}, disegarkan otomatis karena berkas berubah:\n{}",
+                    rf.rel_path, rf.refreshed_at, body
+                ));
+            }
+            (Some(body), true) => {
+                blocks.push(format!(
+                    "Isi terbaru `{}` per {}, disegarkan otomatis karena berkas berubah \
+                     (TERPOTONG di pagu {} char/berkas · {} char total; ukuran asli {} char — \
+                     panggil `read_file(path=\"{}\")` bila butuh detail lengkap):\n{}",
+                    rf.rel_path,
+                    rf.refreshed_at,
+                    per_file_cap,
+                    total_cap,
+                    rf.total_chars,
+                    rf.rel_path,
+                    body
+                ));
+            }
+            (None, _) => {
+                let reason = rf
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or("pagu total penyegaran tercapai");
+                blocks.push(format!(
+                    "Berkas berubah sejak terakhir dibaca di sesi ini: `{}` — \
+                     isi yang ada di konteksmu sudah BASI ({reason}); \
+                     WAJIB baca ulang berkas tersebut dengan `read_file(path=\"{}\")` sebelum menjawab berdasarkan isinya.",
+                    rf.rel_path, rf.rel_path
+                ));
+            }
+        }
+    }
+
+    let mut fallback_modified: Vec<&str> = Vec::new();
+    let mut deleted: Vec<&str> = Vec::new();
+    for st in statuses {
+        match st {
+            ResumeReadStatus::Unchanged { .. } => {}
+            ResumeReadStatus::Modified { rel_path, .. } => {
+                if !handled_modified.contains(rel_path.as_str())
+                    && !fallback_modified.contains(&rel_path.as_str())
+                {
+                    fallback_modified.push(rel_path.as_str());
+                }
+            }
+            ResumeReadStatus::Deleted { rel_path, .. } => {
+                if !deleted.contains(&rel_path.as_str()) {
+                    deleted.push(rel_path.as_str());
+                }
+            }
+        }
+    }
+    if !fallback_modified.is_empty() {
+        let list = fallback_modified
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        blocks.push(format!(
+            "Berkas berubah sejak terakhir dibaca di sesi ini: {list} — \
+             isi yang ada di konteksmu untuk berkas ini sudah BASI; \
+             WAJIB baca ulang berkas tersebut dengan `read_file` sebelum menjawab atau bekerja berdasarkan isinya."
+        ));
+    }
+    if !deleted.is_empty() {
+        let list = deleted
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        blocks.push(format!(
+            "Berkas terhapus/hilang sejak terakhir dibaca di sesi ini: {list} — \
+             berkas ini sudah tidak ada di disk; JANGAN mengutip isi lamanya sebagai masih berlaku."
+        ));
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
+    }
+}
+
 /// Format bagian snapshot dinamis sesi untuk berkas yang berubah atau terhapus sejak terakhir dibaca
-/// (Masalah 1 v0.5.33).
-/// - Berkas `Unchanged` TIDAK pernah disebut (0 token tambahan saat tidak ada perubahan).
-/// - Mengembalikan `None` bila tidak ada berkas yang berubah maupun terhapus.
+/// (Masalah 1 v0.5.33 — dipertahankan untuk kompatibilitas API & uji).
 pub fn format_changed_files_snapshot_section(statuses: &[ResumeReadStatus]) -> Option<String> {
     let mut modified: Vec<&str> = Vec::new();
     let mut deleted: Vec<&str> = Vec::new();
@@ -484,6 +615,229 @@ impl ReadFileTracker {
             }
         }
         self.enforce_cap();
+    }
+
+    /// Evaluasi kesegaran berkas terlacak DAN segarkan isi berkas berubah secara deterministik
+    /// oleh harness dengan disiplin pagu keras per berkas & pagu total (v0.5.35):
+    /// - Berkas `Unchanged`: tidak disentuh sama sekali (0 suntikan, 0 anotasi).
+    /// - Berkas `Deleted`: diinvalidasi dari memori & SQLite, tanpa suntikan isi.
+    /// - Berkas `Modified`: isi terbaru dibaca langsung oleh harness (aman sandbox, non-rahasia, teredaksi),
+    ///   dibatasi `per_file_max_chars` & `total_max_chars`; bila muat utuh, sidik SHA-256 pada tracker &
+    ///   SQLite langsung diperbarui sehingga penyegaran hanya terjadi 1× per perubahan!
+    pub fn check_and_refresh_tracked_files(
+        &mut self,
+        cwd: &Path,
+        store: Option<&Store>,
+        session_id: Option<&str>,
+        per_file_max_chars: usize,
+        total_max_chars: usize,
+    ) -> TurnFreshnessResult {
+        let statuses = self.verify_freshness_for_resume(cwd, store, session_id);
+        let per_file_cap = if per_file_max_chars > 0 {
+            per_file_max_chars.min(DEFAULT_REFRESH_PER_FILE_MAX_CHARS)
+        } else {
+            DEFAULT_REFRESH_PER_FILE_MAX_CHARS
+        };
+        let total_cap = if total_max_chars > 0 {
+            total_max_chars.min(MAX_TOTAL_REFRESH_INJECT_CHARS)
+        } else {
+            MAX_TOTAL_REFRESH_INJECT_CHARS
+        };
+        let mut remaining_total = total_cap;
+        let refreshed_at =
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut refreshed_files = Vec::new();
+        let mut refreshed_full_canons = Vec::new();
+
+        for st in &statuses {
+            let ResumeReadStatus::Modified {
+                rel_path,
+                canonical_path,
+            } = st
+            else {
+                continue;
+            };
+            let Ok(resolved) = resolve_in_sandbox(cwd, Path::new(rel_path)) else {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: 0,
+                    truncated: false,
+                    skipped_reason: Some("berkas di luar sandbox".to_string()),
+                });
+                continue;
+            };
+            if crate::security::is_secret_file(&resolved) || !resolved.is_file() {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: 0,
+                    truncated: false,
+                    skipped_reason: Some("berkas rahasia atau bukan berkas reguler".to_string()),
+                });
+                continue;
+            }
+            let is_binary_ext = crate::providers::detect_image_mime(&resolved).is_some()
+                || resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+            if is_binary_ext {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: 0,
+                    truncated: false,
+                    skipped_reason: Some("berkas biner/multimodal".to_string()),
+                });
+                continue;
+            }
+            if remaining_total < 200 {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: 0,
+                    truncated: true,
+                    skipped_reason: Some(format!("pagu total penyegaran {total_cap} char tercapai")),
+                });
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&resolved) else {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: 0,
+                    truncated: false,
+                    skipped_reason: Some("gagal membaca berkas dari disk".to_string()),
+                });
+                continue;
+            };
+            if bytes.contains(&0) {
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: None,
+                    total_chars: bytes.len(),
+                    truncated: false,
+                    skipped_reason: Some("berkas biner".to_string()),
+                });
+                continue;
+            }
+
+            let raw_text = String::from_utf8_lossy(&bytes);
+            let safe_text = crate::security::redact_secrets(&raw_text);
+            let total_chars = safe_text.chars().count();
+            let allowed = per_file_cap.min(remaining_total);
+
+            if total_chars <= allowed {
+                remaining_total = remaining_total.saturating_sub(total_chars);
+                let new_raw_sha = sha256_hex(&bytes);
+                let normalized_lines: Vec<&str> = raw_text.lines().collect();
+                let rendered_sha = sha256_hex(normalized_lines.join("\n").as_bytes());
+                let (mtime_ns, file_size) = file_mtime_and_size(&resolved);
+                let key = make_dedup_key(canonical_path, None, None);
+
+                // Perbarui sidik SHA-256 tracker & SQLite agar penyegaran terjadi TEPAT 1× per perubahan!
+                // Di memori pada giliran ini, `in_current_generation = false` sementara (diaktifkan menjadi
+                // `true` di akhir giliran lewat `finalize_refreshed_entries`) agar jika model/tes tetap
+                // memanggil `read_file` eksplisit di giliran ini, isi baru tetap dikembalikan utuh.
+                let seq = self.next_seq();
+                self.entries.insert(
+                    key.clone(),
+                    TrackedReadEntry {
+                        dedup_key: key.clone(),
+                        rel_path: rel_path.clone(),
+                        canonical_path: canonical_path.clone(),
+                        start: None,
+                        end: None,
+                        content_sha256: Some(new_raw_sha.clone()),
+                        rendered_sha256: Some(rendered_sha),
+                        mtime_ns,
+                        file_size,
+                        full_file: true,
+                        in_current_generation: false,
+                        dedup_hits: 0,
+                        last_seq: seq,
+                    },
+                );
+                self.enforce_cap();
+                if let (Some(st_db), Some(sid)) = (store, session_id) {
+                    let _ = st_db.upsert_session_read_file(
+                        sid,
+                        &PersistedReadFile {
+                            dedup_key: key,
+                            rel_path: rel_path.clone(),
+                            canonical_path: canonical_path.clone(),
+                            start_line: None,
+                            end_line: None,
+                            content_sha256: new_raw_sha,
+                            mtime_ns,
+                            file_size,
+                        },
+                    );
+                }
+                refreshed_full_canons.push(canonical_path.clone());
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: Some(safe_text),
+                    total_chars,
+                    truncated: false,
+                    skipped_reason: None,
+                });
+            } else {
+                // Melebihi pagu per berkas atau sisa pagu total -> suntik potongan awal saja + catatan
+                // eksplisit agar model memanggil `read_file` untuk detail lengkap. Tracker dibiarkan
+                // terinvalidasi sehingga `read_file` akan mengembalikan isi penuh saat dipanggil!
+                let head: String = safe_text.chars().take(allowed).collect();
+                let clean_head = match head.rfind('\n') {
+                    Some(pos) if pos >= allowed / 2 => head[..pos].to_string(),
+                    _ => head,
+                };
+                remaining_total = remaining_total.saturating_sub(clean_head.chars().count());
+                refreshed_files.push(RefreshedFilePayload {
+                    rel_path: rel_path.clone(),
+                    canonical_path: canonical_path.clone(),
+                    refreshed_at: refreshed_at.clone(),
+                    content: Some(clean_head),
+                    total_chars,
+                    truncated: true,
+                    skipped_reason: None,
+                });
+            }
+        }
+
+        TurnFreshnessResult {
+            statuses,
+            refreshed_files,
+            refreshed_full_canons,
+        }
+    }
+
+    /// Aktifkan `in_current_generation = true` pada entri berkas yang sudah disegarkan penuh oleh
+    /// harness pada giliran ini sehingga giliran berikutnya mendeteksi `Unchanged` & me-dedup normal.
+    pub fn finalize_refreshed_entries(&mut self, canonical_paths: &[String]) {
+        if canonical_paths.is_empty() {
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            if canonical_paths.iter().any(|c| c == &entry.canonical_path) {
+                entry.in_current_generation = true;
+            }
+        }
     }
 
     /// Evaluasi kesegaran seluruh berkas yang terlacak terhadap isi aktual di disk

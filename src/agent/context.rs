@@ -244,19 +244,25 @@ pub fn build_resume_snapshot_with_read_status(
     }
     let mut status_by_rel: std::collections::HashMap<String, FileFreshKind> =
         std::collections::HashMap::new();
+    let mut stale_files: Vec<(String, FileFreshKind)> = Vec::new();
     for st in read_statuses {
         match st {
             crate::tools::read_tracker::ResumeReadStatus::Unchanged { rel_path, .. } => {
                 status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Unchanged);
             }
             crate::tools::read_tracker::ResumeReadStatus::Modified { rel_path, .. } => {
-                status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Modified);
+                let nr = norm_rel(rel_path);
+                status_by_rel.insert(nr, FileFreshKind::Modified);
+                stale_files.push((rel_path.clone(), FileFreshKind::Modified));
             }
             crate::tools::read_tracker::ResumeReadStatus::Deleted { rel_path, .. } => {
-                status_by_rel.insert(norm_rel(rel_path), FileFreshKind::Deleted);
+                let nr = norm_rel(rel_path);
+                status_by_rel.insert(nr, FileFreshKind::Deleted);
+                stale_files.push((rel_path.clone(), FileFreshKind::Deleted));
             }
         }
     }
+    let mut active_turn_stale: Vec<(String, FileFreshKind)> = Vec::new();
     let mut tool_results_by_id: std::collections::HashMap<&str, (&str, bool)> =
         std::collections::HashMap::new();
     for m in messages {
@@ -367,6 +373,7 @@ pub fn build_resume_snapshot_with_read_status(
         // Giliran terakhir sebelum resume: pertahankan teks user & jawaban assistant, ringkas tool lama.
         match m.role {
             Role::User => {
+                active_turn_stale.clear();
                 // Pangkas lampiran otomatis `[Konteks relevan otomatis ...]` dari giliran lama sebelum resume.
                 let txt = m.plain_text();
                 if let Some((head, _)) = txt.split_once("\n\n[Konteks relevan otomatis") {
@@ -423,13 +430,21 @@ pub fn build_resume_snapshot_with_read_status(
                                         }
                                     }
                                     Some(FileFreshKind::Modified) => {
+                                        if !active_turn_stale.iter().any(|(r, _)| r == rel) {
+                                            active_turn_stale
+                                                .push((rel.to_string(), FileFreshKind::Modified));
+                                        }
                                         read_notes.push(format!(
-                                            "[berkas '{rel}' BERUBAH di disk sejak dibaca di sesi ini — isi lama BASI, WAJIB baca ulang dengan read_file]"
+                                            "[ISI BASI — berkas '{rel}' BERUBAH di disk sejak dibaca; isi terbaru sudah disegarkan otomatis di konteks sesi]"
                                         ));
                                     }
                                     Some(FileFreshKind::Deleted) => {
+                                        if !active_turn_stale.iter().any(|(r, _)| r == rel) {
+                                            active_turn_stale
+                                                .push((rel.to_string(), FileFreshKind::Deleted));
+                                        }
                                         read_notes.push(format!(
-                                            "[berkas '{rel}' TERHAPUS/HILANG di disk sejak dibaca di sesi ini — jangan mengutip isi lamanya]"
+                                            "[ISI BASI — berkas '{rel}' TERHAPUS/HILANG (sudah tidak ada di disk); jangan mengutip isi lamanya]"
                                         ));
                                     }
                                     None => {}
@@ -440,6 +455,66 @@ pub fn build_resume_snapshot_with_read_status(
                 }
                 if !text_parts.is_empty() {
                     let mut combined = text_parts.join("\n");
+                    // Anotasi basi di tempat (v0.5.35): bila jawaban Assistant lama ini lahir
+                    // dari pembacaan berkas yang kini sudah berubah/terhapus di disk (atau menyebut
+                    // berkas tersebut), tandai jelas sebagai [ISI BASI] di snapshot tampilan model
+                    // tanpa mengubah/menghapus riwayat asli di DB.
+                    if !stale_files.is_empty() {
+                        let mut mod_hits: Vec<String> = Vec::new();
+                        let mut del_hits: Vec<String> = Vec::new();
+                        for (r, kind) in &active_turn_stale {
+                            match kind {
+                                FileFreshKind::Modified => {
+                                    if !mod_hits.contains(r) {
+                                        mod_hits.push(r.clone());
+                                    }
+                                }
+                                FileFreshKind::Deleted => {
+                                    if !del_hits.contains(r) {
+                                        del_hits.push(r.clone());
+                                    }
+                                }
+                                FileFreshKind::Unchanged => {}
+                            }
+                        }
+                        for (r, kind) in &stale_files {
+                            let base = Path::new(r)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(r);
+                            if combined.contains(r.as_str()) || combined.contains(base) {
+                                match kind {
+                                    FileFreshKind::Modified => {
+                                        if !mod_hits.contains(r) {
+                                            mod_hits.push(r.clone());
+                                        }
+                                    }
+                                    FileFreshKind::Deleted => {
+                                        if !del_hits.contains(r) {
+                                            del_hits.push(r.clone());
+                                        }
+                                    }
+                                    FileFreshKind::Unchanged => {}
+                                }
+                            }
+                        }
+                        let mut banners: Vec<String> = Vec::new();
+                        if !mod_hits.is_empty() {
+                            banners.push(format!(
+                                "[ISI BASI — berkas '{}' berubah sejak dibaca; nilai lama di bawah ini sudah tergantikan oleh isi terbaru pada bagian \"Perubahan Berkas Sejak Terakhir Dibaca\"]",
+                                mod_hits.join("', '")
+                            ));
+                        }
+                        if !del_hits.is_empty() {
+                            banners.push(format!(
+                                "[ISI BASI — berkas '{}' sudah tidak ada di disk (terhapus); JANGAN mengutip isi lama di bawah ini sebagai keadaan sekarang]",
+                                del_hits.join("', '")
+                            ));
+                        }
+                        if !banners.is_empty() {
+                            combined = format!("{}\n{}", banners.join("\n"), combined);
+                        }
+                    }
                     if !read_notes.is_empty() {
                         combined.push('\n');
                         combined.push_str(&read_notes.join("\n"));
@@ -464,6 +539,140 @@ pub fn build_resume_snapshot_with_read_status(
         }
     }
     out
+}
+
+/// Anotasi basi di tempat untuk snapshot giliran non-resume (sesi hidup berumur panjang, v0.5.35):
+/// menandai `Block::ToolResult` hasil `read_file` lama dan jawaban Assistant lama yang menyandarkan
+/// diri pada berkas berubah/terhapus dengan prefiks `[ISI BASI — ...]` HANYA pada salinan snapshot
+/// (tanpa memutasi riwayat asli maupun DB).
+pub fn annotate_stale_reads_in_snapshot(
+    snapshot: &mut [Message],
+    read_statuses: &[crate::tools::read_tracker::ResumeReadStatus],
+) {
+    let norm_rel = |p: &str| p.trim().replace('\\', "/").trim_start_matches("./").to_string();
+    let mut stale_by_rel: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
+    for st in read_statuses {
+        match st {
+            crate::tools::read_tracker::ResumeReadStatus::Modified { rel_path, .. } => {
+                stale_by_rel.insert(norm_rel(rel_path), (rel_path.clone(), false));
+            }
+            crate::tools::read_tracker::ResumeReadStatus::Deleted { rel_path, .. } => {
+                stale_by_rel.insert(norm_rel(rel_path), (rel_path.clone(), true));
+            }
+            crate::tools::read_tracker::ResumeReadStatus::Unchanged { .. } => {}
+        }
+    }
+    if stale_by_rel.is_empty() || snapshot.is_empty() {
+        return;
+    }
+    let last_user_idx = snapshot
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
+    // Petakan tool_use_id -> (rel_path, is_deleted) untuk semua `read_file` sebelum giliran aktif.
+    let mut stale_tool_ids: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
+    for m in &snapshot[..last_user_idx] {
+        for b in &m.content {
+            if let Block::ToolUse { id, name, args } = b {
+                if name == "read_file" {
+                    if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                        if let Some((orig, is_del)) = stale_by_rel.get(&norm_rel(rel)) {
+                            stale_tool_ids.insert(id.clone(), (orig.clone(), *is_del));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut turn_stale: Vec<(String, bool)> = Vec::new();
+    for m in &mut snapshot[..last_user_idx] {
+        match m.role {
+            Role::User => turn_stale.clear(),
+            Role::Tool => {
+                for b in &mut m.content {
+                    if let Block::ToolResult {
+                        id,
+                        content,
+                        is_error,
+                    } = b
+                    {
+                        if *is_error || content.starts_with("[ISI BASI") {
+                            continue;
+                        }
+                        if let Some((rel, is_del)) = stale_tool_ids.get(id) {
+                            if !turn_stale.iter().any(|(r, _)| r == rel) {
+                                turn_stale.push((rel.clone(), *is_del));
+                            }
+                            let prefix = if *is_del {
+                                format!(
+                                    "[ISI BASI — berkas '{rel}' sudah tidak ada di disk (terhapus); JANGAN mengutip isi lama di bawah ini]\n"
+                                )
+                            } else {
+                                format!(
+                                    "[ISI BASI — berkas '{rel}' berubah sejak dibaca; isi terbaru sudah disegarkan otomatis pada bagian \"Perubahan Berkas Sejak Terakhir Dibaca\"]\n"
+                                )
+                            };
+                            *content = format!("{prefix}{content}");
+                        }
+                    }
+                }
+            }
+            Role::Assistant => {
+                for b in &mut m.content {
+                    if let Block::Text(t) = b {
+                        if t.trim().is_empty() || t.starts_with("[ISI BASI") {
+                            continue;
+                        }
+                        let mut mod_hits: Vec<String> = Vec::new();
+                        let mut del_hits: Vec<String> = Vec::new();
+                        for (rel, is_del) in &turn_stale {
+                            if *is_del {
+                                if !del_hits.contains(rel) {
+                                    del_hits.push(rel.clone());
+                                }
+                            } else if !mod_hits.contains(rel) {
+                                mod_hits.push(rel.clone());
+                            }
+                        }
+                        for (rel, is_del) in stale_by_rel.values() {
+                            let base = Path::new(rel)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(rel);
+                            if t.contains(rel.as_str()) || t.contains(base) {
+                                if *is_del {
+                                    if !del_hits.contains(rel) {
+                                        del_hits.push(rel.clone());
+                                    }
+                                } else if !mod_hits.contains(rel) {
+                                    mod_hits.push(rel.clone());
+                                }
+                            }
+                        }
+                        let mut banners: Vec<String> = Vec::new();
+                        if !mod_hits.is_empty() {
+                            banners.push(format!(
+                                "[ISI BASI — berkas '{}' berubah sejak dibaca; nilai lama di bawah ini tergantikan oleh isi terbaru pada bagian \"Perubahan Berkas Sejak Terakhir Dibaca\"]",
+                                mod_hits.join("', '")
+                            ));
+                        }
+                        if !del_hits.is_empty() {
+                            banners.push(format!(
+                                "[ISI BASI — berkas '{}' sudah tidak ada di disk (terhapus); JANGAN mengutip isi lama di bawah ini]",
+                                del_hits.join("', '")
+                            ));
+                        }
+                        if !banners.is_empty() {
+                            *t = format!("{}\n{}", banners.join("\n"), t);
+                        }
+                    }
+                }
+            }
+            Role::System => {}
+        }
+    }
 }
 
 /// Rincian estimasi token per komponen konteks ("ukur dulu, jangan tebak").

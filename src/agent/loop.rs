@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::context::{
-    analyze_token_breakdown, auto_outline, build_folder_map,
+    analyze_token_breakdown, annotate_stale_reads_in_snapshot, auto_outline, build_folder_map,
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cap_dynamic_injection, compact_messages_structured, estimate_tokens, expand_at_mentions,
     head_tail_truncate, needs_compaction, proactive_prune_context_with_archive,
@@ -1218,26 +1218,58 @@ async fn run_turn_inner(
         LoopGuard::new()
     };
     let mut dedup = ToolDedupCache::new();
-    // v0.5.32 + Masalah 1 v0.5.33: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages`
-    // dan periksa kesegaran berkas terlacak di awal SETIAP giliran yang sudah memiliki riwayat
-    // (mencakup baik sesi resume maupun giliran lanjutan pada sesi panjang seperti Telegram gateway).
-    // Hanya memeriksa berkas di `session_read_files`/pelacak (tidak memindai proyek).
-    let mut turn_read_statuses = if let Ok(mut tracker) = ctx.read_tracker.lock() {
+    // v0.5.32 + v0.5.33 + v0.5.35: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages`,
+    // lalu periksa & segarkan secara deterministik isi berkas terlacak yang berubah di disk
+    // (dengan pagu per berkas `file_read_max_chars` & pagu total `MAX_TOTAL_REFRESH_INJECT_CHARS`).
+    // Berkas tak berubah tidak disentuh sama sekali (0 suntikan, 0 anotasi).
+    let refresh_per_file_cap = if ctx.tool_budget.file_read_max_chars > 0 {
+        ctx.tool_budget
+            .file_read_max_chars
+            .min(crate::tools::read_tracker::DEFAULT_REFRESH_PER_FILE_MAX_CHARS)
+    } else {
+        crate::tools::read_tracker::DEFAULT_REFRESH_PER_FILE_MAX_CHARS
+    };
+    let refresh_total_cap = crate::tools::read_tracker::MAX_TOTAL_REFRESH_INJECT_CHARS;
+    let freshness = if let Ok(mut tracker) = ctx.read_tracker.lock() {
         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
             tracker.hydrate_from_store(store, sid);
         }
         tracker.hydrate_from_messages(&ctx.cwd, messages);
         if had_prior_messages {
-            tracker.check_tracked_freshness(
+            tracker.check_and_refresh_tracked_files(
                 &ctx.cwd,
                 ctx.store.as_deref(),
                 ctx.session_id.as_deref(),
+                refresh_per_file_cap,
+                refresh_total_cap,
             )
         } else {
-            Vec::new()
+            crate::tools::read_tracker::TurnFreshnessResult::default()
         }
     } else {
-        Vec::new()
+        crate::tools::read_tracker::TurnFreshnessResult::default()
+    };
+    let mut turn_read_statuses = freshness.statuses;
+    let mut turn_refreshed_files = freshness.refreshed_files;
+    // RAII guard: pastikan saat giliran berakhir (normal maupun early return), sidik berkas yang
+    // telah disegarkan penuh oleh harness aktif penuh di `in_current_generation` agar giliran
+    // berikutnya mendeteksi `Unchanged` tanpa penyegaran ulang (tepat 1× per perubahan).
+    struct FinalizeRefreshGuard {
+        tracker: Arc<std::sync::Mutex<crate::tools::read_tracker::ReadFileTracker>>,
+        canons: Vec<String>,
+    }
+    impl Drop for FinalizeRefreshGuard {
+        fn drop(&mut self) {
+            if !self.canons.is_empty() {
+                if let Ok(mut tr) = self.tracker.lock() {
+                    tr.finalize_refreshed_entries(&self.canons);
+                }
+            }
+        }
+    }
+    let _finalize_refresh_guard = FinalizeRefreshGuard {
+        tracker: ctx.read_tracker.clone(),
+        canons: freshness.refreshed_full_canons,
     };
     let mut corrector = VerificationTracker::new(turn_checkpoint_id);
     let sid_for_archive = ctx
@@ -1446,7 +1478,12 @@ async fn run_turn_inner(
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
             let changed_files_sec =
-                crate::tools::read_tracker::format_changed_files_snapshot_section(&turn_read_statuses);
+                crate::tools::read_tracker::format_refreshed_files_snapshot_section(
+                    &turn_read_statuses,
+                    &turn_refreshed_files,
+                    refresh_per_file_cap,
+                    refresh_total_cap,
+                );
             let mut snapshot = if lean_resume {
                 let fresh_sys = build_fresh_system_prompt(
                     &tools,
@@ -1462,6 +1499,7 @@ async fn run_turn_inner(
                 )
             } else {
                 let mut snap = messages.clone();
+                annotate_stale_reads_in_snapshot(&mut snap, &turn_read_statuses);
                 if let Some(ref sec) = changed_files_sec {
                     let pos = if snap.first().map(|m| m.role == Role::System).unwrap_or(false) {
                         1
@@ -2590,6 +2628,14 @@ async fn run_turn_inner(
                             };
                         }
                     }
+                    turn_refreshed_files.retain(|rf| {
+                        let nr = rf
+                            .rel_path
+                            .trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./");
+                        nr != norm_target
+                    });
                 }
             }
             // Perbaikan 4 (v0.5.15): tandai langsung di transkrip sesi ketika berkas tes ikut diubah.
