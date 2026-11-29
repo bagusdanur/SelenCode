@@ -109,9 +109,10 @@ async fn v0534_openai_mock_empty_then_normal_recovers_without_cap_and_logs_trace
     .await;
 
     let prov: Arc<dyn Provider> = Arc::new(OpenAiProvider::with_timeouts(
+        base_url,
         "mock-key".into(),
         "mock-openai".into(),
-        Some(base_url),
+        1024,
         ProviderTimeouts::default(),
     ));
     let reg = default_registry();
@@ -194,9 +195,10 @@ async fn v0534_openai_mock_always_empty_retries_exactly_once_then_installs_cap()
         spawn_mock_openai_sse_server(vec![sse_empty_completion()]).await;
 
     let prov: Arc<dyn Provider> = Arc::new(OpenAiProvider::with_timeouts(
+        base_url,
         "mock-key".into(),
         "mock-openai".into(),
-        Some(base_url),
+        1024,
         ProviderTimeouts::default(),
     ));
     let reg = default_registry();
