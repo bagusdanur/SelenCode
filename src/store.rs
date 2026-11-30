@@ -1057,6 +1057,76 @@ impl Store {
         Ok(())
     }
 
+    /// Ganti isi tabel `messages` (dan sinkronkan `messages_fts`) milik `session_id` secara
+    /// atomik dengan generasi riwayat hasil compaction/prune (port Hermes `commit_compaction`,
+    /// v0.5.41) agar `selen resume` berikutnya tidak memuat ulang ribuan pesan mentah dan tidak
+    /// mengulang compaction di setiap resume!
+    pub fn replace_session_messages(&self, session_id: &str, msgs: &[Message]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.materialize_if_pending(&conn, session_id)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM messages_fts WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let ts = now();
+        for msg in msgs {
+            let safe_blocks: Vec<Block> = msg
+                .content
+                .iter()
+                .map(|b| match b {
+                    Block::Text(t) => Block::Text(crate::security::redact_secrets(t)),
+                    Block::ToolUse { id, name, args } => {
+                        let raw = args.to_string();
+                        let red = crate::security::redact_secrets(&raw);
+                        let safe_args = if red == raw {
+                            args.clone()
+                        } else {
+                            serde_json::from_str(&red)
+                                .unwrap_or_else(|_| serde_json::json!({ "redacted": red }))
+                        };
+                        Block::ToolUse {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: safe_args,
+                        }
+                    }
+                    Block::ToolResult {
+                        id,
+                        content,
+                        is_error,
+                    } => Block::ToolResult {
+                        id: id.clone(),
+                        content: crate::security::redact_secrets(content),
+                        is_error: *is_error,
+                    },
+                    other => other.clone(),
+                })
+                .collect();
+            let content = blocks_to_json(&safe_blocks);
+            tx.execute(
+                "INSERT INTO messages (session_id, role, content, ts) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![session_id, role_str(msg.role), content, ts],
+            )?;
+            let msg_id = tx.last_insert_rowid();
+            if msg.role != Role::System {
+                let searchable = extract_searchable_text_from_blocks(&safe_blocks);
+                if !searchable.is_empty() {
+                    let _ = tx.execute(
+                        "INSERT INTO messages_fts (session_id, message_id, role, content_text) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![session_id, msg_id, role_str(msg.role), searchable],
+                    );
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(msgs.len())
+    }
+
     /// Muat ulang seluruh pesan sesi (urutan penyimpanan) untuk resume.
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>> {
         let conn = self.conn.lock().expect("mutex store poisoned");

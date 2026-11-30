@@ -1700,36 +1700,29 @@ async fn run_turn_inner(
         //   pesan > 20! Mutasi prefiks bergeser setiap langkah mematahkan prompt cache prefiks provider
         //   (Gemini/OpenAI/Anthropic) pada panggilan #11..#77; pemangkasan konteks sesi biasa kini
         //   sepenuhnya ditangani prune proaktif bergelombang dengan landasan histeresis (rearm runway).
-        // v0.5.39 (port eksak Hermes `agent/context_compressor_prune.py::reanchor_current_turn_user_idx`
-        // + `_keep_running_turn`): hitung ulang indeks pesan `Role::User` pembuka giliran aktif secara
-        // DINAMIS di setiap langkah agar tidak pernah basi pasca-`compact_messages_structured`, dan
-        // FAIL-CLOSED (lewati pruning giliran aktif) bila compaction menghapus seluruh baris `Role::User`.
+        // v0.5.39 + v0.5.41 (port eksak Hermes `reanchor_current_turn_user_idx` + episodic prune):
+        // - Pada giliran resume BACA-SAJA (`!protect_resume_reads`, mis. Resume E), tetap pangkas
+        //   hasil tool besar di luar 2 pesan terakhir agar resume ringan tetap <= 7.500 token.
+        // - Pada giliran resume EDIT/CODING (`protect_resume_reads == true`), HENTIKAN sliding prune
+        //   per-langkah yang dulu mematahkan prompt cache di setiap ronde >= 7 (cache hit jatuh ke ~32%!)
+        //   dan serahkan sepenuhnya ke prune proaktif bergelombang di bawah yang memiliki landasan
+        //   histeresis `proactive_prune_rearm_tokens` (menjaga prefiks 100% byte-identik -> cache hit ~85–95%!).
         let current_turn_start_idx = reanchor_current_turn_user_idx(messages);
         let protect_resume_reads = turn_requests_edit || !corrector.edited_files.is_empty();
-        let mut pruned_now = pruned_skills
-            + if lean_resume && step >= 2 {
-                if protect_resume_reads {
-                    match current_turn_start_idx {
-                        Some(ts) => prune_old_tool_results_with_archive_protecting_turn(
-                            messages,
-                            &prune_dir,
-                            2,
-                            Some(ts),
-                        ),
-                        None => 0,
-                    }
-                } else {
-                    prune_old_tool_results_with_archive_protecting_turn(
-                        messages,
-                        &prune_dir,
-                        2,
-                        None,
-                    )
-                }
-            } else {
-                0
-            };
-        if pruned_now > 0 {
+        let pruned_resume_readonly = if lean_resume && step >= 2 && !protect_resume_reads {
+            prune_old_tool_results_with_archive_protecting_turn(
+                messages,
+                &prune_dir,
+                2,
+                None,
+            )
+        } else {
+            0
+        };
+        let mut pruned_now = pruned_skills + pruned_resume_readonly;
+        // v0.5.41: hanya reset dedup/read_tracker bila hasil tool nyata dipangkas (bukan sekadar `skill_view`),
+        // agar model tidak membaca ulang berkas utuh yang masih ada di konteks!
+        if pruned_resume_readonly > 0 {
             dedup.clear_file_reads();
             if let Ok(mut tracker) = ctx.read_tracker.lock() {
                 tracker.reset_generation();
@@ -1804,6 +1797,14 @@ async fn run_turn_inner(
                     last_provider_prompt_tokens =
                         last_provider_prompt_tokens.saturating_sub(pres.reclaimed_tokens);
                     last_est_tokens_at_call = after_est;
+                    // v0.5.41 (port Hermes `rewrite_pruned_rows_in_place` / `commit_compaction`):
+                    // bila gelombang prune besar (>= 25 item) membersihkan riwayat panjang, tulis balik
+                    // ke SQLite secara atomik agar resume berikutnya tidak mengulang pemangkasan ribuan baris!
+                    if pres.pruned_count >= 25 {
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let _ = store.replace_session_messages(sid, messages);
+                        }
+                    }
                     let note = format!(
                         "✦ Prune proaktif konteks: {} item diringkas (~{} token dibebaskan, arsip tersimpan)",
                         pres.pruned_count, pres.reclaimed_tokens
@@ -1828,6 +1829,11 @@ async fn run_turn_inner(
                 None => eprintln!("[selen] compaction dua tahap dijalankan"),
             }
             *messages = compact_messages_structured(messages);
+            // v0.5.41 (port Hermes `commit_compaction`): simpan generasi pesan terkompresi secara
+            // atomik ke SQLite agar `selen resume` berikutnya langsung ramping tanpa mengulang compaction!
+            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                let _ = store.replace_session_messages(sid, messages);
+            }
             proactive_prune_rearm_tokens = 0;
             last_provider_prompt_tokens = 0;
             last_est_tokens_at_call = 0;
