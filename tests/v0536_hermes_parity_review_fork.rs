@@ -744,7 +744,10 @@ async fn v0536_fork_guards_whitelist_read_before_write_in_place_and_5000_token_c
         "patch tanpa old_text wajib ditolak in-place guard: {results}"
     );
     for &est in prov.seen_est_tokens.lock().unwrap().iter() {
-        assert!(est <= MAX_REVIEW_CALL_INPUT_TOKENS, "est={est} > 5000");
+        assert!(
+            est <= MAX_REVIEW_CALL_INPUT_TOKENS,
+            "est={est} > {MAX_REVIEW_CALL_INPUT_TOKENS}"
+        );
     }
 
     // Pastikan tidak ada nama Hermes di prompt beku maupun skema tool fork!

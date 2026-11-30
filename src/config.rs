@@ -505,7 +505,7 @@ pub struct ReviewCfg {
     /// Aktifkan Selena improvement (default: true; memakai `[aux]` bila diisi atau model utama sesi secara bawaan).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Batas anggaran total token per 1 kali jalan review (default: 6.000; tiap panggilan tetap dibatasi <= 5.000 token).
+    /// Batas anggaran total token per 1 event review (default: 27.000; tiap panggilan fork dibatasi <= 9.000 token).
     #[serde(default = "default_review_max_tokens")]
     pub max_tokens: u64,
     /// Cooldown minimum per sesi dalam menit (default: 10 menit).
@@ -520,7 +520,7 @@ pub struct ReviewCfg {
 }
 
 fn default_review_max_tokens() -> u64 {
-    6_000
+    crate::agent::review::DEFAULT_REVIEW_EVENT_MAX_TOKENS
 }
 fn default_review_cooldown_mins() -> u64 {
     10

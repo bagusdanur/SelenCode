@@ -1617,11 +1617,12 @@ impl Session {
             let mut out = format!(
                 "# Status Selena Improvement\n\
                  * aktif | {} | model: {model_str}\n\
-                 > batas | max_tokens={} (<=5000/call) · cooldown={} mnt · interval={} giliran · min_tool={}\n\
+                 > batas | max_tokens={} (<={}/call) · cooldown={} mnt · interval={} giliran · min_tool={}\n\
                  > staging | {} usulan menunggu persetujuan · {} cadangan patch siap `/review undo`\n\
                  {skip_line}",
                 if self.cfg.review.enabled { "ya" } else { "nonaktif" },
                 self.cfg.review.max_tokens,
+                crate::agent::review::MAX_REVIEW_CALL_INPUT_TOKENS,
                 self.cfg.review.cooldown_mins,
                 self.cfg.review.turns_interval,
                 self.cfg.review.min_tool_calls,

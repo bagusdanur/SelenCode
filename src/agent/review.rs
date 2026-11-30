@@ -2,7 +2,8 @@
 //! - Berjalan di latar (non-blocking) sesudah penutup terkirim sebagai fork agent berperkakas nyata
 //!   (`read_session_transcript`, `skills_list`, `skill_view`, `skill_manage`, `memory`) dengan
 //!   dispatch-side whitelist, awalan prompt beku sadar-cache (`FROZEN_REVIEW_SYSTEM_PROMPT`),
-//!   model utama sesi secara bawaan (atau override `[aux]`), dan pagu keras <= 5.000 token/panggilan.
+//!   model utama sesi secara bawaan (atau override `[aux]`), pagu keras <= 9.000 token/panggilan
+//!   (Addendum v0.5.36 / v0.5.39), dan pagu total per event bawaan 27.000 token (`review.max_tokens`).
 //! - Tulis langsung (direct commit): patch/edit/referensi pada skill mana pun (milik pengguna,
 //!   proyek, maupun `selena-improvement`), pembuatan skill baru di `<user_skills_dir>/improvement/`,
 //!   dan pembaruan memory langsung ter-commit dengan cadangan byte-for-byte di `review_backups`
@@ -35,8 +36,10 @@ use tokio::sync::mpsc;
 
 /// Jumlah minimum panggilan tool untuk helper review manual lama (kompatibilitas mundur tes).
 pub const AUTO_REVIEW_MIN_TOOLS: usize = 6;
-/// Pagu keras maksimum token input per panggilan review agar selalu <= 5.000 token/panggilan.
-pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 5_000;
+/// Pagu keras maksimum token input per panggilan review/fork (Addendum v0.5.36 / v0.5.39: naik 5.000 -> 9.000).
+pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 9_000;
+/// Pagu bawaan total token per event review/fork (3 × 9.000 = 27.000; menjaga fork tetap berbatas).
+pub const DEFAULT_REVIEW_EVENT_MAX_TOKENS: u64 = 27_000;
 /// Batas langkah maksimum fork review berperkakas dalam satu peristiwa review (v0.5.36).
 pub const MAX_REVIEW_FORK_STEPS: usize = 6;
 /// Daftar whitelist tool yang diizinkan di dalam fork review (dispatch-side enforcement).
@@ -53,7 +56,7 @@ const MAX_REF_FILE_BYTES: usize = 4 * 1024;
 
 /// Awalan system prompt BEKU (byte-identik lintas seluruh review & sesi) untuk prefix cache provider
 /// (>= 1.024 token untuk OpenAI/Anthropic/Gemini, sekaligus ramping ~1.150 token agar total
-/// panggilan termasuk skema tool fork & overhead gateway `ag/*` tetap ketat <= 5.000 token/panggilan).
+/// panggilan termasuk skema tool fork & overhead gateway `ag/*` tetap ketat <= 9.000 token/panggilan).
 pub const FROZEN_REVIEW_SYSTEM_PROMPT: &str = "\
 Kamu adalah modul Selena Improvement milik SelenCode — fork agent pasca-tugas yang meninjau sesi dan langsung memperbarui perpustakaan skill serta memory memakai tool nyata.\n\
 Bersikaplah AKTIF: bila ada koreksi pengguna, prosedur baru yang diajarkan, workaround non-trivial yang berhasil, atau skill yang keliru/usang, langsung tulis perubahannya sekarang (setiap penulisan otomatis dicadangkan untuk /review undo). Dilarang menyentuh berkas proyek; hanya tool whitelist (`read_session_transcript`, `skills_list`, `skill_view`, `skill_manage`, `memory`) yang diizinkan.\n\
@@ -244,7 +247,7 @@ pub enum ReviewSkipReason {
     BudgetExceeded,
     /// Snapshot `(session_id, messages.len())` sudah pernah ditinjau tuntas (anti-tembak ganda, Masalah 1 v0.5.25).
     AlreadyReviewed,
-    /// Bahkan digest minimal sesudah pemangkasan tetap melampaui pagu total request <= 5.000 token (Masalah 3 v0.5.25).
+    /// Bahkan digest minimal sesudah pemangkasan tetap melampaui pagu total request per panggilan (`MAX_REVIEW_CALL_INPUT_TOKENS`, default 9.000).
     DigestOverBudget,
 }
 
@@ -293,7 +296,7 @@ pub struct BgReviewOutcome {
     pub cache_write_tokens: u64,
     /// Jumlah panggilan provider individual dalam peristiwa review ini (v0.5.27 Masalah 2).
     pub calls_count: usize,
-    /// Token input terbesar dari satu panggilan individual dalam peristiwa ini (<= 5.000).
+    /// Token input terbesar dari satu panggilan individual dalam peristiwa ini (<= 9.000).
     pub max_call_input_tokens: u64,
     pub model: String,
     pub run_id: Option<i64>,
@@ -1066,7 +1069,11 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
     };
 
     // Tahapan pemangkasan progresif sampai TOTAL request (System beku + User) <= target_budget.
+    // v0.5.39 (Addendum 9.000/panggilan): dua tahap awal yang lebih kaya menampung transkrip panjang
+    // & skill lebih utuh, lalu menyusut bertahap bila pagu atau overhead gateway lebih sempit.
     let stages: &[(usize, usize, usize, usize, usize, bool, bool)] = &[
+        (1600, 2800, 3, 1200, 7500, false, false),
+        (1200, 2000, 3, 900, 4800, false, false),
         (900, 1200, 3, 700, 2600, false, false),
         (750, 1100, 2, 550, 2100, true, false),
         (600, 1000, 2, 400, 1650, true, false),
@@ -1427,7 +1434,7 @@ fn extract_no_change_reason(
     final_text: &str,
     parsed_json_reason: Option<&str>,
     messages: &[Message],
-    budget_stopped: bool,
+    budget_stop_reason: Option<&str>,
 ) -> String {
     let clean_cap = |raw: &str| -> String {
         let single = redact_secrets(raw)
@@ -1475,8 +1482,8 @@ fn extract_no_change_reason(
         }
     }
 
-    if budget_stopped {
-        return "pagu token per panggilan tercapai sebelum perubahan ditulis".to_string();
+    if let Some(reason) = budget_stop_reason {
+        return reason.to_string();
     }
     if session_had_foreground_skill_write(messages) {
         return "perubahan skill sudah diterapkan langsung oleh agent utama di sesi ini; tidak ada sisa perbaikan".to_string();
@@ -2442,7 +2449,8 @@ fn execute_review_fork_tool(
 /// idempoten, sadar-cache, & non-blocking:
 /// - Penjaga slot eksklusif in-process + `covered_msg_count` di DB mencegah tembak ganda.
 /// - Sinyal kelas-satu tertunda tidak pernah ditelan cooldown & dibersihkan sesudah tercakup.
-/// - Pagu total request diukur utuh <= `min(max_tokens, 5.000)` per panggilan (termasuk `tools[]` & overhead `ag/*`).
+/// - Pagu total request diukur utuh <= `min(max_tokens, 9.000)` per panggilan (termasuk `tools[]` & overhead `ag/*`),
+///   dengan pagu total per event bawaan `27.000` token (`cfg.review.max_tokens`).
 /// - Memakai awalan system prompt beku (`FROZEN_REVIEW_SYSTEM_PROMPT`) + mencatat `cache_read_tokens`.
 /// - Tulis langsung (direct commit) untuk skill & memory dengan cadangan byte-for-byte di `review_backups` (`/review undo`).
 /// - Review diam tanpa perubahan WAJIB mencatat `no_change_reason` di `review_runs`.
@@ -2513,7 +2521,7 @@ pub async fn run_background_review(
     let mut backup_ids: Vec<i64> = Vec::new();
     let mut last_reply_text = String::new();
     let mut parsed_json_reason: Option<String> = None;
-    let mut budget_stopped = false;
+    let mut budget_stop_reason: Option<&'static str> = None;
     let mut fallback_json_plan: Option<ReviewPlanResponse> = None;
 
     for step in 0..MAX_REVIEW_FORK_STEPS {
@@ -2526,7 +2534,13 @@ pub async fn run_background_review(
                     .saturating_add(gateway_overhead);
             }
             if step_est > call_cap {
-                budget_stopped = true;
+                budget_stop_reason = Some("pagu token per panggilan tercapai sebelum perubahan ditulis");
+                break;
+            }
+            // Pagar total per event review (Addendum v0.5.36 / v0.5.39): fork tidak boleh mengembara
+            // melampaui `cfg.review.max_tokens` (bawaan 27.000 token/event).
+            if in_tok.saturating_add(out_tok).saturating_add(step_est) > max_tokens {
+                budget_stop_reason = Some("pagu token total per event review tercapai sebelum perubahan ditulis");
                 break;
             }
         }
@@ -2559,17 +2573,24 @@ pub async fn run_background_review(
         cache_write = cache_write.saturating_add(usage.cache_write_tokens);
         let _ = store.record_review_usage_full(session_id, &model_name, usage);
 
-        // Jika satu panggilan aktual melewati anggaran keras (> 125% max_tokens), hentikan evaluasi diam-diam
-        // sambil mencatat alasan di `review_runs`.
-        if usage.input_tokens.saturating_add(usage.output_tokens)
-            > max_tokens.saturating_mul(5) / 4
-        {
+        // Jika panggilan aktual melampaui anggaran keras (> 125% call_cap per panggilan atau > 125% max_tokens per event),
+        // hentikan evaluasi diam-diam sambil mencatat alasan di `review_runs`.
+        if usage.input_tokens > call_cap.saturating_mul(5) / 4 {
             eprintln!(
-                "[selena-improvement] anggaran token terlampaui ({} > {}), menghentikan evaluasi diam-diam",
-                usage.input_tokens + usage.output_tokens,
+                "[selena-improvement] pagu per panggilan terlampaui ({} > {}), menghentikan evaluasi diam-diam",
+                usage.input_tokens,
+                call_cap
+            );
+            budget_stop_reason = Some("pagu token per panggilan tercapai sebelum perubahan ditulis");
+            break;
+        }
+        if in_tok.saturating_add(out_tok) > max_tokens.saturating_mul(5) / 4 {
+            eprintln!(
+                "[selena-improvement] pagu total per event terlampaui ({} > {}), menghentikan evaluasi diam-diam",
+                in_tok + out_tok,
                 max_tokens
             );
-            budget_stopped = true;
+            budget_stop_reason = Some("pagu token total per event review tercapai sebelum perubahan ditulis");
             break;
         }
 
@@ -3399,7 +3420,7 @@ pub async fn run_background_review(
             &last_reply_text,
             parsed_json_reason.as_deref(),
             messages,
-            budget_stopped,
+            budget_stop_reason,
         ))
     } else {
         None

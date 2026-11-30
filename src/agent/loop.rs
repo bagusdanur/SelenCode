@@ -13,7 +13,8 @@ use super::context::{
     head_tail_truncate, needs_compaction, proactive_prune_context_with_archive,
     proactive_prune_context_with_archive_protecting_turn, prune_old_skill_results_with_archive,
     prune_old_tool_results_with_archive_protecting_turn,
-    prune_oversized_pending_tool_batch_with_archive, session_archive_dir, spillover_if_needed,
+    prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
+    session_archive_dir, spillover_if_needed,
     spillover_with_preview,
 };
 use crate::tool_display::{
@@ -1598,12 +1599,6 @@ async fn run_turn_inner(
         .clone()
         .unwrap_or_else(|| "ephemeral".to_string());
     let prune_dir = session_archive_dir("pruned", &sid_for_archive);
-    // Indeks pesan user pembuka giliran aktif (adaptasi Hermes `_keep_running_turn`, v0.5.38):
-    // melindungi hasil `read_file` giliran aktif agar tidak diringkas sebelum `edit_file` dijalankan!
-    let active_turn_start_idx = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(0);
     let mut turn_tool_chars_used = 0usize;
     // v0.5.17 Masalah 2: JANGAN menggelembungkan pagu output tool per giliran hingga 180.000 char
     // hanya karena model di atas kertas berjendela 1M (mis. Gemini di 9Router). Skala hanya turun
@@ -1705,15 +1700,32 @@ async fn run_turn_inner(
         //   pesan > 20! Mutasi prefiks bergeser setiap langkah mematahkan prompt cache prefiks provider
         //   (Gemini/OpenAI/Anthropic) pada panggilan #11..#77; pemangkasan konteks sesi biasa kini
         //   sepenuhnya ditangani prune proaktif bergelombang dengan landasan histeresis (rearm runway).
+        // v0.5.39 (port eksak Hermes `agent/context_compressor_prune.py::reanchor_current_turn_user_idx`
+        // + `_keep_running_turn`): hitung ulang indeks pesan `Role::User` pembuka giliran aktif secara
+        // DINAMIS di setiap langkah agar tidak pernah basi pasca-`compact_messages_structured`, dan
+        // FAIL-CLOSED (lewati pruning giliran aktif) bila compaction menghapus seluruh baris `Role::User`.
+        let current_turn_start_idx = reanchor_current_turn_user_idx(messages);
         let protect_resume_reads = turn_requests_edit || !corrector.edited_files.is_empty();
         let mut pruned_now = pruned_skills
             + if lean_resume && step >= 2 {
-                prune_old_tool_results_with_archive_protecting_turn(
-                    messages,
-                    &prune_dir,
-                    2,
-                    protect_resume_reads.then_some(active_turn_start_idx),
-                )
+                if protect_resume_reads {
+                    match current_turn_start_idx {
+                        Some(ts) => prune_old_tool_results_with_archive_protecting_turn(
+                            messages,
+                            &prune_dir,
+                            2,
+                            Some(ts),
+                        ),
+                        None => 0,
+                    }
+                } else {
+                    prune_old_tool_results_with_archive_protecting_turn(
+                        messages,
+                        &prune_dir,
+                        2,
+                        None,
+                    )
+                }
             } else {
                 0
             };
@@ -1723,7 +1735,8 @@ async fn run_turn_inner(
                 tracker.reset_generation();
             }
         }
-        // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 + v0.5.38 (perlindungan `read_file` giliran aktif):
+        // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 + v0.5.38–v0.5.39 (port Hermes `reanchor_current_turn_user_idx`
+        // + `_LEAN_TAIL_KEEP_TOOL_ROUNDS = 6` + `_LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500`):
         // Pemangkasan proaktif 3-pass berdasarkan tekanan token riil, hanya menyala saat melewati
         // ambang pemicu DAN landasan rearm agar prefiks tetap stabil byte-identik di antara gelombang.
         if ctx.tool_budget.proactive_prune_tokens > 0 {
@@ -1743,28 +1756,34 @@ async fn run_turn_inner(
             if anchored_tokens >= proactive_trigger
                 && anchored_tokens >= proactive_prune_rearm_tokens
             {
-                let mut pres = proactive_prune_context_with_archive_protecting_turn(
-                    messages,
-                    &prune_dir,
-                    anchored_tokens,
-                    proactive_trigger,
-                    ctx.tool_budget.proactive_prune_min_reclaim_tokens,
-                    4,
-                    false,
-                    Some(active_turn_start_idx),
-                );
-                if pres.pruned_count == 0 && anchored_tokens >= proactive_trigger.saturating_mul(3) / 2 {
-                    pres = proactive_prune_context_with_archive_protecting_turn(
+                let pres = if let Some(ts) = current_turn_start_idx {
+                    let mut p = proactive_prune_context_with_archive_protecting_turn(
                         messages,
                         &prune_dir,
                         anchored_tokens,
                         proactive_trigger,
                         ctx.tool_budget.proactive_prune_min_reclaim_tokens,
-                        2,
+                        4,
                         false,
-                        Some(active_turn_start_idx),
+                        Some(ts),
                     );
-                }
+                    if p.pruned_count == 0 && anchored_tokens >= proactive_trigger.saturating_mul(3) / 2 {
+                        p = proactive_prune_context_with_archive_protecting_turn(
+                            messages,
+                            &prune_dir,
+                            anchored_tokens,
+                            proactive_trigger,
+                            ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                            2,
+                            false,
+                            Some(ts),
+                        );
+                    }
+                    p
+                } else {
+                    // Fail-closed Hermes `prune:running_turn_unknown`: tidak ada baris User yang tersisa.
+                    Default::default()
+                };
                 if pres.pruned_count > 0 {
                     pruned_now += pres.pruned_count;
                     dedup.clear_file_reads();

@@ -1446,10 +1446,79 @@ pub fn prune_old_tool_results_with_archive(
     prune_old_tool_results_with_archive_protecting_turn(messages, archive_dir, keep_tail_msgs, None)
 }
 
-/// Varian `prune_old_tool_results_with_archive` yang melindungi seluruh hasil `read_file`
-/// di dalam giliran aktif (`msg_idx >= active_turn_start`, adaptasi Hermes
-/// `agent/context_compressor_prune.py::_keep_running_turn`, Fase 2 #1 v0.5.38) agar kompresi
-/// tidak pernah memotong isi berkas yang baru dibaca sebelum `edit_file` selesai!
+/// Jumlah ronde tool terbaru pada ekor giliran aktif yang dilindungi utuh (port eksak Hermes
+/// `agent/context_compressor_tail.py::_LEAN_TAIL_KEEP_TOOL_ROUNDS = 6`, v0.5.39).
+pub const LEAN_TAIL_KEEP_TOOL_ROUNDS: usize = 6;
+
+/// Ambang minimum karakter hasil tool di giliran aktif yang lebih tua dari `LEAN_TAIL_KEEP_TOOL_ROUNDS`
+/// sebelum di-demote menjadi stub + arsip (port eksak Hermes
+/// `agent/context_compressor_tail.py::_LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500`, v0.5.39).
+pub const LEAN_TAIL_DEMOTE_MIN_CHARS: usize = 1_500;
+
+/// Cari ulang indeks baris `Role::User` pembuka giliran aktif (port eksak Hermes
+/// `agent/context_compressor_prune.py::reanchor_current_turn_user_idx` + `_keep_running_turn`).
+/// Mengembalikan `None` (fail-closed) bila compaction menghapus seluruh baris `Role::User` —
+/// pemanggil tidak boleh jatuh ke indeks `0`!
+pub fn reanchor_current_turn_user_idx(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| m.role == Role::User)
+}
+
+/// Validasi batas `active_turn_start` mengikuti kontrak fail-closed Hermes `_keep_running_turn`:
+/// - `None` => tidak ada perlindungan giliran aktif (situs lintas-giliran / pra-giliran).
+/// - `Some(ts)` dengan `messages[ts].role == Role::User` => `Ok(Some(ts))`.
+/// - `Some(ts)` yang keluar batas atau bukan `Role::User` (mis. indeks basi pasca-compaction)
+///   => `Err(())` agar pemangkasan dilewati secara fail-closed!
+fn validate_running_turn_start(
+    messages: &[Message],
+    active_turn_start: Option<usize>,
+) -> Result<Option<usize>, ()> {
+    match active_turn_start {
+        None => Ok(None),
+        Some(ts) => {
+            if ts < messages.len() && messages[ts].role == Role::User {
+                Ok(Some(ts))
+            } else {
+                Err(())
+            }
+        }
+    }
+}
+
+/// Kumpulkan indeks pesan `Role::Tool` milik `LEAN_TAIL_KEEP_TOOL_ROUNDS` (6) ronde tool terbaru
+/// di dalam giliran aktif (`turn_start..messages.len()`), port langsung dari Hermes
+/// `agent/context_compressor_tail.py::demote_stale_tail_tools`.
+/// Pesan `Role::Tool` berurutan (`prev_idx - i == 1`) dihitung sebagai satu ronde tool yang sama.
+fn protected_active_tool_round_indices(
+    messages: &[Message],
+    turn_start: usize,
+) -> std::collections::HashSet<usize> {
+    let mut rounds_seen = 0usize;
+    let mut protected = std::collections::HashSet::new();
+    let mut prev_idx: Option<usize> = None;
+    for i in (turn_start..messages.len()).rev() {
+        if messages[i].role != Role::Tool {
+            continue;
+        }
+        if prev_idx.map(|p| p - i > 1).unwrap_or(true) {
+            rounds_seen += 1;
+        }
+        prev_idx = Some(i);
+        if rounds_seen > LEAN_TAIL_KEEP_TOOL_ROUNDS {
+            break;
+        }
+        protected.insert(i);
+    }
+    protected
+}
+
+/// Varian `prune_old_tool_results_with_archive` yang mengikuti mekanisme Hermes asli
+/// (`agent/context_compressor_prune.py::_keep_running_turn` +
+/// `agent/context_compressor_tail.py::demote_stale_tail_tools`, v0.5.38–v0.5.39):
+/// - Fail-closed (`return 0`) bila `active_turn_start = Some(ts)` tidak menunjuk baris `Role::User`.
+/// - Melindungi utuh seluruh hasil tool dalam `LEAN_TAIL_KEEP_TOOL_ROUNDS` (6) ronde tool terbaru
+///   pada giliran aktif (`i >= ts`).
+/// - Pada giliran maraton (> 6 ronde), hasil tool yang lebih tua dari 6 ronde dan berukuran
+///   `>= LEAN_TAIL_DEMOTE_MIN_CHARS` (1.500 char) diarsipkan lalu di-demote jadi stub 1 baris.
 pub fn prune_old_tool_results_with_archive_protecting_turn(
     messages: &mut [Message],
     archive_dir: &Path,
@@ -1462,27 +1531,36 @@ pub fn prune_old_tool_results_with_archive_protecting_turn(
     if messages.len() <= keep_tail_msgs {
         return 0;
     }
+    let Ok(valid_turn_start) = validate_running_turn_start(messages, active_turn_start) else {
+        return 0;
+    };
     let cutoff = messages.len() - keep_tail_msgs;
+    let protected_rounds = valid_turn_start
+        .map(|ts| protected_active_tool_round_indices(messages, ts))
+        .unwrap_or_default();
     // Kumpulkan (msg_idx, block_idx, tool_name) sebelum memutasi agar borrow checker bersih.
     let mut targets: Vec<(usize, usize, String, String)> = Vec::new();
     for i in 0..cutoff {
         if messages[i].role != Role::Tool {
             continue;
         }
+        let in_active_turn = valid_turn_start.is_some_and(|ts| i >= ts);
+        if in_active_turn && protected_rounds.contains(&i) {
+            continue;
+        }
+        let min_chars = if in_active_turn {
+            LEAN_TAIL_DEMOTE_MIN_CHARS
+        } else {
+            MIN_PRUNE_CHARS + 1
+        };
         for (bi, b) in messages[i].content.iter().enumerate() {
             if let Block::ToolResult { id, content, .. } = b {
-                if content.chars().count() > MIN_PRUNE_CHARS
+                if content.chars().count() >= min_chars
                     && !content.starts_with("[Hasil ")
                     && !content.contains("diringkas — arsip:")
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(messages, i, id);
-                    // Lindungi hasil `read_file` di giliran aktif agar `edit_file` tidak kehilangan teks akurat!
-                    if tname == "read_file"
-                        && active_turn_start.map(|ts| i >= ts).unwrap_or(false)
-                    {
-                        continue;
-                    }
                     targets.push((i, bi, id.clone(), tname));
                 }
             }
@@ -1575,9 +1653,12 @@ pub fn proactive_prune_context_with_archive(
     )
 }
 
-/// Varian `proactive_prune_context_with_archive` yang melindungi seluruh hasil `read_file`
-/// di giliran berjalan (`msg_idx >= active_turn_start`) saat `!force_emergency`
-/// (port Hermes `agent/context_compressor_prune.py::_keep_running_turn`, Fase 2 #1 v0.5.38).
+/// Varian `proactive_prune_context_with_archive` yang mengikuti mekanisme Hermes asli
+/// (`agent/context_compressor_prune.py::_keep_running_turn` +
+/// `agent/context_compressor_tail.py::demote_stale_tail_tools`, v0.5.38–v0.5.39):
+/// saat `!force_emergency`, fail-closed bila `active_turn_start` tidak menunjuk baris `Role::User`,
+/// melindungi `LEAN_TAIL_KEEP_TOOL_ROUNDS` (6) ronde tool terbaru di giliran aktif secara utuh,
+/// dan hanya men-demote hasil tool giliran aktif yang lebih tua dari 6 ronde bila `>= 1.500` char.
 #[allow(clippy::too_many_arguments)]
 pub fn proactive_prune_context_with_archive_protecting_turn(
     messages: &mut [Message],
@@ -1601,6 +1682,14 @@ pub fn proactive_prune_context_with_archive_protecting_turn(
     if !force_emergency && (trigger_tokens == 0 || current_tokens < trigger_tokens) {
         return ProactivePruneResult::default();
     }
+    let valid_turn_start = if force_emergency {
+        None
+    } else {
+        match validate_running_turn_start(messages, active_turn_start) {
+            Ok(ts) => ts,
+            Err(()) => return ProactivePruneResult::default(),
+        }
+    };
 
     // Selaraskan batas ekor mundur agar tidak membelah pesan Tool paralel (SelenCode `_align_boundary_backward`).
     let mut boundary = messages.len().saturating_sub(keep_tail_msgs);
@@ -1657,27 +1746,35 @@ pub fn proactive_prune_context_with_archive_protecting_turn(
     } else {
         MIN_RESULT_PRUNE_CHARS
     };
+    let protected_rounds = if force_emergency {
+        std::collections::HashSet::new()
+    } else {
+        valid_turn_start
+            .map(|ts| protected_active_tool_round_indices(&cand, ts))
+            .unwrap_or_default()
+    };
     let mut res_targets: Vec<(usize, usize, String, String)> = Vec::new();
     for i in 0..boundary {
         if cand[i].role != Role::Tool {
             continue;
         }
+        let in_active_turn = !force_emergency && valid_turn_start.is_some_and(|ts| i >= ts);
+        if in_active_turn && protected_rounds.contains(&i) {
+            continue;
+        }
+        let effective_min_chars = if in_active_turn {
+            LEAN_TAIL_DEMOTE_MIN_CHARS
+        } else {
+            min_res_chars + 1
+        };
         for (bi, b) in cand[i].content.iter().enumerate() {
             if let Block::ToolResult { id, content, .. } = b {
-                if content.chars().count() > min_res_chars
+                if content.chars().count() >= effective_min_chars
                     && !content.starts_with("[Hasil ")
                     && !content.contains("diringkas — arsip:")
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(&cand, i, id);
-                    // Pada pemangkasan proaktif non-darurat, JANGAN meringkas hasil `read_file`
-                    // milik giliran aktif agar `edit_file` tetap melihat isi berkas utuh!
-                    if !force_emergency
-                        && tname == "read_file"
-                        && active_turn_start.map(|ts| i >= ts).unwrap_or(false)
-                    {
-                        continue;
-                    }
                     res_targets.push((i, bi, id.clone(), tname));
                 }
             }
@@ -1720,6 +1817,10 @@ pub fn proactive_prune_context_with_archive_protecting_turn(
     // atau `edit_file.old/new` jumbo) agar payload penulisan berkas penuh tidak terus dikirim ulang.
     for msg_idx in 0..boundary {
         if cand[msg_idx].role != Role::Assistant {
+            continue;
+        }
+        // Lindungi juga panggilan tool milik `LEAN_TAIL_KEEP_TOOL_ROUNDS` ronde terbaru pada giliran aktif.
+        if !force_emergency && protected_rounds.contains(&(msg_idx + 1)) {
             continue;
         }
         for (bi, b) in cand[msg_idx].content.iter_mut().enumerate() {
