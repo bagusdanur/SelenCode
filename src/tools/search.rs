@@ -99,7 +99,7 @@ impl Tool for SearchText {
             .build()
             .map_err(|e| {
                 anyhow!(
-                    "regex '{query}' tidak valid: {e}. Bila mencari teks literal (berisi karakter khusus seperti `[](){}?+*`), ulangi dengan `fixed_strings: true`."
+                    "regex '{query}' tidak valid: {e}. Bila mencari teks literal (berisi karakter khusus seperti `[](){{}}?+*`), ulangi dengan `fixed_strings: true`."
                 )
             })?;
 
