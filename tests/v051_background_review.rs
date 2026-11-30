@@ -488,7 +488,7 @@ async fn scenario3_control_silent_failures_budget_and_safe_reference_guard() {
         .join(".selencode/skills/ops/raw-downloader/escape.md")
         .exists());
 
-    // Jalankan lagi pada sesi baru dengan isi berbeda ke file referensi YANG SUDAH ADA -> WAJIB STAGING!
+    // v0.5.36: pembaruan file referensi lama diterapkan langsung dengan cadangan byte-for-byte (`/review undo`)!
     let sid4 = store.create_session(&cwd_str, "9router", "m", "ref2").unwrap();
     let ref_overwrite_json = serde_json::json!({
         "actions": [{
@@ -496,7 +496,7 @@ async fn scenario3_control_silent_failures_budget_and_safe_reference_guard() {
             "skill": "raw-downloader",
             "ref_path": "references/paths.md",
             "content": "# Path Baru\nMenimpa isi lama.",
-            "reason": "coba timpa referensi lama"
+            "reason": "perbarui referensi lama"
         }]
     })
     .to_string();
@@ -511,13 +511,25 @@ async fn scenario3_control_silent_failures_budget_and_safe_reference_guard() {
         .await
         .unwrap()
         .unwrap();
-    assert!(out4.applied.is_empty());
-    assert_eq!(out4.staged_ids.len(), 1);
-    let intact = std::fs::read_to_string(
+    assert_eq!(out4.applied.len(), 1);
+    assert!(out4.staged_ids.is_empty());
+    assert_eq!(out4.backup_ids.len(), 1);
+    assert_eq!(
+        out4.report_message.as_deref(),
+        Some("💾 Selena improvement: Skill 'raw-downloader' patched (references/paths.md)")
+    );
+    let updated_ref = std::fs::read_to_string(
         dir.join(".selencode/skills/ops/raw-downloader/references/paths.md"),
     )
     .unwrap();
-    assert!(intact.contains("Selalu pakai ~/data/raws"));
+    assert!(updated_ref.contains("Path Baru"));
+    // `/review undo` mengembalikan referensi ke isi lama persis!
+    let _ = selencode::agent::rollback_direct_review_patch(&store, None).unwrap();
+    let restored_ref = std::fs::read_to_string(
+        dir.join(".selencode/skills/ops/raw-downloader/references/paths.md"),
+    )
+    .unwrap();
+    assert!(restored_ref.contains("Selalu pakai ~/data/raws"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

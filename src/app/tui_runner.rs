@@ -109,7 +109,7 @@ async fn tui_worker(
                                 return;
                             }
                             let outcome = tokio::select! {
-                                res = tokio::time::timeout(Duration::from_secs(25), job.run(false)) => match res {
+                                res = tokio::time::timeout(Duration::from_secs(60), job.run(false)) => match res {
                                     Ok(Ok(Some(o))) => o,
                                     _ => return,
                                 },
@@ -695,7 +695,7 @@ async fn tui_worker(
                             return;
                         }
                         let outcome = tokio::select! {
-                            res = tokio::time::timeout(Duration::from_secs(25), job.run(false)) => match res {
+                            res = tokio::time::timeout(Duration::from_secs(60), job.run(false)) => match res {
                                 Ok(Ok(Some(o))) => o,
                                 _ => return,
                             },
@@ -840,7 +840,7 @@ async fn tui_worker(
                 let _ = s.poll_cli_watches_on_close(false).await;
                 // Jalankan review latar akhir sesi bila substantif (disimpan agar tampil di sesi berikutnya).
                 if let Some(job) = s.prepare_bg_review_job(true) {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), job.run(false)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(20), job.run(false)).await;
                 }
                 break;
             }

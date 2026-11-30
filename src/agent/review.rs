@@ -1,14 +1,16 @@
-//! Selena Improvement — review belajar pasca-tugas untuk SelenCode (v0.5.24):
-//! - Berjalan di latar (non-blocking) sesudah penutup terkirim, pada model utama sesi secara bawaan
-//!   (atau override `[aux] review_model` / `compression_model` bila terisi), dengan awalan prompt beku
-//!   sadar cache (`FROZEN_REVIEW_SYSTEM_PROMPT`) dan pagu keras <= 5.000 token/panggilan.
-//! - Skill BARU karya review lahir di `<user_skills_dir>/improvement/<nama>/SKILL.md` dengan
-//!   penanda frontmatter `origin: selena-improvement`, terindeks lintas sesi dengan presedensi lebih
-//!   rendah dari skill pengguna.
-//! - Hanya skill berpenanda `origin: selena-improvement` yang boleh ditambal langsung (wajib
-//!   read-before-write + cadangan putar balik di `review_backups`). Setiap perubahan atas skill karya
-//!   pengguna (tambal, timpa, hapus) selalu ditahan ke staging `review_proposals` (`/review approve`).
-//! - Format laporan tunggal resmi: `💾 Selena improvement: ...` (diam bila nol perubahan).
+//! Selena Improvement — review belajar pasca-tugas untuk SelenCode (v0.5.36):
+//! - Berjalan di latar (non-blocking) sesudah penutup terkirim sebagai fork agent berperkakas nyata
+//!   (`read_session_transcript`, `skills_list`, `skill_view`, `skill_manage`, `memory`) dengan
+//!   dispatch-side whitelist, awalan prompt beku sadar-cache (`FROZEN_REVIEW_SYSTEM_PROMPT`),
+//!   model utama sesi secara bawaan (atau override `[aux]`), dan pagu keras <= 5.000 token/panggilan.
+//! - Tulis langsung (direct commit): patch/edit/referensi pada skill mana pun (milik pengguna,
+//!   proyek, maupun `selena-improvement`), pembuatan skill baru di `<user_skills_dir>/improvement/`,
+//!   dan pembaruan memory langsung ter-commit dengan cadangan byte-for-byte di `review_backups`
+//!   sehingga `/review undo` selalu dapat memutar balik perubahan.
+//! - Hanya aksi destruktif penghapusan (`delete_skill`/`delete_memory`) atau koreksi tanpa jangkar
+//!   yang tetap ditahan ke staging `review_proposals`.
+//! - Format laporan tunggal resmi (identitas Selen): `💾 Selena improvement: ...` (diam bila nol
+//!   perubahan, namun `no_change_reason` WAJIB tercatat di `review_runs` agar setiap diam dapat diaudit).
 
 use crate::agent::context::{analyze_token_breakdown, prune_old_tool_results};
 use crate::config::Config;
@@ -21,9 +23,10 @@ use crate::skills::{
 };
 use crate::store::{normalize_memory_category, ReviewProposal, Store};
 use crate::tools::skill::ManageSkill;
-use crate::tools::{Ctx, Tool};
+use crate::tools::{schema, Ctx, Tool};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -34,57 +37,52 @@ use tokio::sync::mpsc;
 pub const AUTO_REVIEW_MIN_TOOLS: usize = 6;
 /// Pagu keras maksimum token input per panggilan review agar selalu <= 5.000 token/panggilan.
 pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 5_000;
+/// Batas langkah maksimum fork review berperkakas dalam satu peristiwa review (v0.5.36).
+pub const MAX_REVIEW_FORK_STEPS: usize = 6;
+/// Daftar whitelist tool yang diizinkan di dalam fork review (dispatch-side enforcement).
+pub const ALLOWED_REVIEW_TOOLS: &[&str] = &[
+    "read_session_transcript",
+    "skills_list",
+    "skill_view",
+    "skill_manage",
+    "memory",
+];
 
 const MAX_DIGEST_BYTES: usize = 6 * 1024;
 const MAX_REF_FILE_BYTES: usize = 4 * 1024;
 
 /// Awalan system prompt BEKU (byte-identik lintas seluruh review & sesi) untuk prefix cache provider
-/// (>= 1.024 token untuk OpenAI/Anthropic/Gemini langsung, sekaligus ramping ~1.150 token agar
-/// total panggilan termasuk overhead gateway `ag/*` ~2.086 token tetap ketat <= 5.000 token/panggilan).
+/// (>= 1.024 token untuk OpenAI/Anthropic/Gemini, sekaligus ramping ~1.150 token agar total
+/// panggilan termasuk skema tool fork & overhead gateway `ag/*` tetap ketat <= 5.000 token/panggilan).
 pub const FROZEN_REVIEW_SYSTEM_PROMPT: &str = "\
-Kamu adalah modul Selena Improvement milik SelenCode (review belajar pasca-tugas di latar).\n\
-Tugasmu: tinjau transkrip sesi, indeks & isi skill relevan yang baru dibaca segar, serta catatan memory, lalu keluarkan HANYA satu objek JSON valid tanpa teks lain:\n\
-{\"actions\": [...]}\n\
+Kamu adalah modul Selena Improvement milik SelenCode — fork agent pasca-tugas yang meninjau sesi dan langsung memperbarui perpustakaan skill serta memory memakai tool nyata.\n\
+Bersikaplah AKTIF: bila ada koreksi pengguna, prosedur baru yang diajarkan, workaround non-trivial yang berhasil, atau skill yang keliru/usang, langsung tulis perubahannya sekarang (setiap penulisan otomatis dicadangkan untuk /review undo). Dilarang menyentuh berkas proyek; hanya tool whitelist (`read_session_transcript`, `skills_list`, `skill_view`, `skill_manage`, `memory`) yang diizinkan.\n\
 \n\
-SINYAL WAJIB TINDAK:\n\
-1. Koreksi eksplisit pengguna atas path, flag, format, atau alur kerja (sinyal kelas-satu).\n\
-2. Teknik/workaround non-trivial yang terbukti berhasil sesudah kegagalan terpulihkan.\n\
-3. Skill termuat ternyata salah, bertentangan, atau usang dibanding kenyataan sesi.\n\
-4. Kelas teknik baru yang berulang lintas-sesi walau belum ada skill relevan.\n\
+SINYAL WAJIB TINDAK (satu saja sudah cukup):\n\
+1. Koreksi eksplisit pengguna atas path, flag, perintah, gaya, format, atau alur kerja (sinyal kelas-satu).\n\
+2. Pola, SOP, atau prosedur baru yang diajarkan pengguna untuk dipakai ulang lintas sesi.\n\
+3. Workaround/teknik non-trivial yang terbukti berhasil sesudah kegagalan terpulihkan.\n\
+4. Skill yang dimuat/disebut ternyata salah, kurang langkah, bertentangan, atau usang.\n\
 \n\
-URUTAN PREFERENSI (PERHATIKAN RELEVANSI TOPIK):\n\
-(1) `patch_skill` pada skill termuat — HANYA JIKA skill itu RELEVAN secara topik. DILARANG memaksakan topik lain ke skill yang kebetulan terbuka.\n\
-(2) `patch_skill` pada skill payung lain — HANYA JIKA relevan secara topik.\n\
-(3) `add_skill_reference` (`references/`/`templates/`/`scripts/`) untuk rincian pendukung pada skill relevan.\n\
-(4) `create_skill` — PILIHAN WAJIB DAN TEPAT bila pelajaran membentuk kelas teknik BARU lintas-sesi dan TIDAK ADA skill relevan secara topik di katalog (meskipun ada skill lain seperti `systematic-debugging`).\n\
-(5) `add_memory` — hanya fakta/preferensi sempit 1 baris (bukan prosedur multi-langkah).\n\
+URUTAN PREFERENSI SKILL (PERHATIKAN RELEVANSI TOPIK):\n\
+1. `skill_manage(action=\"patch\")` pada skill yang dimuat/disebut — HANYA JIKA RELEVAN secara topik. Berlaku untuk SEMUA skill (pengguna, proyek, maupun `selena-improvement`); jangan paksakan topik asing ke skill yang kebetulan terbuka.\n\
+2. `skill_manage(action=\"patch\")` pada skill payung lain yang RELEVAN secara topik (`skills_list` + `skill_view`).\n\
+3. `skill_manage(action=\"write_file\")` untuk file pendukung (`references/<topik>.md`, `templates/...`, `scripts/...`) pada skill relevan.\n\
+4. `skill_manage(action=\"create\")` — PILIHAN WAJIB DAN TEPAT bila pelajaran membentuk kelas prosedur BARU lintas-sesi dan TIDAK ADA skill relevan secara topik di katalog (meski ada skill lain seperti `systematic-debugging`). Pakai nama kebab-case tingkat kelas tugas.\n\
+5. `memory(action=\"add\"|\"replace\")` — fakta lingkungan 1 baris (`target=\"memory\"`) atau preferensi pemilik (`target=\"profile\"`); satu fakta masuk SATU wadah saja.\n\
 \n\
-ATURAN LAPISAN PELAJARAN & ANTI-KONTRADIKSI:\n\
-- Tulis aturan imperatif tergeneralisasi + 1 klausa sebab (BUKAN narasi kejadian, tanpa nomor PR/tiket/tanggal).\n\
-- ATURAN KERAS KOREKSI: jika skill punya baris/langkah keliru, WAJIB ganti DI TEMPATNYA dengan `old_snippet` (salin persis dari SKILL.md yang dibaca) dan `new_snippet` pengganti bersih. DILARANG membiarkan aturan keliru utuh lalu menempel bantahan/'UPDATE:'/'Catatan:' di bawahnya!\n\
-- Pakai `append_section` HANYA untuk seksi baru yang tidak bertentangan dengan isi lama.\n\
+ATURAN KERAS:\n\
+- READ-BEFORE-WRITE: sebelum `patch`/`edit` SKILL.md atau menimpa file pendukung lama, pastikan isinya sudah dibaca segar di prompt atau panggil `skill_view` dulu. Membuat skill/file pendukung baru tidak perlu baca sebelumnya.\n\
+- PATCH IN-PLACE: bila skill memuat aturan keliru, WAJIB ganti DI TEMPATNYA memakai `old_text` (salin persis) dan `new_text` bersih. DILARANG membiarkan aturan keliru utuh lalu menempel 'UPDATE:'/'Catatan:' di bawahnya.\n\
+- Tulis aturan imperatif tergeneralisasi + 1 klausa sebab (tanpa narasi insiden, tanggal, nomor PR/tiket, atau rahasia).\n\
 \n\
-JANGAN TANGKAP (kembalikan {\"actions\":[]}):\n\
-- Gagal lingkungan sementara (binary/kredensial/paket hilang), klaim negatif tentang tool ('tool X rusak'), error sesaat tanpa pola ulang, narasi sekali jalan, kegagalan tak terselesaikan, rahasia/API key, atau sesi bersih tanpa pelajaran.\n\
+JANGAN TANGKAP: gagal lingkungan sementara (binary/kredensial/paket hilang), klaim negatif tentang tool, error sesaat, narasi sekali jalan, kegagalan belum terselesaikan, rahasia/token, atau perbaikan skill yang SUDAH diterapkan agent utama di sesi ini.\n\
 \n\
-CONTOH TERAPAN:\n\
-- Contoh A (Koreksi di tempatnya — WAJIB vs DITOLAK):\n\
-  Skill punya: `2. Kirim ke /tmp/staging.` Koreksi user: pakai `/var/lib/releases` karena `/tmp` hilang saat reboot.\n\
-  SALAH (ditolak): `{\"actions\":[{\"action\":\"patch_skill\",\"skill\":\"deploy\",\"append_section\":\"Catatan: pakai /var/lib/releases.\",\"reason\":\"koreksi\"}]}`\n\
-  BENAR: `{\"actions\":[{\"action\":\"patch_skill\",\"skill\":\"deploy\",\"old_snippet\":\"2. Kirim ke /tmp/staging.\",\"new_snippet\":\"2. Kirim ke /var/lib/releases karena direktori temporer hilang saat reboot.\",\"reason\":\"ganti path deploy di tempatnya\"}]}`\n\
-- Contoh B (Teknik kelas-baru walau ada skill lain tak relevan -> `create_skill`):\n\
-  `{\"actions\":[{\"action\":\"create_skill\",\"skill\":\"sqlite-safe-migration\",\"description\":\"Migrasi skema SQLite aman tanpa lock\",\"body\":\"# SQLite Safe Migration\\n\\n1. Setel PRAGMA busy_timeout=5000 sebelum DDL karena koneksi paralel langsung gagal bila timeout 0.\",\"tags\":[\"sqlite\",\"migration\"],\"reason\":\"prosedur migrasi SQLite lintas sesi\"}]}`\n\
+CONTOH SINGKAT:\n\
+- Koreksi skill: panggil `skill_manage(action=\"patch\", name=\"deploy\", old_text=\"2. Kirim ke /tmp/staging.\", new_text=\"2. Kirim ke /var/lib/releases karena /tmp hilang saat reboot.\", reason=\"ganti path deploy di tempatnya\")`.\n\
+- Tanpa perubahan: akhiri tepat 1 baris `TIDAK_BERUBAH: <alasan spesifik>` (mis. `TIDAK_BERUBAH: skill 'deploy' sudah diperbaiki agent utama pada giliran 2`).\n\
 \n\
-SKEMA JSON:\n\
-1. {\"action\":\"patch_skill\",\"skill\":\"<kebab>\",\"old_snippet\":\"<teks lama persis>\",\"new_snippet\":\"<teks baru>\",\"append_section\":\"<opsional non-koreksi>\",\"reason\":\"<=60 char\"}\n\
-2. {\"action\":\"create_skill\",\"skill\":\"<kebab>\",\"description\":\"<=80 char\",\"body\":\"<markdown>\",\"tags\":[\"t\"],\"reason\":\"<=60 char\"}\n\
-3. {\"action\":\"add_skill_reference\",\"skill\":\"<kebab>\",\"ref_path\":\"references/<x>.md\",\"content\":\"<md>\",\"reason\":\"<=60 char\"}\n\
-4. {\"action\":\"add_memory\",\"category\":\"arch|commands|conventions|decisions|issues|tasks|general\",\"scope\":\"project|global\",\"content\":\"<fakta>\",\"reason\":\"<=60 char\"}\n\
-5. {\"action\":\"delete_memory\",\"memory_id\":1,\"reason\":\"...\"}\n\
-6. {\"action\":\"overwrite_memory\",\"memory_id\":1,\"category\":\"...\",\"new_content\":\"...\",\"reason\":\"...\"}\n\
-7. {\"action\":\"delete_skill\",\"skill\":\"<kebab>\",\"reason\":\"...\"}\n\
-8. {\"action\":\"overwrite_skill\",\"skill\":\"<kebab>\",\"body\":\"<md>\",\"reason\":\"...\"}\n\
-Dilarang sentuh berkas proyek. Bila tak ada pelajaran konkret -> {\"actions\":[]}";
+ALUR FORK: bila perlu, panggil `skill_view`/`skills_list`/`read_session_transcript` dulu, lalu panggil `skill_manage`/`memory` langsung. Diam tanpa alasan tidak sah.";
 
 // ---------- Legacy manual helper (`/skills review` & tes kompatibilitas mundur) ----------
 
@@ -275,6 +273,8 @@ pub struct AppliedReviewChange {
     pub backup_id: Option<i64>,
     /// Cakupan store target perubahan (`"user"`, `"project"`, atau `"memory"`).
     pub scope: String,
+    /// True hanya bila target adalah salinan proyek eksplisit yang menimpa skill store pengguna.
+    pub shadows_user: bool,
 }
 
 /// Hasil satu kali jalan Selena improvement.
@@ -285,6 +285,8 @@ pub struct BgReviewOutcome {
     /// Tepat satu pesan ringkas bergaya `💾 Selena improvement: ...` bila ada hasil,
     /// atau `None` bila tidak ada temuan (anti-spam).
     pub report_message: Option<String>,
+    /// Alasan internal ketika review berakhir tanpa perubahan (selalu tercatat di `review_runs`, v0.5.36).
+    pub no_change_reason: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -352,6 +354,19 @@ pub fn has_user_correction(messages: &[Message]) -> bool {
         "outdated",
         "obsolete",
         "no longer used",
+        "setiap kali",
+        "prosedurnya",
+        "ingat pola",
+        "ingat aturan",
+        "standar kami",
+        "aturan di sini",
+        "dari sekarang",
+        "pola baru",
+        "ajarkan",
+        "from now on",
+        "remember this",
+        "whenever you",
+        "teach you",
     ];
 
     let user_texts: Vec<String> = messages
@@ -372,8 +387,8 @@ pub fn has_user_correction(messages: &[Message]) -> bool {
 
     for (idx, text) in user_texts.iter().enumerate() {
         let matches_cue = CORRECTION_CUES.iter().any(|cue| text.contains(cue));
-        // Koreksi di giliran ke-2 dst. selalu dihitung; di giliran pertama hanya bila jelas
-        // memuat penegasan koreksi / catatan usang / aturan permanen.
+        // Koreksi / pengajaran prosedur di giliran ke-2 dst. selalu dihitung; di giliran pertama hanya bila jelas
+        // memuat penegasan koreksi / catatan usang / aturan permanen atau pola baru yang diajarkan.
         if idx > 0 && matches_cue {
             return true;
         }
@@ -385,8 +400,18 @@ pub fn has_user_correction(messages: &[Message]) -> bool {
                 || text.contains("koreksi")
                 || text.contains("yang benar")
                 || text.contains("mulai sekarang")
+                || text.contains("dari sekarang")
                 || text.contains("selalu pakai")
-                || text.contains("jangan pakai"))
+                || text.contains("selalu gunakan")
+                || text.contains("jangan pakai")
+                || text.contains("setiap kali")
+                || text.contains("prosedurnya")
+                || text.contains("ingat pola")
+                || text.contains("ingat aturan")
+                || text.contains("standar kami")
+                || text.contains("from now on")
+                || text.contains("remember this")
+                || text.contains("whenever you"))
         {
             return true;
         }
@@ -441,16 +466,16 @@ pub fn has_skill_activity(messages: &[Message]) -> bool {
 }
 
 /// Sinyal bernilai tinggi yang pantas memicu Selena improvement segera sesudah giliran selesai:
-/// koreksi pengguna, kegagalan yang dipulihkan di dalam sesi, atau pemakaian/pembuatan skill
-/// pada tugas dengan kerja nyata.
+/// koreksi/pengajaran eksplisit pengguna, kegagalan yang dipulihkan di dalam sesi, atau tugas besar.
+/// Catatan (v0.5.36): sekadar membaca skill (`skill_view`) pada giliran 1 tanpa koreksi/error TIDAK
+/// lagi menembak lebih awal di tengah sesi agar tidak membakar cooldown 10 menit sebelum koreksi
+/// pengguna tiba pada giliran ke-2; sesi pemakai skill tetap tercakup oleh `is_session_substantive`
+/// saat akhir sesi maupun interval berkala.
 pub fn has_valuable_review_signal(messages: &[Message], min_tool_calls: usize) -> bool {
     if has_user_correction(messages) {
         return true;
     }
     if has_recovered_failure(messages) {
-        return true;
-    }
-    if has_skill_activity(messages) && count_tool_calls_in_messages(messages) >= 2 {
         return true;
     }
     // Tugas besar (>= max(10, min_tool_calls * 2) panggilan tool) juga layak ditinjau.
@@ -1035,7 +1060,8 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
             "=== INDEKS & SKILL RELEVAN ===\n{skills_section}\n\n\
              === CATATAN MEMORY SAAT INI ===\n{mem_section}\n\n\
              === TRANSKRIP SESI (PRUNED) ===\n{transcript}\n\n\
-             Analisa sesi ini dan kembalikan HANYA JSON {{\"actions\":[...]}}."
+             Tinjau sesi ini dan langsung gunakan tool skill/memory bila ada pelajaran nyata; \
+             bila tidak ada perubahan, akhiri dengan baris `TIDAK_BERUBAH: <alasan spesifik>`."
         )
     };
 
@@ -1047,6 +1073,7 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
         (450, 900, 1, 250, 1250, true, false),
         (350, 800, 1, 150, 950, true, true),
         (220, 650, 1, 0, 600, true, true),
+        (160, 480, 1, 0, 400, true, true),
     ];
 
     let mut chosen_user = String::new();
@@ -1082,6 +1109,8 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
 struct ReviewPlanResponse {
     #[serde(default)]
     actions: Vec<ReviewAction>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1226,8 +1255,8 @@ fn validate_safe_ref_path(raw_ref: &str) -> Result<String> {
 
 /// Ganti potongan lama DI TEMPATNYA (exact match dulu, lalu fallback cocok-baris ter-trim whitespace).
 /// Tidak pernah menempelkan di akhir berkas — mengembalikan `None` bila teks lama tidak ditemukan
-/// (Masalah 5 v0.5.25).
-fn replace_snippet_in_place(old_body: &str, old_sn: &str, new_sn: &str) -> Option<String> {
+/// (Masalah 5 v0.5.25). Dipakai bersama oleh fork review & `skill_edit` foreground (v0.5.36).
+pub(crate) fn replace_snippet_in_place(old_body: &str, old_sn: &str, new_sn: &str) -> Option<String> {
     if old_body.contains(old_sn) {
         return Some(old_body.replacen(old_sn, new_sn, 1));
     }
@@ -1288,13 +1317,1133 @@ fn reason_looks_like_correction(reason: &str) -> bool {
     .any(|kw| low.contains(kw))
 }
 
-/// Jalankan Selena Improvement (v0.5.25) secara aman, idempoten, sadar-cache, & non-blocking.
-/// - Penjaga slot eksklusif in-process + `covered_msg_count` di DB mencegah tembak ganda (Masalah 1).
-/// - Sinyal kelas-satu tertunda tidak pernah ditelan cooldown & dibersihkan sesudah tercakup (Masalah 2).
-/// - Pagu total request diukur utuh <= `min(max_tokens, 5.000)`; bila minimal pun tak muat -> `digest_over_budget` (Masalah 3).
-/// - Memakai awalan system prompt beku (`FROZEN_REVIEW_SYSTEM_PROMPT` >= 2.048 token) + mencatat `cache_read_tokens` (Masalah 4).
-/// - Patch koreksi wajib mengganti teks lama di tempatnya (tolak + retry 1x / staging bila murni tempel di akhir, Masalah 5).
-/// - Skill BARU lahir di `<user_skills_dir>/improvement/<nama>/SKILL.md` dengan `origin: selena-improvement` (Masalah 6).
+/// Spesifikasi tool fork Selena Improvement (v0.5.36, struktur berperkakas ala Hermes dengan
+/// skema ringkas ~380 token agar total panggilan termasuk overhead gateway tetap <= 5.000 token).
+pub fn review_fork_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "read_session_transcript".into(),
+            description: "Baca potongan transkrip sesi lebih lama (0-based offset & limit).".into(),
+            parameters: schema(
+                json!({
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "skills_list".into(),
+            description: "Daftar indeks ringkas semua skill terpasang.".into(),
+            parameters: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "skill_view".into(),
+            description: "Baca isi utuh SKILL.md atau 1 file pendukung (path='references/...'). Wajib sebelum patch/edit berkas lama.".into(),
+            parameters: schema(
+                json!({
+                    "name": { "type": "string" },
+                    "path": { "type": "string" }
+                }),
+                &["name"],
+            ),
+        },
+        ToolSpec {
+            name: "skill_manage".into(),
+            description: "Tulis langsung perubahan skill (otomatis dicadangkan untuk /review undo): create | patch (ganti in-place old_text->new_text) | edit | write_file (references/templates/scripts).".into(),
+            parameters: schema(
+                json!({
+                    "action": { "type": "string", "enum": ["create", "patch", "edit", "write_file"] },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "body": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "reason": { "type": "string" }
+                }),
+                &["action", "name"],
+            ),
+        },
+        ToolSpec {
+            name: "memory".into(),
+            description: "Baca atau perbarui wadah memory ('memory' fakta lingkungan / 'profile' preferensi pemilik).".into(),
+            parameters: schema(
+                json!({
+                    "action": { "type": "string", "enum": ["view", "add", "replace"] },
+                    "target": { "type": "string", "enum": ["memory", "profile"] },
+                    "content": { "type": "string" },
+                    "selector": { "type": "string" }
+                }),
+                &["action"],
+            ),
+        },
+    ]
+}
+
+fn json_str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn json_tags_arg(args: &Value) -> Vec<String> {
+    args.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn session_had_foreground_skill_write(messages: &[Message]) -> bool {
+    messages.iter().any(|m| {
+        m.role == Role::Assistant
+            && m.content.iter().any(|b| match b {
+                Block::ToolUse { name, args, .. } => {
+                    name == "skill_edit"
+                        || name == "skill_create"
+                        || (name == "manage_skill"
+                            && matches!(
+                                args.get("action").and_then(|v| v.as_str()),
+                                Some("create" | "patch")
+                            ))
+                }
+                _ => false,
+            })
+    })
+}
+
+/// Ekstrak alasan tidak-berubah non-kosong & teredaksi untuk kolom `review_runs.no_change_reason` (v0.5.36).
+/// Dijamin tidak pernah mengembalikan string kosong agar setiap keputusan diam dapat diaudit.
+fn extract_no_change_reason(
+    final_text: &str,
+    parsed_json_reason: Option<&str>,
+    messages: &[Message],
+    budget_stopped: bool,
+) -> String {
+    let clean_cap = |raw: &str| -> String {
+        let single = redact_secrets(raw)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if single.chars().count() <= 220 {
+            single
+        } else {
+            format!("{}…", single.chars().take(219).collect::<String>())
+        }
+    };
+
+    if let Some(r) = parsed_json_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        return clean_cap(r);
+    }
+
+    for line in final_text.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if let Some(idx) = low.find("tidak_berubah:") {
+            let rest = t[idx + "tidak_berubah:".len()..].trim();
+            if !rest.is_empty() {
+                return clean_cap(rest);
+            }
+        }
+        if let Some(idx) = low.find("tidak berubah:") {
+            let rest = t[idx + "tidak berubah:".len()..].trim();
+            if !rest.is_empty() {
+                return clean_cap(rest);
+            }
+        }
+    }
+
+    let trimmed = final_text.trim();
+    if !trimmed.is_empty() {
+        let low = trimmed.to_ascii_lowercase();
+        let is_bare_noop = low == "none"
+            || low == "nothing to save."
+            || low == "nothing to save"
+            || low == "{\"actions\":[]}"
+            || low == "{\"actions\": []}";
+        if !is_bare_noop && !trimmed.starts_with('{') {
+            return clean_cap(trimmed);
+        }
+    }
+
+    if budget_stopped {
+        return "pagu token per panggilan tercapai sebelum perubahan ditulis".to_string();
+    }
+    if session_had_foreground_skill_write(messages) {
+        return "perubahan skill sudah diterapkan langsung oleh agent utama di sesi ini; tidak ada sisa perbaikan".to_string();
+    }
+    "model memutuskan tidak ada pelajaran baru untuk disimpan (tanpa catatan tambahan)".to_string()
+}
+
+fn compact_fork_tool_results(fork_msgs: &mut [Message]) {
+    let keep_from = fork_msgs.len().saturating_sub(2);
+    for msg in &mut fork_msgs[..keep_from] {
+        if msg.role != Role::Tool {
+            continue;
+        }
+        for b in &mut msg.content {
+            if let Block::ToolResult { content, .. } = b {
+                if content.chars().count() > 260 {
+                    let head: String = content.chars().take(240).collect();
+                    *content = format!("{head}… [diringkas]");
+                }
+            }
+        }
+    }
+}
+
+/// Eksekusi SATU tool call di dalam fork review terisolasi (dispatch-side whitelist + read-before-write
+/// + direct commit + cadangan byte-for-byte di `review_backups`, v0.5.36).
+#[allow(clippy::too_many_arguments)]
+fn execute_review_fork_tool(
+    tool_name: &str,
+    args: &Value,
+    cwd: &Path,
+    cfg: &Config,
+    store: &Store,
+    session_id: &str,
+    messages: &[Message],
+    read_skill_paths: &mut HashSet<PathBuf>,
+    applied: &mut Vec<AppliedReviewChange>,
+    backup_ids: &mut Vec<i64>,
+) -> (String, bool) {
+    if !ALLOWED_REVIEW_TOOLS.contains(&tool_name) {
+        return (
+            json!({
+                "success": false,
+                "error": format!(
+                    "Tool '{tool_name}' ditolak oleh whitelist fork Selena Improvement. \
+                     Tool yang diizinkan hanya: {}. Jangan ulangi '{tool_name}'.",
+                    ALLOWED_REVIEW_TOOLS.join(", ")
+                )
+            })
+            .to_string(),
+            true,
+        );
+    }
+
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+
+    match tool_name {
+        "read_session_transcript" => {
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 20) as usize;
+            let non_sys: Vec<&Message> = messages
+                .iter()
+                .filter(|m| m.role != Role::System)
+                .collect();
+            let total = non_sys.len();
+            let start = offset.min(total);
+            let end = (start + limit).min(total);
+            let mut out = format!("Transkrip sesi (pesan {start}..{end} dari {total}):\n");
+            for (idx, m) in non_sys[start..end].iter().enumerate() {
+                let role = match m.role {
+                    Role::User => "USER",
+                    Role::Assistant => "SELENA",
+                    Role::Tool => "TOOL",
+                    Role::System => continue,
+                };
+                for b in &m.content {
+                    let line = match b {
+                        Block::Text(t) => {
+                            let s: String = t.chars().take(320).collect();
+                            format!("#{} [{role}] {}\n", start + idx, redact_secrets(&s))
+                        }
+                        Block::ToolUse { name, args, .. } => {
+                            let a: String = args.to_string().chars().take(160).collect();
+                            format!("#{} [CALL] {name} {}\n", start + idx, redact_secrets(&a))
+                        }
+                        Block::ToolResult {
+                            content, is_error, ..
+                        } => {
+                            let s: String = content.lines().take(2).collect::<Vec<_>>().join(" | ").chars().take(160).collect();
+                            let tag = if *is_error { "ERR" } else { "OK" };
+                            format!("#{} [RESULT {tag}] {}\n", start + idx, redact_secrets(&s))
+                        }
+                        Block::Image { media_type, .. } => {
+                            format!("#{} [{role}] [image:{media_type}]\n", start + idx)
+                        }
+                    };
+                    if out.chars().count() + line.chars().count() > 2_200 {
+                        out.push_str("… (terpotong pagu; geser offset bila perlu)\n");
+                        return (out, false);
+                    }
+                    out.push_str(&line);
+                }
+            }
+            (out, false)
+        }
+        "skills_list" => {
+            let scan = scan_skills_with_warnings(cwd);
+            if scan.skills.is_empty() {
+                ("(belum ada skill terpasang)".to_string(), false)
+            } else {
+                (redact_secrets(&format_skills_index(&scan.skills)), false)
+            }
+        }
+        "skill_view" => {
+            let Some(raw_name) = json_str_arg(args, &["name", "skill"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    json!({"success": false, "error": "argumen 'name' wajib diisi"}).to_string(),
+                    true,
+                );
+            };
+            if let Some(rel) = json_str_arg(args, &["path", "file_path"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match crate::skills::load_skill_reference(cwd, raw_name, rel) {
+                    Ok((info, content)) => {
+                        if let Ok(norm_ref) = validate_safe_ref_path(rel) {
+                            let ref_full = info.dir.join(&norm_ref);
+                            let canon = std::fs::canonicalize(&ref_full).unwrap_or(ref_full.clone());
+                            read_skill_paths.insert(canon);
+                            read_skill_paths.insert(ref_full);
+                        }
+                        let safe = redact_secrets(&content);
+                        let cut: String = safe.chars().take(2_200).collect();
+                        (
+                            format!("[Skill `{}` ({}) — `{rel}`]\n{cut}", info.name, info.scope),
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        json!({"success": false, "error": e.to_string()}).to_string(),
+                        true,
+                    ),
+                }
+            } else {
+                match crate::skills::load_skill_with_refs(cwd, raw_name) {
+                    Ok((info, content, refs)) => {
+                        let canon = std::fs::canonicalize(&info.path)
+                            .unwrap_or_else(|_| info.path.clone());
+                        read_skill_paths.insert(canon);
+                        read_skill_paths.insert(info.path.clone());
+                        let safe = redact_secrets(&content);
+                        let cut: String = safe.chars().take(2_200).collect();
+                        let refs_line = if refs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nReferensi: {}", refs.join(", "))
+                        };
+                        (
+                            format!(
+                                "[Skill `{}` ({}) — {}]\n{cut}{refs_line}",
+                                info.name,
+                                info.scope,
+                                info.path.display()
+                            ),
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        json!({"success": false, "error": e.to_string()}).to_string(),
+                        true,
+                    ),
+                }
+            }
+        }
+        "skill_manage" => {
+            let action = json_str_arg(args, &["action"])
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let Some(raw_name) = json_str_arg(args, &["name", "skill"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    json!({"success": false, "error": "argumen 'name' wajib diisi"}).to_string(),
+                    true,
+                );
+            };
+            let Ok(clean_name) = sanitize_skill_name(raw_name) else {
+                return (
+                    json!({"success": false, "error": format!("nama skill tidak valid: '{raw_name}'")}).to_string(),
+                    true,
+                );
+            };
+            let reason_raw = json_str_arg(args, &["reason"]).unwrap_or("");
+
+            match action.as_str() {
+                "create" => {
+                    let body = json_str_arg(args, &["body", "content"])
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let safe_body = redact_secrets(body);
+                    if safe_body.is_empty() {
+                        return (
+                            json!({"success": false, "error": "argumen 'body' wajib non-kosong untuk action='create'"}).to_string(),
+                            true,
+                        );
+                    }
+                    let existing = scan_skills_with_warnings(cwd)
+                        .skills
+                        .into_iter()
+                        .find(|s| s.name == clean_name);
+                    if existing.is_some() {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": format!(
+                                    "Skill '{clean_name}' sudah ada. Panggil skill_view(name=\"{clean_name}\") lalu skill_manage(action=\"patch\", name=\"{clean_name}\", old_text=..., new_text=...) untuk memperbaruinya."
+                                )
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    }
+                    let desc_raw = json_str_arg(args, &["description"]).unwrap_or("").trim();
+                    let desc = if desc_raw.is_empty() {
+                        format!("Prosedur belajar Selena untuk {clean_name}")
+                    } else {
+                        redact_secrets(desc_raw)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    };
+                    let tags = json_tags_arg(args);
+                    let rsn = short_reason(reason_raw, "skill baru hasil belajar sesi");
+                    let (base_root, new_scope) = match user_skills_dir() {
+                        Some(u) => (u, "user"),
+                        None => (crate::skills::project_skills_dir(cwd), "project"),
+                    };
+                    let Ok(target_path) = improvement_skill_file_path(&base_root, &clean_name) else {
+                        return (
+                            json!({"success": false, "error": "gagal membentuk path skill baru"}).to_string(),
+                            true,
+                        );
+                    };
+                    let Ok(new_md) = render_skill_markdown_with_origin(
+                        &clean_name,
+                        &desc,
+                        &safe_body,
+                        Some("1.0.0"),
+                        &tags,
+                        Some(IMPROVEMENT_SKILL_ORIGIN),
+                        Some(session_id),
+                        Some(&today),
+                    ) else {
+                        return (
+                            json!({"success": false, "error": "gagal merender SKILL.md"}).to_string(),
+                            true,
+                        );
+                    };
+                    if let Some(parent) = target_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let diff = build_unified_diff(&target_path.display().to_string(), "", &new_md);
+                    let bid = store
+                        .record_review_backup_with_existed(
+                            session_id,
+                            &cwd_str,
+                            &clean_name,
+                            &target_path.to_string_lossy(),
+                            "",
+                            &diff,
+                            &rsn,
+                            false,
+                        )
+                        .ok();
+                    if let Some(id) = bid {
+                        backup_ids.push(id);
+                    }
+                    if let Err(e) = std::fs::write(&target_path, &new_md) {
+                        return (
+                            json!({"success": false, "error": format!("gagal menulis skill: {e}")}).to_string(),
+                            true,
+                        );
+                    }
+                    let canon = std::fs::canonicalize(&target_path).unwrap_or(target_path.clone());
+                    read_skill_paths.insert(canon);
+                    read_skill_paths.insert(target_path.clone());
+                    applied.push(AppliedReviewChange {
+                        kind: "create_skill".to_string(),
+                        target: clean_name.clone(),
+                        reason: rsn,
+                        diff: Some(diff),
+                        origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
+                        backup_id: bid,
+                        scope: new_scope.to_string(),
+                        shadows_user: false,
+                    });
+                    (
+                        json!({
+                            "success": true,
+                            "action": "create",
+                            "name": clean_name,
+                            "message": format!("Skill '{clean_name}' created")
+                        })
+                        .to_string(),
+                        false,
+                    )
+                }
+                "patch" => {
+                    let Some(info) = scan_skills_with_warnings(cwd)
+                        .skills
+                        .into_iter()
+                        .find(|s| s.name == clean_name)
+                    else {
+                        return (
+                            json!({"success": false, "error": format!("Skill '{clean_name}' tidak ditemukan. Panggil skills_list atau gunakan action='create'.")}).to_string(),
+                            true,
+                        );
+                    };
+                    let canon_path = std::fs::canonicalize(&info.path)
+                        .unwrap_or_else(|_| info.path.clone());
+                    if !read_skill_paths.contains(&canon_path)
+                        && !read_skill_paths.contains(&info.path)
+                    {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": format!(
+                                    "Read-before-write: panggil skill_view(name=\"{clean_name}\") dulu dalam review ini sebelum melakukan patch."
+                                )
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    }
+                    let old_sn = json_str_arg(args, &["old_text", "old_snippet", "old_string"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let new_sn = json_str_arg(args, &["new_text", "new_snippet", "new_string"])
+                        .map(str::trim);
+                    let (Some(old_sn), Some(new_sn)) = (old_sn, new_sn) else {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": "action='patch' wajib menyertakan 'old_text' (salin persis dari SKILL.md) dan 'new_text' untuk mengganti di tempatnya — dilarang menempel UPDATE:/Catatan: di akhir berkas."
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    };
+                    let Ok(old_raw) = std::fs::read_to_string(&info.path) else {
+                        return (
+                            json!({"success": false, "error": "gagal membaca SKILL.md dari disk"}).to_string(),
+                            true,
+                        );
+                    };
+                    let old_fm = parse_skill_frontmatter(&old_raw).ok();
+                    let old_body = strip_frontmatter(&old_raw).trim().to_string();
+                    let safe_new = redact_secrets(new_sn);
+                    let Some(new_body) = replace_snippet_in_place(&old_body, old_sn, &safe_new)
+                    else {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": format!(
+                                    "old_text tidak ditemukan di SKILL.md '{clean_name}'. Panggil skill_view(name=\"{clean_name}\") dan salin baris lama persis untuk diganti di tempatnya."
+                                )
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    };
+                    let old_lines = old_body.lines().count().max(1);
+                    let new_lines = new_body.lines().count();
+                    if old_lines >= 6 && new_lines * 2 < old_lines {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": "Patch menghapus >50% isi skill; batasi patch pada bagian yang relevan saja."
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    }
+                    if new_body == old_body {
+                        return (
+                            json!({"success": false, "error": "tidak ada perubahan isi setelah patch"}).to_string(),
+                            true,
+                        );
+                    }
+                    let desc = json_str_arg(args, &["description"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(redact_secrets)
+                        .unwrap_or_else(|| {
+                            old_fm
+                                .as_ref()
+                                .map(|f| f.description.clone())
+                                .unwrap_or_else(|| info.summary.clone())
+                        });
+                    let ver = old_fm.as_ref().and_then(|f| f.version.clone());
+                    let tags = old_fm
+                        .as_ref()
+                        .map(|f| f.tags.clone())
+                        .unwrap_or_default();
+                    let new_md_res = if info.is_improvement_skill() {
+                        render_skill_markdown_with_origin(
+                            &clean_name,
+                            &desc,
+                            &new_body,
+                            ver.as_deref(),
+                            &tags,
+                            Some(IMPROVEMENT_SKILL_ORIGIN),
+                            old_fm
+                                .as_ref()
+                                .and_then(|f| f.source_session.as_deref())
+                                .or(Some(session_id)),
+                            Some(&today),
+                        )
+                    } else {
+                        render_skill_markdown_with_origin(
+                            &clean_name,
+                            &desc,
+                            &new_body,
+                            ver.as_deref(),
+                            &tags,
+                            old_fm.as_ref().and_then(|f| f.origin.as_deref()),
+                            old_fm.as_ref().and_then(|f| f.source_session.as_deref()),
+                            old_fm.as_ref().and_then(|f| f.learned_at.as_deref()),
+                        )
+                    };
+                    let Ok(new_md) = new_md_res else {
+                        return (
+                            json!({"success": false, "error": "gagal merender SKILL.md hasil patch"}).to_string(),
+                            true,
+                        );
+                    };
+                    let rel_display = info
+                        .path
+                        .strip_prefix(cwd)
+                        .unwrap_or(&info.path)
+                        .display()
+                        .to_string();
+                    let diff = build_unified_diff(&rel_display, &old_raw, &new_md);
+                    let rsn = short_reason(reason_raw, "perbaikan dari sesi");
+                    let backup_reason = if info.shadows_user_store() {
+                        format!("{rsn} [salinan proyek]")
+                    } else {
+                        rsn.clone()
+                    };
+                    let bid = store
+                        .record_review_backup_with_existed(
+                            session_id,
+                            &cwd_str,
+                            &clean_name,
+                            &info.path.to_string_lossy(),
+                            &old_raw,
+                            &diff,
+                            &backup_reason,
+                            true,
+                        )
+                        .ok();
+                    if let Some(id) = bid {
+                        backup_ids.push(id);
+                    }
+                    if let Err(e) = std::fs::write(&info.path, &new_md) {
+                        return (
+                            json!({"success": false, "error": format!("gagal menyimpan patch: {e}")}).to_string(),
+                            true,
+                        );
+                    }
+                    applied.push(AppliedReviewChange {
+                        kind: "patch_skill".to_string(),
+                        target: clean_name.clone(),
+                        reason: rsn,
+                        diff: Some(diff),
+                        origin: if info.is_improvement_skill() {
+                            IMPROVEMENT_SKILL_ORIGIN.to_string()
+                        } else {
+                            info.scope.to_string()
+                        },
+                        backup_id: bid,
+                        scope: info.scope.to_string(),
+                        shadows_user: info.shadows_user_store(),
+                    });
+                    (
+                        json!({
+                            "success": true,
+                            "action": "patch",
+                            "name": clean_name,
+                            "message": format!("Skill '{clean_name}' patched")
+                        })
+                        .to_string(),
+                        false,
+                    )
+                }
+                "edit" => {
+                    let Some(info) = scan_skills_with_warnings(cwd)
+                        .skills
+                        .into_iter()
+                        .find(|s| s.name == clean_name)
+                    else {
+                        return (
+                            json!({"success": false, "error": format!("Skill '{clean_name}' tidak ditemukan")}).to_string(),
+                            true,
+                        );
+                    };
+                    let canon_path = std::fs::canonicalize(&info.path)
+                        .unwrap_or_else(|_| info.path.clone());
+                    if !read_skill_paths.contains(&canon_path)
+                        && !read_skill_paths.contains(&info.path)
+                    {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": format!("Read-before-write: panggil skill_view(name=\"{clean_name}\") dulu sebelum action='edit'.")
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    }
+                    let body = json_str_arg(args, &["body", "content"])
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let safe_body = redact_secrets(body);
+                    if safe_body.is_empty() {
+                        return (
+                            json!({"success": false, "error": "argumen 'body' wajib non-kosong untuk action='edit'"}).to_string(),
+                            true,
+                        );
+                    }
+                    let Ok(old_raw) = std::fs::read_to_string(&info.path) else {
+                        return (
+                            json!({"success": false, "error": "gagal membaca SKILL.md"}).to_string(),
+                            true,
+                        );
+                    };
+                    let old_fm = parse_skill_frontmatter(&old_raw).ok();
+                    let old_body = strip_frontmatter(&old_raw).trim();
+                    let old_lines = old_body.lines().count().max(1);
+                    let new_lines = safe_body.lines().count();
+                    if old_lines >= 6 && new_lines * 2 < old_lines {
+                        return (
+                            json!({
+                                "success": false,
+                                "error": "action='edit' menghapus >50% baris skill lama; gunakan action='patch' dengan old_text/new_text agar perubahan terarah."
+                            })
+                            .to_string(),
+                            true,
+                        );
+                    }
+                    let desc = json_str_arg(args, &["description"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(redact_secrets)
+                        .unwrap_or_else(|| {
+                            old_fm
+                                .as_ref()
+                                .map(|f| f.description.clone())
+                                .unwrap_or_else(|| info.summary.clone())
+                        });
+                    let ver = old_fm.as_ref().and_then(|f| f.version.clone());
+                    let tags = {
+                        let t = json_tags_arg(args);
+                        if t.is_empty() {
+                            old_fm.as_ref().map(|f| f.tags.clone()).unwrap_or_default()
+                        } else {
+                            t
+                        }
+                    };
+                    let Ok(new_md) = render_skill_markdown_with_origin(
+                        &clean_name,
+                        &desc,
+                        &safe_body,
+                        ver.as_deref(),
+                        &tags,
+                        old_fm.as_ref().and_then(|f| f.origin.as_deref()),
+                        old_fm.as_ref().and_then(|f| f.source_session.as_deref()),
+                        if info.is_improvement_skill() {
+                            Some(today.as_str())
+                        } else {
+                            old_fm.as_ref().and_then(|f| f.learned_at.as_deref())
+                        },
+                    ) else {
+                        return (
+                            json!({"success": false, "error": "gagal merender SKILL.md"}).to_string(),
+                            true,
+                        );
+                    };
+                    if new_md == old_raw {
+                        return (
+                            json!({"success": false, "error": "isi skill identik, tidak ada perubahan"}).to_string(),
+                            true,
+                        );
+                    }
+                    let rel_display = info
+                        .path
+                        .strip_prefix(cwd)
+                        .unwrap_or(&info.path)
+                        .display()
+                        .to_string();
+                    let diff = build_unified_diff(&rel_display, &old_raw, &new_md);
+                    let rsn = short_reason(reason_raw, "perbarui isi skill");
+                    let backup_reason = if info.shadows_user_store() {
+                        format!("{rsn} [salinan proyek]")
+                    } else {
+                        rsn.clone()
+                    };
+                    let bid = store
+                        .record_review_backup_with_existed(
+                            session_id,
+                            &cwd_str,
+                            &clean_name,
+                            &info.path.to_string_lossy(),
+                            &old_raw,
+                            &diff,
+                            &backup_reason,
+                            true,
+                        )
+                        .ok();
+                    if let Some(id) = bid {
+                        backup_ids.push(id);
+                    }
+                    if let Err(e) = std::fs::write(&info.path, &new_md) {
+                        return (
+                            json!({"success": false, "error": format!("gagal menulis skill: {e}")}).to_string(),
+                            true,
+                        );
+                    }
+                    applied.push(AppliedReviewChange {
+                        kind: "patch_skill".to_string(),
+                        target: clean_name.clone(),
+                        reason: rsn,
+                        diff: Some(diff),
+                        origin: if info.is_improvement_skill() {
+                            IMPROVEMENT_SKILL_ORIGIN.to_string()
+                        } else {
+                            info.scope.to_string()
+                        },
+                        backup_id: bid,
+                        scope: info.scope.to_string(),
+                        shadows_user: info.shadows_user_store(),
+                    });
+                    (
+                        json!({
+                            "success": true,
+                            "action": "edit",
+                            "name": clean_name,
+                            "message": format!("Skill '{clean_name}' patched")
+                        })
+                        .to_string(),
+                        false,
+                    )
+                }
+                "write_file" => {
+                    let Some(raw_ref) = json_str_arg(args, &["file_path", "ref_path", "path"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            json!({"success": false, "error": "argumen 'file_path' wajib (references/..., templates/..., atau scripts/...)"}).to_string(),
+                            true,
+                        );
+                    };
+                    let norm_ref = match validate_safe_ref_path(raw_ref) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return (
+                                json!({"success": false, "error": e.to_string()}).to_string(),
+                                true,
+                            );
+                        }
+                    };
+                    let content = json_str_arg(args, &["body", "content"]).unwrap_or("").trim();
+                    let safe_content = format!("{}\n", redact_secrets(content));
+                    if safe_content.trim().is_empty() || safe_content.len() > MAX_REF_FILE_BYTES {
+                        return (
+                            json!({"success": false, "error": format!("isi file pendukung kosong atau melebihi batas {MAX_REF_FILE_BYTES} byte")}).to_string(),
+                            true,
+                        );
+                    }
+                    let Some(info) = scan_skills_with_warnings(cwd)
+                        .skills
+                        .into_iter()
+                        .find(|s| s.name == clean_name)
+                    else {
+                        return (
+                            json!({"success": false, "error": format!("Skill '{clean_name}' tidak ditemukan")}).to_string(),
+                            true,
+                        );
+                    };
+                    let target = info.dir.join(&norm_ref);
+                    let existed_before = target.exists();
+                    if existed_before {
+                        let canon_t = std::fs::canonicalize(&target).unwrap_or(target.clone());
+                        if !read_skill_paths.contains(&canon_t)
+                            && !read_skill_paths.contains(&target)
+                        {
+                            return (
+                                json!({
+                                    "success": false,
+                                    "error": format!(
+                                        "Read-before-write: panggil skill_view(name=\"{clean_name}\", path=\"{norm_ref}\") dulu sebelum menimpa file referensi lama."
+                                    )
+                                })
+                                .to_string(),
+                                true,
+                            );
+                        }
+                    }
+                    let old_ref = if existed_before {
+                        std::fs::read_to_string(&target).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if existed_before && old_ref == safe_content {
+                        return (
+                            json!({"success": false, "error": "isi file referensi identik"}).to_string(),
+                            true,
+                        );
+                    }
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let diff = build_unified_diff(&norm_ref, &old_ref, &safe_content);
+                    let rsn = short_reason(reason_raw, "perbarui file referensi");
+                    let backup_reason = if info.shadows_user_store() {
+                        format!("{rsn} [salinan proyek]")
+                    } else {
+                        rsn.clone()
+                    };
+                    let bid = store
+                        .record_review_backup_with_existed(
+                            session_id,
+                            &cwd_str,
+                            &format!("{clean_name}/{norm_ref}"),
+                            &target.to_string_lossy(),
+                            &old_ref,
+                            &diff,
+                            &backup_reason,
+                            existed_before,
+                        )
+                        .ok();
+                    if let Some(id) = bid {
+                        backup_ids.push(id);
+                    }
+                    if let Err(e) = std::fs::write(&target, &safe_content) {
+                        return (
+                            json!({"success": false, "error": format!("gagal menulis referensi: {e}")}).to_string(),
+                            true,
+                        );
+                    }
+                    let canon_t = std::fs::canonicalize(&target).unwrap_or(target.clone());
+                    read_skill_paths.insert(canon_t);
+                    read_skill_paths.insert(target);
+                    applied.push(AppliedReviewChange {
+                        kind: "add_skill_reference".to_string(),
+                        target: format!("{clean_name}/{norm_ref}"),
+                        reason: rsn,
+                        diff: Some(diff),
+                        origin: if info.is_improvement_skill() {
+                            IMPROVEMENT_SKILL_ORIGIN.to_string()
+                        } else {
+                            info.scope.to_string()
+                        },
+                        backup_id: bid,
+                        scope: info.scope.to_string(),
+                        shadows_user: info.shadows_user_store(),
+                    });
+                    (
+                        json!({
+                            "success": true,
+                            "action": "write_file",
+                            "name": clean_name,
+                            "file_path": norm_ref,
+                            "message": format!("Skill '{clean_name}' patched ({norm_ref})")
+                        })
+                        .to_string(),
+                        false,
+                    )
+                }
+                other => (
+                    json!({
+                        "success": false,
+                        "error": format!("Aksi skill_manage '{other}' tidak diizinkan pada review otomatis (hanya create, patch, edit, write_file).")
+                    })
+                    .to_string(),
+                    true,
+                ),
+            }
+        }
+        "memory" => {
+            let action = json_str_arg(args, &["action"])
+                .unwrap_or("view")
+                .trim()
+                .to_ascii_lowercase();
+            let target_raw = json_str_arg(args, &["target"]).unwrap_or("memory");
+            let kind = crate::user_memory::MemoryStoreKind::parse(target_raw)
+                .unwrap_or(crate::user_memory::MemoryStoreKind::Memory);
+            let mem_dir = crate::user_memory::user_memory_dir();
+            let max_chars = match kind {
+                crate::user_memory::MemoryStoreKind::Memory => cfg.memory.max_memory_chars,
+                crate::user_memory::MemoryStoreKind::Profile => cfg.memory.max_profile_chars,
+            };
+            match action.as_str() {
+                "view" | "list" => {
+                    let snap = crate::user_memory::load_frozen_snapshot_from(
+                        &mem_dir,
+                        cfg.memory.max_memory_chars,
+                        cfg.memory.max_profile_chars,
+                    );
+                    (
+                        format!(
+                            "memory ({}/{} char):\n{}\n\nprofile ({}/{} char):\n{}",
+                            snap.memory_text().chars().count(),
+                            cfg.memory.max_memory_chars,
+                            if snap.memory_text().is_empty() {
+                                "(kosong)"
+                            } else {
+                                snap.memory_text()
+                            },
+                            snap.profile_text().chars().count(),
+                            cfg.memory.max_profile_chars,
+                            if snap.profile_text().is_empty() {
+                                "(kosong)"
+                            } else {
+                                snap.profile_text()
+                            },
+                        ),
+                        false,
+                    )
+                }
+                "add" => {
+                    let content = json_str_arg(args, &["content"]).unwrap_or("").trim();
+                    let safe_content = redact_secrets(content);
+                    if safe_content.is_empty() || safe_content.chars().count() > 320 {
+                        return (
+                            json!({"success": false, "error": "content memory wajib 1..=320 karakter"}).to_string(),
+                            true,
+                        );
+                    }
+                    let existing = crate::user_memory::load_entries_from(&mem_dir, kind);
+                    if existing.iter().any(|m| m.eq_ignore_ascii_case(&safe_content)) {
+                        return (
+                            json!({"success": true, "dedup": true, "message": "catatan identik sudah ada"}).to_string(),
+                            false,
+                        );
+                    }
+                    match crate::user_memory::add_entry_in(&mem_dir, kind, &safe_content, max_chars)
+                    {
+                        Ok((idx, _)) => {
+                            let ch_kind = match kind {
+                                crate::user_memory::MemoryStoreKind::Memory => "add_memory",
+                                crate::user_memory::MemoryStoreKind::Profile => "update_profile",
+                            };
+                            applied.push(AppliedReviewChange {
+                                kind: ch_kind.to_string(),
+                                target: format!("{}#{idx}", kind.label()),
+                                reason: short_reason("", &safe_content),
+                                diff: None,
+                                origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
+                                backup_id: None,
+                                scope: "memory".to_string(),
+                                shadows_user: false,
+                            });
+                            (
+                                json!({"success": true, "action": "add", "target": kind.label(), "message": "Memory updated"}).to_string(),
+                                false,
+                            )
+                        }
+                        Err(e) => (
+                            json!({"success": false, "error": e.to_string()}).to_string(),
+                            true,
+                        ),
+                    }
+                }
+                "replace" => {
+                    let Some(selector) = json_str_arg(args, &["selector", "old_text"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            json!({"success": false, "error": "argumen 'selector' wajib untuk memory replace"}).to_string(),
+                            true,
+                        );
+                    };
+                    let content = json_str_arg(args, &["content"]).unwrap_or("").trim();
+                    let safe_content = redact_secrets(content);
+                    if safe_content.is_empty() || safe_content.chars().count() > 320 {
+                        return (
+                            json!({"success": false, "error": "content memory wajib 1..=320 karakter"}).to_string(),
+                            true,
+                        );
+                    }
+                    match crate::user_memory::replace_entry_in(
+                        &mem_dir,
+                        kind,
+                        selector,
+                        &safe_content,
+                        max_chars,
+                    ) {
+                        Ok((idx, _)) => {
+                            let ch_kind = match kind {
+                                crate::user_memory::MemoryStoreKind::Memory => "add_memory",
+                                crate::user_memory::MemoryStoreKind::Profile => "update_profile",
+                            };
+                            applied.push(AppliedReviewChange {
+                                kind: ch_kind.to_string(),
+                                target: format!("{}#{idx}", kind.label()),
+                                reason: short_reason("", &safe_content),
+                                diff: None,
+                                origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
+                                backup_id: None,
+                                scope: "memory".to_string(),
+                                shadows_user: false,
+                            });
+                            (
+                                json!({"success": true, "action": "replace", "target": kind.label(), "message": "Memory updated"}).to_string(),
+                                false,
+                            )
+                        }
+                        Err(e) => (
+                            json!({"success": false, "error": e.to_string()}).to_string(),
+                            true,
+                        ),
+                    }
+                }
+                other => (
+                    json!({
+                        "success": false,
+                        "error": format!("Aksi memory '{other}' tidak diizinkan pada review otomatis (hanya view, add, replace).")
+                    })
+                    .to_string(),
+                    true,
+                ),
+            }
+        }
+        _ => (
+            json!({"success": false, "error": "tool tidak dikenal"}).to_string(),
+            true,
+        ),
+    }
+}
+
+/// Jalankan Selena Improvement (v0.5.36) sebagai fork agent berperkakas nyata secara aman,
+/// idempoten, sadar-cache, & non-blocking:
+/// - Penjaga slot eksklusif in-process + `covered_msg_count` di DB mencegah tembak ganda.
+/// - Sinyal kelas-satu tertunda tidak pernah ditelan cooldown & dibersihkan sesudah tercakup.
+/// - Pagu total request diukur utuh <= `min(max_tokens, 5.000)` per panggilan (termasuk `tools[]` & overhead `ag/*`).
+/// - Memakai awalan system prompt beku (`FROZEN_REVIEW_SYSTEM_PROMPT`) + mencatat `cache_read_tokens`.
+/// - Tulis langsung (direct commit) untuk skill & memory dengan cadangan byte-for-byte di `review_backups` (`/review undo`).
+/// - Review diam tanpa perubahan WAJIB mencatat `no_change_reason` di `review_runs`.
 pub async fn run_background_review(
     provider: Arc<dyn Provider>,
     cfg: &Config,
@@ -1318,27 +2467,32 @@ pub async fn run_background_review(
     let call_cap = max_tokens.min(MAX_REVIEW_CALL_INPUT_TOKENS);
     let model_name = provider.model_name().to_string();
     let gateway_overhead = provider_base_overhead_tokens(&model_name);
-    let effective_selen_cap = call_cap.saturating_sub(gateway_overhead);
-    let (sys, user, read_skill_paths) = build_pruned_review_prompt_with_reads_for_session(
+    let review_tools = review_fork_tool_specs();
+    let tools_est = estimate_review_request_tokens(&[], &review_tools);
+    let effective_selen_cap = call_cap
+        .saturating_sub(gateway_overhead)
+        .saturating_sub(tools_est);
+    let (sys, user, mut read_skill_paths) = build_pruned_review_prompt_with_reads_for_session(
         cwd,
         store,
         Some(session_id),
         messages,
         effective_selen_cap,
     );
-    let review_msgs = vec![
+    let mut fork_msgs = vec![
         Message::text(Role::System, sys),
         Message::text(Role::User, user),
     ];
 
-    // Masalah 3: ukur ukuran TOTAL request (payload Selen + overhead gateway terukur) sebelum mengirim —
-    // jika bahkan digest minimal melampaui pagu, lewati dengan alasan eksplisit `digest_over_budget`.
-    let est = estimate_review_request_tokens(&review_msgs, &[]).saturating_add(gateway_overhead);
+    // Masalah 3: ukur ukuran TOTAL request (System beku + User + skema tool fork + overhead gateway)
+    // sebelum mengirim — jika bahkan digest minimal melampaui pagu, lewati (`digest_over_budget`).
+    let est = estimate_review_request_tokens(&fork_msgs, &review_tools)
+        .saturating_add(gateway_overhead);
     if est > call_cap {
         let _ = store.set_last_review_skip(
             ReviewSkipReason::DigestOverBudget.as_str(),
             &format!(
-                "total request minimal ({est} token termasuk overhead gateway {gateway_overhead}) melampaui pagu {call_cap} token/panggilan"
+                "total request minimal ({est} token termasuk overhead gateway {gateway_overhead} & tool fork) melampaui pagu {call_cap} token/panggilan"
             ),
         );
         eprintln!(
@@ -1347,116 +2501,139 @@ pub async fn run_background_review(
         return Ok(None);
     }
 
-    let (tx, _rx) = mpsc::channel::<StreamEvent>(32);
-    let reply = match provider.stream_chat(&review_msgs, &[], tx).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[selena-improvement] gagal memanggil model review (diam): {e}");
-            return Ok(None);
-        }
-    };
-
-    let usage = reply.usage.unwrap_or(Usage {
-        input_tokens: est,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-    });
-    let (mut in_tok, mut out_tok, mut cache_read, mut cache_write) = (
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_write_tokens,
-    );
-    let event_id = uuid::Uuid::new_v4().simple().to_string();
-    let mut call_usages: Vec<(&'static str, Usage)> = vec![("initial", usage)];
-
-    // Catat biaya review TERPISAH di tabel `usage` (`kind='review'`, `session_id="review:<sid>"`) lengkap dengan cache!
-    let _ = store.record_review_usage_full(session_id, &model_name, usage);
-
     let cwd_str = cwd.to_string_lossy().to_string();
-    // Jika total token aktual melewati anggaran keras (> 125% max_tokens), catat run & berhenti diam-diam.
-    if in_tok.saturating_add(out_tok) > max_tokens.saturating_mul(5) / 4 {
-        eprintln!(
-            "[selena-improvement] anggaran token terlampaui ({} > {}), menghentikan evaluasi diam-diam",
-            in_tok + out_tok,
-            max_tokens
-        );
-        let _ = store.record_review_call(
-            session_id,
-            &cwd_str,
-            &model_name,
-            "",
-            true,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            covered_msg_count,
-            &event_id,
-            1,
-            1,
-            "initial",
-        );
-        let _ = store.clear_pending_review_signal(session_id);
-        return Ok(None);
-    }
-
-    let Some(json_str) = extract_json_object(&reply.text) else {
-        eprintln!("[selena-improvement] output model bukan JSON valid (diam)");
-        let _ = store.record_review_call(
-            session_id,
-            &cwd_str,
-            &model_name,
-            "",
-            true,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            covered_msg_count,
-            &event_id,
-            1,
-            1,
-            "initial",
-        );
-        let _ = store.clear_pending_review_signal(session_id);
-        return Ok(None);
-    };
-
-    let parsed: ReviewPlanResponse = match serde_json::from_str(json_str) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("[selena-improvement] gagal parse JSON review (diam): {e}");
-            let _ = store.record_review_call(
-                session_id,
-                &cwd_str,
-                &model_name,
-                "",
-                true,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                usage.cache_write_tokens,
-                covered_msg_count,
-                &event_id,
-                1,
-                1,
-                "initial",
-            );
-            let _ = store.clear_pending_review_signal(session_id);
-            return Ok(None);
-        }
-    };
-
+    let event_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut call_usages: Vec<(&'static str, Usage)> = Vec::new();
+    let (mut in_tok, mut out_tok, mut cache_read, mut cache_write) = (0u64, 0u64, 0u64, 0u64);
     let mut applied: Vec<AppliedReviewChange> = Vec::new();
     let mut staged_ids: Vec<i64> = Vec::new();
     let mut staged_kinds: Vec<String> = Vec::new();
     let mut backup_ids: Vec<i64> = Vec::new();
+    let mut last_reply_text = String::new();
+    let mut parsed_json_reason: Option<String> = None;
+    let mut budget_stopped = false;
+    let mut fallback_json_plan: Option<ReviewPlanResponse> = None;
+
+    for step in 0..MAX_REVIEW_FORK_STEPS {
+        if step > 0 {
+            let mut step_est = estimate_review_request_tokens(&fork_msgs, &review_tools)
+                .saturating_add(gateway_overhead);
+            if step_est > call_cap {
+                compact_fork_tool_results(&mut fork_msgs);
+                step_est = estimate_review_request_tokens(&fork_msgs, &review_tools)
+                    .saturating_add(gateway_overhead);
+            }
+            if step_est > call_cap {
+                budget_stopped = true;
+                break;
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel::<StreamEvent>(32);
+        let reply = match provider.stream_chat(&fork_msgs, &review_tools, tx).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[selena-improvement] gagal memanggil model review (diam): {e}");
+                if call_usages.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+        };
+
+        let call_est = estimate_review_request_tokens(&fork_msgs, &review_tools)
+            .saturating_add(gateway_overhead);
+        let usage = reply.usage.unwrap_or(Usage {
+            input_tokens: call_est,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        });
+        let call_kind: &'static str = if step == 0 { "initial" } else { "fork_step" };
+        call_usages.push((call_kind, usage));
+        in_tok = in_tok.saturating_add(usage.input_tokens);
+        out_tok = out_tok.saturating_add(usage.output_tokens);
+        cache_read = cache_read.saturating_add(usage.cache_read_tokens);
+        cache_write = cache_write.saturating_add(usage.cache_write_tokens);
+        let _ = store.record_review_usage_full(session_id, &model_name, usage);
+
+        // Jika satu panggilan aktual melewati anggaran keras (> 125% max_tokens), hentikan evaluasi diam-diam
+        // sambil mencatat alasan di `review_runs`.
+        if usage.input_tokens.saturating_add(usage.output_tokens)
+            > max_tokens.saturating_mul(5) / 4
+        {
+            eprintln!(
+                "[selena-improvement] anggaran token terlampaui ({} > {}), menghentikan evaluasi diam-diam",
+                usage.input_tokens + usage.output_tokens,
+                max_tokens
+            );
+            budget_stopped = true;
+            break;
+        }
+
+        last_reply_text = reply.text.clone();
+        if !reply.tool_calls.is_empty() {
+            let mut asst_blocks: Vec<Block> = Vec::new();
+            if !reply.text.trim().is_empty() {
+                asst_blocks.push(Block::Text(reply.text.clone()));
+            }
+            for tc in &reply.tool_calls {
+                asst_blocks.push(Block::ToolUse {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    args: tc.args.clone(),
+                });
+            }
+            fork_msgs.push(Message {
+                role: Role::Assistant,
+                content: asst_blocks,
+            });
+
+            let mut res_blocks: Vec<Block> = Vec::new();
+            for tc in &reply.tool_calls {
+                let (out, is_err) = execute_review_fork_tool(
+                    &tc.name,
+                    &tc.args,
+                    cwd,
+                    cfg,
+                    store,
+                    session_id,
+                    messages,
+                    &mut read_skill_paths,
+                    &mut applied,
+                    &mut backup_ids,
+                );
+                res_blocks.push(Block::ToolResult {
+                    id: tc.id.clone(),
+                    content: out,
+                    is_error: is_err,
+                });
+            }
+            fork_msgs.push(Message {
+                role: Role::Tool,
+                content: res_blocks,
+            });
+            continue;
+        }
+
+        // Langkah tanpa tool_calls: bila pada langkah 0 model mengembalikan format JSON `{"actions":[...]}`
+        // (kompatibilitas mundur tes/model tanpa tool-call), jalankan lewat mesin direct-commit yang sama.
+        if step == 0 && applied.is_empty() {
+            if let Some(json_str) = extract_json_object(&reply.text) {
+                if let Ok(plan) = serde_json::from_str::<ReviewPlanResponse>(json_str) {
+                    parsed_json_reason = plan.reason.clone();
+                    fallback_json_plan = Some(plan);
+                }
+            }
+        }
+        break;
+    }
+
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let session_has_correction = has_user_correction(messages);
     let mut correction_retry_used = false;
 
+    if let Some(parsed) = fallback_json_plan {
     for action in parsed.actions.into_iter().take(6) {
         match action {
             ReviewAction::CreateSkill {
@@ -1573,6 +2750,7 @@ pub async fn run_background_review(
                             origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
                             backup_id: bid,
                             scope: ex.scope.to_string(),
+                            shadows_user: ex.shadows_user_store(),
                         });
                     }
                     continue;
@@ -1602,20 +2780,32 @@ pub async fn run_background_review(
                 if let Some(parent) = target_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if std::fs::write(&target_path, &new_md).is_ok() {
-                    let diff = build_unified_diff(
-                        &target_path.display().to_string(),
+                let diff = build_unified_diff(&target_path.display().to_string(), "", &new_md);
+                let bid = store
+                    .record_review_backup_with_existed(
+                        session_id,
+                        &cwd_str,
+                        &clean_name,
+                        &target_path.to_string_lossy(),
                         "",
-                        &new_md,
-                    );
+                        &diff,
+                        &rsn,
+                        false,
+                    )
+                    .ok();
+                if let Some(id) = bid {
+                    backup_ids.push(id);
+                }
+                if std::fs::write(&target_path, &new_md).is_ok() {
                     applied.push(AppliedReviewChange {
                         kind: "create_skill".to_string(),
                         target: clean_name,
                         reason: rsn,
                         diff: Some(diff),
                         origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
-                        backup_id: None,
+                        backup_id: bid,
                         scope: new_scope.to_string(),
+                        shadows_user: false,
                     });
                 }
             }
@@ -1719,7 +2909,7 @@ pub async fn run_background_review(
                 // agar model menunjuk `old_snippet` yang diganti di tempatnya; jika tetap gagal,
                 // paksa masuk STAGING (tidak pernah menulis skill kontradiktif langsung ke disk!).
                 let mut force_stage_unanchored_correction = false;
-                if is_append_only_patch && is_correction_ctx && info.is_improvement_skill() {
+                if is_append_only_patch && is_correction_ctx {
                     let mut repaired = false;
                     if !correction_retry_used {
                         correction_retry_used = true;
@@ -1843,15 +3033,14 @@ pub async fn run_background_review(
                 let diff = build_unified_diff(&rel_display, &old_raw, &new_md);
                 let rsn = short_reason(&reason, "perbaikan dari sesi");
 
-                // Perlindungan skill karya pengguna (3.4 #2) + read-before-write + anti-kontradiksi (Masalah 5):
-                // - Skill BUKAN milik `selena-improvement` -> SELALU tahan ke staging `/review approve`!
-                // - Skill belum dibaca segar, destruktif (>50% hilang), atau koreksi tanpa `old_snippet` cocok -> STAGING!
-                let must_stage = !info.is_improvement_skill()
-                    || destructive_overwrite
-                    || !was_freshly_read
-                    || force_stage_unanchored_correction;
+                // v0.5.36 (Direct commit paritas Hermes): seluruh skill (milik pengguna, proyek, maupun
+                // `selena-improvement`) ditambal langsung dengan cadangan byte-for-byte di `review_backups`
+                // untuk `/review undo`. Hanya kasus gagal-pengaman (destruktif >50% hilang, belum dibaca segar,
+                // atau koreksi tanpa `old_snippet` cocok) yang ditahan ke staging.
+                let must_stage =
+                    destructive_overwrite || !was_freshly_read || force_stage_unanchored_correction;
                 if must_stage {
-                    let scope_note = if info.scope == "project" {
+                    let scope_note = if info.shadows_user_store() {
                         " [salinan proyek]"
                     } else {
                         ""
@@ -1868,9 +3057,7 @@ pub async fn run_background_review(
                         "unanchored_correction": force_stage_unanchored_correction,
                     })
                     .to_string();
-                    let label = if !info.is_improvement_skill() {
-                        format!("Perbarui skill pengguna '{clean_name}'{scope_note} ({rsn})")
-                    } else if force_stage_unanchored_correction {
+                    let label = if force_stage_unanchored_correction {
                         format!("Tinjau koreksi skill '{clean_name}'{scope_note} tanpa old_snippet persis ({rsn})")
                     } else {
                         format!("Timpa skill '{clean_name}'{scope_note} ({rsn})")
@@ -1884,21 +3071,17 @@ pub async fn run_background_review(
                         &payload,
                     ) {
                         staged_ids.push(pid);
-                        staged_kinds.push(if !info.is_improvement_skill() {
-                            "perbarui skill pengguna".to_string()
-                        } else {
-                            "timpa skill".to_string()
-                        });
+                        staged_kinds.push("timpa skill".to_string());
                     }
                 } else {
                     // Simpan cadangan isi sebelumnya agar setiap patch langsung dapat diputar balik (`/review undo`).
-                    let backup_reason = if info.scope == "project" {
+                    let backup_reason = if info.shadows_user_store() {
                         format!("{rsn} [salinan proyek]")
                     } else {
                         rsn.clone()
                     };
                     let bid = store
-                        .record_review_backup(
+                        .record_review_backup_with_existed(
                             session_id,
                             &cwd_str,
                             &clean_name,
@@ -1906,6 +3089,7 @@ pub async fn run_background_review(
                             &old_raw,
                             &diff,
                             &backup_reason,
+                            true,
                         )
                         .ok();
                     if let Some(id) = bid {
@@ -1917,9 +3101,14 @@ pub async fn run_background_review(
                             target: clean_name,
                             reason: rsn,
                             diff: Some(diff),
-                            origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
+                            origin: if info.is_improvement_skill() {
+                                IMPROVEMENT_SKILL_ORIGIN.to_string()
+                            } else {
+                                info.scope.to_string()
+                            },
                             backup_id: bid,
                             scope: info.scope.to_string(),
+                            shadows_user: info.shadows_user_store(),
                         });
                     }
                 }
@@ -1948,55 +3137,55 @@ pub async fn run_background_review(
                     continue;
                 };
                 let target = info.dir.join(&norm_ref);
-                let rsn = short_reason(&reason, "tambah file referensi");
-                if target.exists() || !info.is_improvement_skill() {
-                    let old_ref = std::fs::read_to_string(&target).unwrap_or_default();
-                    if old_ref == safe_content {
-                        continue;
-                    }
-                    let diff = build_unified_diff(&norm_ref, &old_ref, &safe_content);
-                    let scope_note = if info.scope == "project" {
-                        " [salinan proyek]"
-                    } else {
-                        ""
-                    };
-                    let payload = serde_json::json!({
-                        "skill": clean_name,
-                        "scope": info.scope,
-                        "ref_path": norm_ref,
-                        "path": target.to_string_lossy(),
-                        "new_content": safe_content,
-                        "diff": diff,
-                        "reason": rsn,
-                    })
-                    .to_string();
-                    if let Ok(pid) = store.create_review_proposal(
+                let existed_before = target.exists();
+                let old_ref = if existed_before {
+                    std::fs::read_to_string(&target).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if existed_before && old_ref == safe_content {
+                    continue;
+                }
+                let rsn = short_reason(&reason, "perbarui file referensi");
+                let backup_reason = if info.shadows_user_store() {
+                    format!("{rsn} [salinan proyek]")
+                } else {
+                    rsn.clone()
+                };
+                let diff = build_unified_diff(&norm_ref, &old_ref, &safe_content);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let bid = store
+                    .record_review_backup_with_existed(
                         session_id,
                         &cwd_str,
-                        "overwrite_skill",
                         &format!("{clean_name}/{norm_ref}"),
-                        &format!("Referensi '{norm_ref}' pada skill '{clean_name}'{scope_note} ({rsn})"),
-                        &payload,
-                    ) {
-                        staged_ids.push(pid);
-                        staged_kinds.push("referensi skill".to_string());
-                    }
-                } else {
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::write(&target, &safe_content).is_ok() {
-                        let diff = build_unified_diff(&norm_ref, "", &safe_content);
-                        applied.push(AppliedReviewChange {
-                            kind: "add_skill_reference".to_string(),
-                            target: format!("{clean_name}/{norm_ref}"),
-                            reason: rsn,
-                            diff: Some(diff),
-                            origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
-                            backup_id: None,
-                            scope: info.scope.to_string(),
-                        });
-                    }
+                        &target.to_string_lossy(),
+                        &old_ref,
+                        &diff,
+                        &backup_reason,
+                        existed_before,
+                    )
+                    .ok();
+                if let Some(id) = bid {
+                    backup_ids.push(id);
+                }
+                if std::fs::write(&target, &safe_content).is_ok() {
+                    applied.push(AppliedReviewChange {
+                        kind: "add_skill_reference".to_string(),
+                        target: format!("{clean_name}/{norm_ref}"),
+                        reason: rsn,
+                        diff: Some(diff),
+                        origin: if info.is_improvement_skill() {
+                            IMPROVEMENT_SKILL_ORIGIN.to_string()
+                        } else {
+                            info.scope.to_string()
+                        },
+                        backup_id: bid,
+                        scope: info.scope.to_string(),
+                        shadows_user: info.shadows_user_store(),
+                    });
                 }
             }
             ReviewAction::AddMemory {
@@ -2034,6 +3223,7 @@ pub async fn run_background_review(
                         origin: IMPROVEMENT_SKILL_ORIGIN.to_string(),
                         backup_id: None,
                         scope: "memory".to_string(),
+                        shadows_user: false,
                     });
                 }
             }
@@ -2199,8 +3389,19 @@ pub async fn run_background_review(
             }
         }
     }
+    }
 
     let report_message = format_review_report(&applied, &staged_ids, &staged_kinds);
+    let no_change_reason = if report_message.is_none() {
+        Some(extract_no_change_reason(
+            &last_reply_text,
+            parsed_json_reason.as_deref(),
+            messages,
+            budget_stopped,
+        ))
+    } else {
+        None
+    };
     let event_calls = call_usages.len().max(1);
     let max_call_input_tokens = call_usages
         .iter()
@@ -2216,8 +3417,13 @@ pub async fn run_background_review(
         } else {
             ""
         };
+        let row_reason = if is_last {
+            no_change_reason.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
         let row_delivered = if is_last { mark_delivered } else { true };
-        if let Ok(id) = store.record_review_call(
+        if let Ok(id) = store.record_review_call_with_reason(
             session_id,
             &cwd_str,
             &model_name,
@@ -2232,6 +3438,7 @@ pub async fn run_background_review(
             call_index,
             event_calls,
             call_kind,
+            row_reason,
         ) {
             if is_last {
                 run_id = Some(id);
@@ -2249,6 +3456,7 @@ pub async fn run_background_review(
         applied,
         staged_ids,
         report_message,
+        no_change_reason,
         input_tokens: in_tok,
         output_tokens: out_tok,
         cache_read_tokens: cache_read,
@@ -2270,32 +3478,41 @@ fn format_review_report(
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    let mut saw_memory_update = false;
+    let mut push_unique = |item: String| {
+        if !parts.contains(&item) {
+            parts.push(item);
+        }
+    };
     for ch in applied {
-        let project_suffix = if ch.scope == "project" {
+        let shadow_suffix = if ch.shadows_user {
             " (salinan proyek)"
         } else {
             ""
         };
         match ch.kind.as_str() {
             "create_skill" => {
-                parts.push(format!("Skill '{}' created{project_suffix}", ch.target));
+                push_unique(format!("Skill '{}' created{shadow_suffix}", ch.target));
             }
             "patch_skill" => {
-                parts.push(format!("Skill '{}' patched{project_suffix}", ch.target));
+                push_unique(format!("Skill '{}' patched{shadow_suffix}", ch.target));
             }
             "add_skill_reference" => {
-                let sname = ch.target.split('/').next().unwrap_or(&ch.target);
-                parts.push(format!("Skill '{sname}' patched{project_suffix}"));
-            }
-            "add_memory" => {
-                if !saw_memory_update {
-                    parts.push("Memory updated".to_string());
-                    saw_memory_update = true;
+                if let Some((sname, ref_path)) = ch.target.split_once('/') {
+                    push_unique(format!(
+                        "Skill '{sname}' patched ({ref_path}){shadow_suffix}"
+                    ));
+                } else {
+                    push_unique(format!("Skill '{}' patched{shadow_suffix}", ch.target));
                 }
             }
+            "add_memory" => {
+                push_unique("Memory updated".to_string());
+            }
+            "update_profile" => {
+                push_unique("User profile updated".to_string());
+            }
             _ => {
-                parts.push(format!("{} ({})", ch.target, ch.reason));
+                push_unique(format!("{} ({})", ch.target, ch.reason));
             }
         }
     }
@@ -2314,13 +3531,16 @@ fn format_review_report(
                 staged_ids.len()
             )
         };
-        parts.push(label);
+        push_unique(label);
     }
     Some(format!("💾 Selena improvement: {}", parts.join(" · ")))
 }
 
-/// Putar balik satu patch langsung karya Selena improvement berdasarkan `backup_id`
+/// Putar balik satu penulisan langsung karya Selena improvement berdasarkan `backup_id`
 /// (atau cadangan terbaru yang belum diputar balik bila `backup_id == None`).
+/// - Bila `file_existed_before == true`: mengembalikan isi berkas sebelumnya byte-for-byte.
+/// - Bila `file_existed_before == false`: menghapus berkas baru (beserta folder kosongnya) sehingga
+///   keadaan disk kembali persis seperti sebelum penciptaan (v0.5.36).
 pub fn rollback_direct_review_patch(store: &Store, backup_id: Option<i64>) -> Result<String> {
     let backup = match backup_id {
         Some(id) => store
@@ -2336,18 +3556,43 @@ pub fn rollback_direct_review_patch(store: &Store, backup_id: Option<i64>) -> Re
         anyhow::bail!("cadangan patch #{} sudah pernah diputar balik sebelumnya", backup.id);
     }
     let path = PathBuf::from(&backup.file_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, &backup.previous_content)
-        .with_context(|| format!("gagal memulihkan {}", path.display()))?;
+    let action_desc = if backup.file_existed_before {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &backup.previous_content)
+            .with_context(|| format!("gagal memulihkan {}", path.display()))?;
+        format!(
+            "Patch #{} pada skill '{}' berhasil diputar balik ke isi sebelumnya ({}).",
+            backup.id,
+            backup.skill_name,
+            path.display()
+        )
+    } else {
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("gagal menghapus berkas baru {}", path.display()))?;
+        }
+        // Bersihkan folder daun yang kosong (mis. folder skill baru atau references/) tanpa menyentuh root `skills/`.
+        if let Some(parent) = path.parent() {
+            let is_skills_root = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n == "skills" || n == crate::skills::IMPROVEMENT_SKILLS_SUBDIR)
+                .unwrap_or(false);
+            if !is_skills_root {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+        format!(
+            "Penciptaan #{} pada skill '{}' berhasil diputar balik — berkas baru dihapus ({}).",
+            backup.id,
+            backup.skill_name,
+            path.display()
+        )
+    };
     store.mark_review_backup_rolled_back(backup.id)?;
-    Ok(format!(
-        "Patch #{} pada skill '{}' berhasil diputar balik ke isi sebelumnya ({}).",
-        backup.id,
-        backup.skill_name,
-        path.display()
-    ))
+    Ok(action_desc)
 }
 
 /// Terapkan 1 proposal staging yang disetujui pengguna (`/review approve <id>`).
@@ -2426,10 +3671,28 @@ pub fn apply_staged_proposal(store: &Store, cwd: &Path, proposal_id: i64) -> Res
                     .map(|s| s.dir)
                     .ok_or_else(|| anyhow!("skill '{clean}' tidak ditemukan"))?;
                 let target = skill_dir.join(&norm_ref);
+                let existed_before = target.exists();
+                let old_ref = if existed_before {
+                    std::fs::read_to_string(&target).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let safe_new = redact_secrets(new_content);
+                let diff = build_unified_diff(&norm_ref, &old_ref, &safe_new);
+                let _ = store.record_review_backup_with_existed(
+                    &prop.session_id,
+                    &prop.cwd,
+                    &format!("{clean}/{norm_ref}"),
+                    &target.to_string_lossy(),
+                    &old_ref,
+                    &diff,
+                    &format!("approve proposal #{proposal_id}"),
+                    existed_before,
+                );
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&target, redact_secrets(new_content))
+                std::fs::write(&target, safe_new)
                     .with_context(|| format!("gagal menulis {}", target.display()))?;
                 format!(
                     "Proposal #{proposal_id} disetujui: referensi '{norm_ref}' pada skill '{clean}' diperbarui."
@@ -2445,10 +3708,28 @@ pub fn apply_staged_proposal(store: &Store, cwd: &Path, proposal_id: i64) -> Res
                         skill_file_path_for(cwd, &clean, None)
                             .unwrap_or_else(|_| cwd.join(".selencode/skills").join(&clean).join("SKILL.md"))
                     });
+                let existed_before = target.exists();
+                let old_raw = if existed_before {
+                    std::fs::read_to_string(&target).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let safe_new = redact_secrets(new_md);
+                let diff = build_unified_diff(&target.display().to_string(), &old_raw, &safe_new);
+                let _ = store.record_review_backup_with_existed(
+                    &prop.session_id,
+                    &prop.cwd,
+                    &clean,
+                    &target.to_string_lossy(),
+                    &old_raw,
+                    &diff,
+                    &format!("approve proposal #{proposal_id}"),
+                    existed_before,
+                );
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&target, redact_secrets(new_md))
+                std::fs::write(&target, safe_new)
                     .with_context(|| format!("gagal menulis {}", target.display()))?;
                 format!("Proposal #{proposal_id} disetujui: skill '{clean}' berhasil diperbarui.")
             } else {

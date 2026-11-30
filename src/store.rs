@@ -323,12 +323,15 @@ pub struct ReviewRunRecord {
     pub call_index: usize,
     /// Total panggilan provider dalam peristiwa review ini (`1` normal, `2` bila ada retry pagar mutu).
     pub event_calls: usize,
-    /// Jenis panggilan: `"initial"` atau `"correction_retry"`.
+    /// Jenis panggilan: `"initial"`, `"fork_step_N"`, atau `"correction_retry"`.
     pub call_kind: String,
+    /// Alasan internal wajib tercatat ketika review berakhir diam tanpa perubahan (v0.5.36).
+    #[serde(default)]
+    pub no_change_reason: String,
     pub created_at: String,
 }
 
-/// Cadangan isi skill sebelum patch langsung Selena Improvement (untuk putar balik `/review undo`).
+/// Cadangan isi skill sebelum penulisan langsung Selena Improvement (untuk putar balik `/review undo`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewBackupRecord {
     pub id: i64,
@@ -341,6 +344,14 @@ pub struct ReviewBackupRecord {
     pub reason: String,
     pub created_at: String,
     pub rolled_back: bool,
+    /// True bila berkas sudah ada sebelum penulisan (undo mengembalikan `previous_content`);
+    /// false bila berkas baru diciptakan (undo menghapus berkas baru tersebut, v0.5.36).
+    #[serde(default = "default_true_bool")]
+    pub file_existed_before: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Definisi tugas terjadwal persisten (Bagian 3 v0.5.6 — berjalan selama gateway Telegram hidup).
@@ -444,12 +455,14 @@ CREATE TABLE IF NOT EXISTS review_runs (id INTEGER PRIMARY KEY, session_id TEXT 
                     call_index INT NOT NULL DEFAULT 1,
                     event_calls INT NOT NULL DEFAULT 1,
                     call_kind TEXT NOT NULL DEFAULT 'initial',
+                    no_change_reason TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_backups (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
                     cwd TEXT NOT NULL, skill_name TEXT NOT NULL, file_path TEXT NOT NULL,
                     previous_content TEXT NOT NULL, diff TEXT NOT NULL DEFAULT '',
                     reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-                    rolled_back INTEGER NOT NULL DEFAULT 0);
+                    rolled_back INTEGER NOT NULL DEFAULT 0,
+                    file_existed_before INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS cron_jobs (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
                     schedule_spec TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
                     allowed_shell_json TEXT NOT NULL DEFAULT '[]',
@@ -1856,12 +1869,53 @@ impl Store {
         event_calls: usize,
         call_kind: &str,
     ) -> Result<i64> {
+        self.record_review_call_with_reason(
+            session_id,
+            cwd,
+            model,
+            report_text,
+            delivered,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            covered_msg_count,
+            event_id,
+            call_index,
+            event_calls,
+            call_kind,
+            "",
+        )
+    }
+
+    /// Varian `record_review_call` yang juga mencatat `no_change_reason` (alasan internal saat review
+    /// berakhir diam tanpa perubahan, v0.5.36).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review_call_with_reason(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        report_text: &str,
+        delivered: bool,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        covered_msg_count: usize,
+        event_id: &str,
+        call_index: usize,
+        event_calls: usize,
+        call_kind: &str,
+        no_change_reason: &str,
+    ) -> Result<i64> {
         let safe_report = crate::security::redact_secrets(report_text.trim());
+        let safe_reason = crate::security::redact_secrets(no_change_reason.trim());
         let del_int: i64 = if delivered || safe_report.is_empty() { 1 } else { 0 };
         let conn = self.conn.lock().expect("mutex store poisoned");
         conn.execute(
-            "INSERT INTO review_runs (session_id, cwd, model, report_text, delivered, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, covered_msg_count, event_id, call_index, event_calls, call_kind, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO review_runs (session_id, cwd, model, report_text, delivered, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, covered_msg_count, event_id, call_index, event_calls, call_kind, no_change_reason, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 session_id,
                 cwd,
@@ -1877,6 +1931,7 @@ impl Store {
                 call_index.max(1) as i64,
                 event_calls.max(1) as i64,
                 if call_kind.trim().is_empty() { "initial" } else { call_kind.trim() },
+                safe_reason,
                 now()
             ],
         )?;
@@ -1936,10 +1991,36 @@ impl Store {
         diff: &str,
         reason: &str,
     ) -> Result<i64> {
+        self.record_review_backup_with_existed(
+            session_id,
+            cwd,
+            skill_name,
+            file_path,
+            previous_content,
+            diff,
+            reason,
+            true,
+        )
+    }
+
+    /// Simpan cadangan penulisan skill (baik edit berkas lama maupun penciptaan berkas baru, v0.5.36)
+    /// sehingga `/review undo` dapat memulihkan berkas lama byte-for-byte atau menghapus berkas baru.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review_backup_with_existed(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        skill_name: &str,
+        file_path: &str,
+        previous_content: &str,
+        diff: &str,
+        reason: &str,
+        file_existed_before: bool,
+    ) -> Result<i64> {
         let conn = self.conn.lock().expect("mutex store poisoned");
         conn.execute(
-            "INSERT INTO review_backups (session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            "INSERT INTO review_backups (session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back, file_existed_before) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
             rusqlite::params![
                 session_id,
                 cwd,
@@ -1948,7 +2029,8 @@ impl Store {
                 previous_content,
                 diff,
                 reason,
-                now()
+                now(),
+                if file_existed_before { 1i64 } else { 0i64 }
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1957,7 +2039,7 @@ impl Store {
     pub fn list_review_backups(&self, limit: usize) -> Result<Vec<ReviewBackupRecord>> {
         let conn = self.conn.lock().expect("mutex store poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back \
+            "SELECT id, session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back, file_existed_before \
              FROM review_backups ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
@@ -1972,6 +2054,7 @@ impl Store {
                 reason: r.get(7)?,
                 created_at: r.get(8)?,
                 rolled_back: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                file_existed_before: r.get::<_, i64>(10).unwrap_or(1) != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -1984,7 +2067,7 @@ impl Store {
     pub fn get_review_backup(&self, id: i64) -> Result<Option<ReviewBackupRecord>> {
         let conn = self.conn.lock().expect("mutex store poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back \
+            "SELECT id, session_id, cwd, skill_name, file_path, previous_content, diff, reason, created_at, rolled_back, file_existed_before \
              FROM review_backups WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(rusqlite::params![id], |r| {
@@ -1999,6 +2082,7 @@ impl Store {
                 reason: r.get(7)?,
                 created_at: r.get(8)?,
                 rolled_back: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                file_existed_before: r.get::<_, i64>(10).unwrap_or(1) != 0,
             })
         })?;
         match rows.next() {
@@ -2042,7 +2126,7 @@ impl Store {
     pub fn list_recent_review_runs(&self, cwd: &str, limit: usize) -> Result<Vec<ReviewRunRecord>> {
         let conn = self.conn.lock().expect("mutex store poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, cwd, model, report_text, delivered, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, covered_msg_count, event_id, call_index, event_calls, call_kind, created_at \
+            "SELECT id, session_id, cwd, model, report_text, delivered, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, covered_msg_count, event_id, call_index, event_calls, call_kind, no_change_reason, created_at \
              FROM review_runs WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![cwd, limit as i64], |r| {
@@ -2066,7 +2150,8 @@ impl Store {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "initial".to_string()),
-                created_at: r.get(15)?,
+                no_change_reason: r.get::<_, String>(15).unwrap_or_default(),
+                created_at: r.get(16)?,
             })
         })?;
         let mut out = Vec::new();
@@ -3385,6 +3470,25 @@ fn migrate_review_schema(conn: &Connection) -> Result<()> {
             [],
         )
         .context("gagal migrasi kolom call_kind pada tabel review_runs")?;
+    }
+    if !cols.iter().any(|c| c == "no_change_reason") {
+        conn.execute(
+            "ALTER TABLE review_runs ADD COLUMN no_change_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .context("gagal migrasi kolom no_change_reason pada tabel review_runs")?;
+    }
+    let mut bstmt = conn.prepare("PRAGMA table_info(review_backups)")?;
+    let bcols: Vec<String> = bstmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !bcols.iter().any(|c| c == "file_existed_before") {
+        conn.execute(
+            "ALTER TABLE review_backups ADD COLUMN file_existed_before INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .context("gagal migrasi kolom file_existed_before pada tabel review_backups")?;
     }
     Ok(())
 }

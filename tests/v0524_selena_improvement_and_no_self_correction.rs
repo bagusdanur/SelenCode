@@ -550,23 +550,25 @@ async fn user_skill_always_staged_while_improvement_skill_patches_directly_with_
     let out = run_background_review(prov, &cfg, &store, &dir, &sid, &msgs, true)
         .await
         .unwrap()
-        .expect("harus menerapkan patch improvement & men-staging patch user");
+        .expect("v0.5.36: kedua skill (user maupun improvement) wajib dipatch langsung dengan cadangan");
 
-    // Skill pengguna WAJIB tetap 100% utuh dan masuk staging!
-    assert_eq!(std::fs::read_to_string(&user_skill_path).unwrap(), user_orig);
-    assert_eq!(out.staged_ids.len(), 1);
+    // v0.5.36 (Keputusan Pemilik): direct commit untuk SEMUA skill (user & improvement) dengan cadangan undo!
+    assert!(out.staged_ids.is_empty());
+    assert_eq!(out.applied.len(), 2);
+    assert_eq!(out.backup_ids.len(), 2);
+    let patched_user = std::fs::read_to_string(&user_skill_path).unwrap();
+    assert!(patched_user.contains("deploy.sh --prod"));
+    assert!(!patched_user.contains("deploy.sh --staging"));
+    let patched_imp = std::fs::read_to_string(&imp_skill_path).unwrap();
+    assert!(patched_imp.contains("--timeout 60"));
 
-    // Skill improvement dipatch langsung & tersimpan di review_backups!
-    assert_eq!(out.applied.len(), 1);
-    assert_eq!(out.applied[0].target, "imp-deploy");
-    assert_eq!(out.backup_ids.len(), 1);
-    let patched = std::fs::read_to_string(&imp_skill_path).unwrap();
-    assert!(patched.contains("--timeout 60"));
-
-    // Putar balik (`/review undo`) mengembalikan isi sebelum patch secara persis!
-    let undo_msg = rollback_direct_review_patch(&store, None).unwrap();
-    assert!(undo_msg.contains("imp-deploy"));
+    // Putar balik (`/review undo`) mengembalikan kedua berkas sebelum patch secara persis byte-for-byte!
+    let undo1 = rollback_direct_review_patch(&store, None).unwrap();
+    assert!(undo1.contains("imp-deploy"));
     assert_eq!(std::fs::read_to_string(&imp_skill_path).unwrap(), imp_orig);
+    let undo2 = rollback_direct_review_patch(&store, None).unwrap();
+    assert!(undo2.contains("user-deploy"));
+    assert_eq!(std::fs::read_to_string(&user_skill_path).unwrap(), user_orig);
 
     match prev_data_dir {
         Some(v) => unsafe { std::env::set_var("SELENCODE_DATA_DIR", v) },

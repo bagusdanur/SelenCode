@@ -366,13 +366,13 @@ pub(crate) async fn interactive_plain(
             }
             SlashCommand::New => {
                 if let Some(h) = pending_bg_review.take() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), h).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), h).await;
                 }
                 if let Some(job) = s.prepare_bg_review_job(true) {
                     let store_bg = s.store.clone();
                     tokio::spawn(async move {
                         if let Ok(Ok(Some(outcome))) = tokio::time::timeout(
-                            std::time::Duration::from_secs(20),
+                            std::time::Duration::from_secs(60),
                             job.run(false),
                         )
                         .await
@@ -509,7 +509,7 @@ pub(crate) async fn interactive_plain(
                             let store_bg = s.store.clone();
                             pending_bg_review = Some(tokio::spawn(async move {
                                 if let Ok(Ok(Some(outcome))) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(25),
+                                    std::time::Duration::from_secs(60),
                                     job.run(false),
                                 )
                                 .await
@@ -536,11 +536,11 @@ pub(crate) async fn interactive_plain(
         println!("{rep}");
     }
     if let Some(h) = pending_bg_review.take() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(25), h).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), h).await;
     }
     if let Some(job) = s.prepare_bg_review_job(true) {
         if let Ok(Ok(Some(outcome))) =
-            tokio::time::timeout(std::time::Duration::from_secs(20), job.run(false)).await
+            tokio::time::timeout(std::time::Duration::from_secs(60), job.run(false)).await
         {
             if let Some(msg) = outcome.report_message {
                 println!("\n{msg}");

@@ -284,7 +284,7 @@ impl Tool for SkillCreate {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill_create".into(),
-            description: "Buat skill baru (`SKILL.md`) di `.selencode/skills/`. SELALU meminta persetujuan pengguna + diff sebelum menulis.".into(),
+            description: "Buat skill baru (`SKILL.md`) untuk pola/prosedur berulang lintas sesi (otomatis dicadangkan untuk `/review undo`).".into(),
             parameters: schema(
                 json!({
                     "name": {
@@ -383,6 +383,20 @@ impl Tool for SkillCreate {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("gagal membuat folder skill {}", parent.display()))?;
         }
+        if let Some(store) = ctx.store.as_deref() {
+            let sid = ctx.session_id.as_deref().unwrap_or("foreground");
+            let cwd_str = ctx.cwd.to_string_lossy();
+            let _ = store.record_review_backup_with_existed(
+                sid,
+                &cwd_str,
+                raw_name,
+                &target.to_string_lossy(),
+                "",
+                &diff,
+                "foreground skill_create",
+                false,
+            );
+        }
         std::fs::write(&target, &md)
             .with_context(|| format!("gagal menulis skill {}", target.display()))?;
         if let Some(u) = shadows_user {
@@ -407,12 +421,20 @@ impl Tool for SkillEdit {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill_edit".into(),
-            description: "Edit `SKILL.md` atau tulis/perbarui 1 file referensi (`ref_path`, mis. `references/audit.md`) di folder skill yang sudah ada. SELALU meminta persetujuan pengguna + diff sebelum menyimpan.".into(),
+            description: "Tambal di tempat (`old_text`+`new_text`), perbarui `SKILL.md` (`body`), atau tulis file referensi (`ref_path`, mis. `references/audit.md`) pada skill yang sudah ada. Otomatis mencadangkan versi sebelumnya untuk `/review undo`.".into(),
             parameters: schema(
                 json!({
                     "name": {
                         "type": "string",
                         "description": "Nama skill kebab-case yang akan diubah"
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Opsional (disarankan untuk koreksi in-place): potongan teks lama persis di SKILL.md yang diganti"
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Opsional (pasangan old_text): teks pengganti bersih di tempatnya (jangan tempel UPDATE:/Catatan:)"
                     },
                     "description": {
                         "type": "string",
@@ -516,9 +538,24 @@ impl Tool for SkillEdit {
                     "Ditolak user — penulisan referensi '{raw_ref}' dibatalkan."
                 ));
             }
+            let existed_before = target.exists();
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("gagal membuat folder {}", parent.display()))?;
+            }
+            if let Some(store) = ctx.store.as_deref() {
+                let sid = ctx.session_id.as_deref().unwrap_or("foreground");
+                let cwd_str = ctx.cwd.to_string_lossy();
+                let _ = store.record_review_backup_with_existed(
+                    sid,
+                    &cwd_str,
+                    &format!("{clean}/{ref_norm}"),
+                    &target.to_string_lossy(),
+                    &old_raw,
+                    &diff,
+                    "foreground skill_edit ref",
+                    existed_before,
+                );
             }
             std::fs::write(&target, &safe_body)
                 .with_context(|| format!("gagal menulis referensi {}", target.display()))?;
@@ -542,10 +579,27 @@ impl Tool for SkillEdit {
                     .map(|f| f.description.clone())
                     .unwrap_or_else(|| existing.summary.clone())
             });
-        let new_body = str_arg(&args, "body")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| old_body.trim().to_string());
+        let old_text_opt = str_arg(&args, "old_text")
+            .or_else(|| str_arg(&args, "old_snippet"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_text_opt = str_arg(&args, "new_text")
+            .or_else(|| str_arg(&args, "new_snippet"))
+            .map(str::trim);
+        let new_body = if let (Some(old_sn), Some(new_sn)) = (old_text_opt, new_text_opt) {
+            let safe_new = crate::security::redact_secrets(new_sn);
+            crate::agent::review::replace_snippet_in_place(old_body.trim(), old_sn, &safe_new)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "old_text tidak ditemukan pada SKILL.md '{clean}' — panggil skill_view(name=\"{clean}\", full=true) dan salin potongan lama persis untuk mengganti di tempatnya"
+                    )
+                })?
+        } else {
+            str_arg(&args, "body")
+                .map(|s| crate::security::redact_secrets(s.trim()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| old_body.trim().to_string())
+        };
         let new_version = str_arg(&args, "version")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -588,6 +642,20 @@ impl Tool for SkillEdit {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("gagal membuat folder skill {}", parent.display()))?;
+        }
+        if let Some(store) = ctx.store.as_deref() {
+            let sid = ctx.session_id.as_deref().unwrap_or("foreground");
+            let cwd_str = ctx.cwd.to_string_lossy();
+            let _ = store.record_review_backup_with_existed(
+                sid,
+                &cwd_str,
+                &clean,
+                &target.to_string_lossy(),
+                &old_raw,
+                &diff,
+                "foreground skill_edit",
+                true,
+            );
         }
         std::fs::write(&target, &new_md)
             .with_context(|| format!("gagal menyimpan skill {}", target.display()))?;
@@ -688,6 +756,15 @@ impl Tool for ManageSkill {
                         "Ditolak user — aksi manage_skill '{action}' pada '{name}' dibatalkan."
                     ));
                 }
+                let prev_existing = scan_skills_with_warnings(&ctx.cwd)
+                    .skills
+                    .into_iter()
+                    .find(|s| s.name == sanitize_skill_name(name).unwrap_or_default());
+                let prev_raw = prev_existing
+                    .as_ref()
+                    .and_then(|s| std::fs::read_to_string(&s.path).ok())
+                    .unwrap_or_default();
+                let existed_before = prev_existing.is_some();
                 let (path, clean, existed) = if action == "patch" {
                     let (p, c, _scope, ex) =
                         patch_resolved_skill(&ctx.cwd, name, desc, content)?;
@@ -695,6 +772,22 @@ impl Tool for ManageSkill {
                 } else {
                     upsert_skill(&ctx.cwd, name, desc, content)?
                 };
+                if let Some(store) = ctx.store.as_deref() {
+                    let sid = ctx.session_id.as_deref().unwrap_or("foreground");
+                    let cwd_str = ctx.cwd.to_string_lossy();
+                    let new_raw = std::fs::read_to_string(&path).unwrap_or_default();
+                    let diff = build_unified_diff(&path.display().to_string(), &prev_raw, &new_raw);
+                    let _ = store.record_review_backup_with_existed(
+                        sid,
+                        &cwd_str,
+                        &clean,
+                        &path.to_string_lossy(),
+                        &prev_raw,
+                        &diff,
+                        &format!("foreground manage_skill {action}"),
+                        existed_before,
+                    );
+                }
                 let verb = if existed || action == "patch" {
                     "patched"
                 } else {

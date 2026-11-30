@@ -2569,7 +2569,7 @@ fn spawn_telegram_bg_review(
             return;
         }
         // Prioritas latar (3.5 #5): batalkan bila giliran live baru mulai saat review berjalan.
-        let run_fut = tokio::time::timeout(Duration::from_secs(30), job.run(false));
+        let run_fut = tokio::time::timeout(Duration::from_secs(60), job.run(false));
         let cancel_poll = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;

@@ -1633,7 +1633,9 @@ impl Session {
                 for r in runs {
                     let note = if r.report_text.is_empty() {
                         if r.event_calls > 1 && r.call_index < r.event_calls {
-                            "(panggilan awal; lanjut retry)".to_string()
+                            "(langkah fork antara)".to_string()
+                        } else if !r.no_change_reason.trim().is_empty() {
+                            format!("(tanpa perubahan: {})", r.no_change_reason.trim())
                         } else {
                             "(tanpa perubahan)".to_string()
                         }
