@@ -22,7 +22,7 @@ use selencode::agent::context::{
 use selencode::agent::corrector::{
     is_harness_gate_denial, LoopGuard, LoopWarning, MAX_NO_PROGRESS_ROUNDS,
 };
-use selencode::agent::r#loop::run_turn_with_mode;
+use selencode::agent::run_turn_mode;
 use selencode::agent::plan::TurnMode;
 use selencode::agent::subagent::{CHILD_MAX_STEPS, WORKER_MAX_STEPS};
 use selencode::providers::{AssistantReply, Block, Message, Provider, Role, StreamEvent, ToolCall, ToolSpec};
@@ -156,7 +156,7 @@ async fn replay_t28_five_parallel_folder_denials_never_trigger_stagnation_brake(
     ctx.guard.enabled = true;
     let mut msgs = Vec::new();
 
-    let (reply, _) = run_turn_with_mode(
+    let reply = run_turn_mode(
         prov.clone(),
         &reg,
         &ctx,
@@ -164,7 +164,6 @@ async fn replay_t28_five_parallel_folder_denials_never_trigger_stagnation_brake(
         "Selesaikan dalam sekali run kerjakan",
         0, // unlimited (default produksi)
         TurnMode::Execute,
-        None,
     )
     .await
     .unwrap();
@@ -339,7 +338,7 @@ async fn replay_t30_mixed_57_ok_5_err_spillover_isolation_and_one_step_recovery(
         },
     ]));
     let mut msgs = Vec::new();
-    let (reply, _) = run_turn_with_mode(
+    let reply = run_turn_mode(
         prov.clone(),
         &reg,
         &ctx,
@@ -347,7 +346,6 @@ async fn replay_t30_mixed_57_ok_5_err_spillover_isolation_and_one_step_recovery(
         "Tambahkan mode plan pada selen.ts",
         0,
         TurnMode::Execute,
-        None,
     )
     .await
     .unwrap();
@@ -538,7 +536,7 @@ async fn replay_t32_active_turn_read_file_protected_and_four_parallel_edit_failu
     let mut ctx = Ctx::new(cwd.clone(), true);
     ctx.guard.enabled = true;
     let mut msgs = Vec::new();
-    let (reply, _) = run_turn_with_mode(
+    let reply = run_turn_mode(
         prov.clone(),
         &reg,
         &ctx,
@@ -546,7 +544,6 @@ async fn replay_t32_active_turn_read_file_protected_and_four_parallel_edit_failu
         "Perbaiki komponen Web UI",
         0,
         TurnMode::Execute,
-        None,
     )
     .await
     .unwrap();
