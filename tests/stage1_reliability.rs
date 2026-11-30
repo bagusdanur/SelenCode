@@ -195,18 +195,18 @@ fn loop_guard_dan_self_correct_gate_berjalan_sesuai_batas() {
         LoopWarning::RepeatedCall { count: 3, .. }
     ));
 
-    // Stagnasi error beruntun
+    // Stagnasi buntu sungguhan: baru aktif pada 6 kegagalan model beruntun tanpa kemajuan (v0.5.38)
     let mut lg2 = LoopGuard::new();
-    for i in 0..3 {
+    for i in 0..5 {
         assert_eq!(
             lg2.record("run_shell", &json!({"command": format!("cmd{i}")}), true),
             LoopWarning::None
         );
     }
     assert!(matches!(
-        lg2.record("run_shell", &json!({"command": "cmd3"}), true),
+        lg2.record("run_shell", &json!({"command": "cmd5"}), true),
         LoopWarning::Stagnation {
-            consecutive_errors: 4
+            consecutive_errors: 6
         }
     ));
 

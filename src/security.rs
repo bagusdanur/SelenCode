@@ -185,7 +185,8 @@ pub fn resolve_in_workspaces(
     };
     if !is_inside_any(&joined) {
         return Err(anyhow!(
-            "path '{}' ditolak: di luar folder project ({})",
+            "path '{}' ditolak: di luar folder project ({}). \
+             Gunakan path di dalam folder yang diizinkan, atau deklarasikan folder target via `/workspace add <folder>` (atau `[sandbox] extra_workspaces`).",
             path.display(),
             roots_label()
         ));
@@ -267,7 +268,8 @@ pub fn resolve_in_workspaces(
                     let final_norm = normalize(&final_path);
                     if !is_inside_any(&final_norm) {
                         return Err(anyhow!(
-                            "path '{}' ditolak: di luar folder project ({})",
+                            "path '{}' ditolak: di luar folder project ({}). \
+                             Gunakan path di dalam folder yang diizinkan, atau deklarasikan folder target via `/workspace add <folder>` (atau `[sandbox] extra_workspaces`).",
                             path.display(),
                             roots_label()
                         ));
@@ -286,6 +288,132 @@ pub fn resolve_in_workspaces(
         }
     }
     Ok(joined)
+}
+
+/// Cek apakah `path` berada di dalam direktori arsip spillover atau pruned milik `active_session_id`
+/// (Fase 2 #4 v0.5.38 — pola DeepSeek Harness `spillStore` terikat `owner: { sessionId }` +
+/// Hermes `cache/pruned/`).
+/// - `Ok(Some(canon))`: sah untuk dibaca read-only karena tepat di bawah `<data_dir>/selencode/{spillover,pruned}/<active_session_id>/`.
+/// - `Err(...)`: secara eksplisit menyentuh arsip milik sesi LAIN atau mencoba keluar via `..`/symlink (ditolak keras!).
+/// - `Ok(None)`: bukan path direktori arsip spillover/pruned sama sekali (caller lanjut mengembalikan error workspace biasa).
+pub fn resolve_in_session_archive(
+    active_session_id: &str,
+    path: &Path,
+) -> Result<Option<PathBuf>> {
+    let sid = active_session_id.trim();
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let clean_req = strip_windows_verbatim(path);
+    if !clean_req.is_absolute() {
+        return Ok(None);
+    }
+    let joined = {
+        let lex = normalize(&clean_req);
+        #[cfg(windows)]
+        {
+            canonicalize_non_symlink_prefix(&lex)
+        }
+        #[cfg(not(windows))]
+        {
+            lex
+        }
+    };
+
+    let kinds = ["spillover", "pruned"];
+    let mut allowed_session_dirs: Vec<PathBuf> = Vec::with_capacity(kinds.len());
+    let mut parent_archive_roots: Vec<PathBuf> = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let sess_dir = crate::agent::context::session_archive_dir(kind, sid);
+        let norm_sess = normalize_sandbox_path(&sess_dir);
+        if let Some(parent) = norm_sess.parent() {
+            parent_archive_roots.push(normalize_sandbox_path(parent));
+        }
+        allowed_session_dirs.push(norm_sess);
+    }
+
+    let in_active = allowed_session_dirs
+        .iter()
+        .any(|root| joined.starts_with(root));
+    if !in_active {
+        let in_other_session_archive = parent_archive_roots
+            .iter()
+            .any(|parent| joined.starts_with(parent));
+        if in_other_session_archive {
+            return Err(anyhow!(
+                "path '{}' ditolak: arsip spillover/pruned milik sesi lain — hanya arsip sesi aktif ('{}') yang diizinkan dibaca.",
+                path.display(),
+                sid
+            ));
+        }
+        return Ok(None);
+    }
+
+    // Verifikasi symlink & kanonisasi komponen yang ada di FS agar symlink keluar dari direktori
+    // arsip sesi aktif tetap diblokir.
+    let mut probe = joined.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&probe).map_err(|e| {
+                        anyhow!(
+                            "symlink '{}' tidak dapat dibaca: {e}",
+                            path.display()
+                        )
+                    })?;
+                    let resolved_target = if target.is_absolute() {
+                        normalize(&strip_windows_verbatim(&target))
+                    } else {
+                        normalize(&probe.parent().unwrap_or(&probe).join(target))
+                    };
+                    let mut final_cand = resolved_target;
+                    for seg in tail.into_iter().rev() {
+                        final_cand.push(seg);
+                    }
+                    let final_cand = normalize(&final_cand);
+                    if !allowed_session_dirs
+                        .iter()
+                        .any(|root| final_cand.starts_with(root))
+                    {
+                        return Err(anyhow!(
+                            "path '{}' ditolak: symlink keluar dari direktori arsip sesi aktif",
+                            path.display()
+                        ));
+                    }
+                    return Ok(Some(final_cand));
+                }
+                if let Ok(real) = probe.canonicalize() {
+                    let mut out = normalize(&strip_windows_verbatim(&real));
+                    for seg in tail.into_iter().rev() {
+                        out.push(seg);
+                    }
+                    let out = normalize(&out);
+                    if !allowed_session_dirs
+                        .iter()
+                        .any(|root| out.starts_with(root))
+                    {
+                        return Err(anyhow!(
+                            "path '{}' ditolak: keluar dari direktori arsip sesi aktif",
+                            path.display()
+                        ));
+                    }
+                    return Ok(Some(out));
+                }
+                break;
+            }
+            Err(_) => {
+                if let Some(name) = probe.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                if !probe.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(joined))
 }
 
 /// Format path tampilan untuk hasil `list_files`/`search_text`: relatif terhadap `cwd`

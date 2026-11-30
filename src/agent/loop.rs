@@ -11,7 +11,8 @@ use super::context::{
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cap_dynamic_injection, compact_messages_structured, estimate_tokens, expand_at_mentions,
     head_tail_truncate, needs_compaction, proactive_prune_context_with_archive,
-    prune_old_skill_results_with_archive, prune_old_tool_results_with_archive,
+    proactive_prune_context_with_archive_protecting_turn, prune_old_skill_results_with_archive,
+    prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, session_archive_dir, spillover_if_needed,
     spillover_with_preview,
 };
@@ -1597,6 +1598,12 @@ async fn run_turn_inner(
         .clone()
         .unwrap_or_else(|| "ephemeral".to_string());
     let prune_dir = session_archive_dir("pruned", &sid_for_archive);
+    // Indeks pesan user pembuka giliran aktif (adaptasi Hermes `_keep_running_turn`, v0.5.38):
+    // melindungi hasil `read_file` giliran aktif agar tidak diringkas sebelum `edit_file` dijalankan!
+    let active_turn_start_idx = messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
     let mut turn_tool_chars_used = 0usize;
     // v0.5.17 Masalah 2: JANGAN menggelembungkan pagu output tool per giliran hingga 180.000 char
     // hanya karena model di atas kertas berjendela 1M (mis. Gemini di 9Router). Skala hanya turun
@@ -1700,7 +1707,12 @@ async fn run_turn_inner(
         //   sepenuhnya ditangani prune proaktif bergelombang dengan landasan histeresis (rearm runway).
         let mut pruned_now = pruned_skills
             + if lean_resume && step >= 2 {
-                prune_old_tool_results_with_archive(messages, &prune_dir, 2)
+                prune_old_tool_results_with_archive_protecting_turn(
+                    messages,
+                    &prune_dir,
+                    2,
+                    Some(active_turn_start_idx),
+                )
             } else {
                 0
             };
@@ -1710,7 +1722,7 @@ async fn run_turn_inner(
                 tracker.reset_generation();
             }
         }
-        // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 (desain internal SelenCode):
+        // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 + v0.5.38 (perlindungan `read_file` giliran aktif):
         // Pemangkasan proaktif 3-pass berdasarkan tekanan token riil, hanya menyala saat melewati
         // ambang pemicu DAN landasan rearm agar prefiks tetap stabil byte-identik di antara gelombang.
         if ctx.tool_budget.proactive_prune_tokens > 0 {
@@ -1730,7 +1742,7 @@ async fn run_turn_inner(
             if anchored_tokens >= proactive_trigger
                 && anchored_tokens >= proactive_prune_rearm_tokens
             {
-                let mut pres = proactive_prune_context_with_archive(
+                let mut pres = proactive_prune_context_with_archive_protecting_turn(
                     messages,
                     &prune_dir,
                     anchored_tokens,
@@ -1738,9 +1750,10 @@ async fn run_turn_inner(
                     ctx.tool_budget.proactive_prune_min_reclaim_tokens,
                     4,
                     false,
+                    Some(active_turn_start_idx),
                 );
                 if pres.pruned_count == 0 && anchored_tokens >= proactive_trigger.saturating_mul(3) / 2 {
-                    pres = proactive_prune_context_with_archive(
+                    pres = proactive_prune_context_with_archive_protecting_turn(
                         messages,
                         &prune_dir,
                         anchored_tokens,
@@ -1748,6 +1761,7 @@ async fn run_turn_inner(
                         ctx.tool_budget.proactive_prune_min_reclaim_tokens,
                         2,
                         false,
+                        Some(active_turn_start_idx),
                     );
                 }
                 if pres.pruned_count > 0 {
@@ -2678,6 +2692,9 @@ async fn run_turn_inner(
         // Jalankan batch tool: untuk batch independen (read-only / write_file non-overlapping di mode auto_yes),
         // jalankan secara KONKUREN (desain internal SelenCode), lalu proses
         // seluruh hasil secara deterministik dalam urutan asli `reply.tool_calls`!
+        // Fase 2 #2 (v0.5.38): evaluasi stagnasi dilakukan PER RONDE (`begin_round` .. `finish_round`),
+        // sehingga satu batch paralel yang gagal TIDAK pernah langsung memvonis stagnasi.
+        loop_guard.begin_round();
         let mut results: Vec<Block> = Vec::new();
         let mut read_file_images: Vec<(String, Block)> = Vec::new();
         let mut step_had_search = false;
@@ -3383,6 +3400,8 @@ async fn run_turn_inner(
                 is_error,
             });
         }
+        // Tutup evaluasi ronde `LoopGuard` sesudah seluruh tool dalam batch paralel selesai.
+        loop_guard.finish_round();
         // Perbarui counter anti-berputar per giliran (bukan per tool paralel).
         // v0.5.21 (desain internal SelenCode):
         // - Kemajuan nyata (`step_had_progress`: edit/tulis berkas atau verifikasi proyek) mereset counter
@@ -3732,16 +3751,23 @@ async fn run_turn_inner(
             }
         }
 
-        // Tahap 2: deteksi stagnasi sebagai pemicu berhenti (bukan sekadar log) bila guard aktif.
+        // Tahap 2 + Fase 2 #2 (v0.5.38): rem buntu sungguhan hanya berhenti setelah
+        // `MAX_NO_PROGRESS_ROUNDS` (6) ronde berturut-turut tanpa kemajuan nyata (bukan penolakan gerbang
+        // harness & bukan 1 batch paralel gagal).
         if ctx.guard.enabled && loop_guard.is_stagnated() {
-            let stop_note = "Stagnasi beruntun terdeteksi — giliran dihentikan agar tidak memboroskan token.";
+            let rounds = loop_guard.no_progress_rounds();
+            let stop_note = format!(
+                "Buntu sungguhan terdeteksi ({rounds} ronde berturut-turut tanpa kemajuan) — menutup giliran secara jujur."
+            );
             match &ui {
                 Some(tx) => {
-                    let _ = tx.send(UiEvent::Info(stop_note.into())).await;
+                    let _ = tx.send(UiEvent::Info(stop_note)).await;
                 }
                 None => eprintln!("[selen] {stop_note}"),
             }
-            forced_stop_reason = Some("stagnasi beruntun".to_string());
+            forced_stop_reason = Some(format!(
+                "buntu sungguhan ({rounds} ronde berturut-turut tanpa kemajuan)"
+            ));
             break;
         }
 
@@ -3787,6 +3813,15 @@ async fn run_turn_inner(
                  1. **Yang sudah selesai** (sebutkan hasil & berkas nyata: {files_txt})\n\
                  2. **Yang belum selesai** (berdasarkan progres rencana:\n{plan_txt})\n\
                  3. **Langkah berikutnya** yang spesifik agar giliran sambungan (\"Lanjutkan\") langsung meneruskan tanpa mengulang."
+            )
+        } else if stop_reason.starts_with("buntu sungguhan") {
+            format!(
+                "[PENUTUP PARSIAL — {stop_reason}] Tool dimatikan karena terjadi beberapa ronde berturut-turut tanpa kemajuan. \
+                 Jawab dengan teks saja (DILARANG memanggil tool). Jawaban WAJIB memuat secara jujur: \
+                 (1) kendala spesifik yang menghalangi kemajuan, \
+                 (2) ringkasan kemajuan parsial yang sudah berhasil dikerjakan, \
+                 (3) daftar yang belum selesai, \
+                 (4) rekomendasi langkah berikutnya."
             )
         } else {
             format!(
@@ -4044,7 +4079,11 @@ fn shape_tool_output(
         *turn_tool_chars_used += spilled.chars().count();
         return spilled;
     }
-    if *turn_tool_chars_used + char_len > turn_budget && char_len > 2_000 {
+    // v0.5.38 (port DeepSeek Harness `packages/spill/spill-policy/src/index.ts:136`):
+    // JANGAN memaksa spillover pada `read_file` karena `turn_budget` — `read_file` sudah
+    // terpaginasi (`DEFAULT_FILE_READ_LINES=250` / `MAX_CHARS=16KB`) dan memotong bagian tengah
+    // `read_file` menyebabkan `edit_file` gagal `'old' tidak ditemukan` (temuan T30 msg 3348/3350!).
+    if tool_name != "read_file" && *turn_tool_chars_used + char_len > turn_budget && char_len > 2_000 {
         if let Some(spilled) = spillover_if_needed(session_id, call_id, tool_name, &redacted, 1) {
             *turn_tool_chars_used += spilled.chars().count();
             return spilled;

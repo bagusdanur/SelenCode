@@ -17,10 +17,10 @@ use crate::worktree::{
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
 
-/// Batas langkah loop anak baca-saja (Fase 6).
-pub const CHILD_MAX_STEPS: usize = 10;
-/// Batas langkah loop anak pekerja di worktree terisolasi (Perbaikan 6 v0.5.7).
-pub const WORKER_MAX_STEPS: usize = 16;
+/// Batas iterasi loop anak baca-saja (v0.5.38 — pola perjalanan Hermes `IterationBudget`, naik dari 10 → 30).
+pub const CHILD_MAX_STEPS: usize = 30;
+/// Batas iterasi loop anak pekerja di worktree terisolasi (v0.5.38 — selaras Hermes `delegation.max_iterations = 50`, naik dari 16 → 50).
+pub const WORKER_MAX_STEPS: usize = 50;
 
 fn child_system_prompt(ctx: &Ctx, registry: &Registry) -> String {
     let names: Vec<String> = registry.specs().iter().map(|s| s.name.clone()).collect();

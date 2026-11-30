@@ -174,14 +174,15 @@ fn tahap2_canonical_fingerprint_dedup_and_self_correct_rem() {
         .unwrap()
         .contains("belum diverifikasi"));
 
-    // LoopGuard: 2x gagal identik -> peringatan, dan 3x gagal tool sama (arg berbeda) pada guard penuh!
+    // LoopGuard (v0.5.38): 2x gagal dengan argumen IDENTIK -> pengingat advisory;
+    // kegagalan tool sama dengan argumen BERBEDA (e1/e2/e3) TIDAK lagi memicu tuduhan palsu "argumen identik"!
     let mut lg = LoopGuard::with_default_guards();
     let _ = lg.record("run_shell", &sh_args, true);
     assert!(lg.record("run_shell", &sh_args, true).hint_message().is_some());
-    let mut lg_same_tool = LoopGuard::with_default_guards();
-    assert!(lg_same_tool.record("run_shell", &json!({"command": "e1"}), true).hint_message().is_none());
-    assert!(lg_same_tool.record("run_shell", &json!({"command": "e2"}), true).hint_message().is_none());
-    assert!(lg_same_tool.record("run_shell", &json!({"command": "e3"}), true).hint_message().is_some());
+    let mut lg_diff_args = LoopGuard::with_default_guards();
+    assert!(lg_diff_args.record("run_shell", &json!({"command": "e1"}), true).hint_message().is_none());
+    assert!(lg_diff_args.record("run_shell", &json!({"command": "e2"}), true).hint_message().is_none());
+    assert!(lg_diff_args.record("run_shell", &json!({"command": "e3"}), true).hint_message().is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

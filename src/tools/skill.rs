@@ -590,8 +590,11 @@ impl Tool for SkillEdit {
             let safe_new = crate::security::redact_secrets(new_sn);
             crate::agent::review::replace_snippet_in_place(old_body.trim(), old_sn, &safe_new)
                 .ok_or_else(|| {
+                    let hint = crate::tools::file::find_closest_lines(old_sn, old_body.trim(), 2, 2)
+                        .map(|h| format!("\n{h}"))
+                        .unwrap_or_default();
                     anyhow!(
-                        "old_text tidak ditemukan pada SKILL.md '{clean}' — panggil skill_view(name=\"{clean}\", full=true) dan salin potongan lama persis untuk mengganti di tempatnya"
+                        "old_text tidak ditemukan pada SKILL.md '{clean}' — salin baris aktual di bawah (atau panggil skill_view(name=\"{clean}\", full=true)) untuk mengganti di tempatnya{hint}"
                     )
                 })?
         } else {

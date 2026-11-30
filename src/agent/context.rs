@@ -1443,6 +1443,19 @@ pub fn prune_old_tool_results_with_archive(
     archive_dir: &Path,
     keep_tail_msgs: usize,
 ) -> usize {
+    prune_old_tool_results_with_archive_protecting_turn(messages, archive_dir, keep_tail_msgs, None)
+}
+
+/// Varian `prune_old_tool_results_with_archive` yang melindungi seluruh hasil `read_file`
+/// di dalam giliran aktif (`msg_idx >= active_turn_start`, adaptasi Hermes
+/// `agent/context_compressor_prune.py::_keep_running_turn`, Fase 2 #1 v0.5.38) agar kompresi
+/// tidak pernah memotong isi berkas yang baru dibaca sebelum `edit_file` selesai!
+pub fn prune_old_tool_results_with_archive_protecting_turn(
+    messages: &mut [Message],
+    archive_dir: &Path,
+    keep_tail_msgs: usize,
+    active_turn_start: Option<usize>,
+) -> usize {
     const MIN_PRUNE_CHARS: usize = 200;
     const PREVIEW_CHARS: usize = 120;
 
@@ -1464,6 +1477,12 @@ pub fn prune_old_tool_results_with_archive(
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(messages, i, id);
+                    // Lindungi hasil `read_file` di giliran aktif agar `edit_file` tidak kehilangan teks akurat!
+                    if tname == "read_file"
+                        && active_turn_start.map(|ts| i >= ts).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     targets.push((i, bi, id.clone(), tname));
                 }
             }
@@ -1543,6 +1562,32 @@ pub fn proactive_prune_context_with_archive(
     min_reclaim_tokens: usize,
     keep_tail_msgs: usize,
     force_emergency: bool,
+) -> ProactivePruneResult {
+    proactive_prune_context_with_archive_protecting_turn(
+        messages,
+        archive_dir,
+        current_tokens,
+        trigger_tokens,
+        min_reclaim_tokens,
+        keep_tail_msgs,
+        force_emergency,
+        None,
+    )
+}
+
+/// Varian `proactive_prune_context_with_archive` yang melindungi seluruh hasil `read_file`
+/// di giliran berjalan (`msg_idx >= active_turn_start`) saat `!force_emergency`
+/// (port Hermes `agent/context_compressor_prune.py::_keep_running_turn`, Fase 2 #1 v0.5.38).
+#[allow(clippy::too_many_arguments)]
+pub fn proactive_prune_context_with_archive_protecting_turn(
+    messages: &mut [Message],
+    archive_dir: &Path,
+    current_tokens: usize,
+    trigger_tokens: usize,
+    min_reclaim_tokens: usize,
+    keep_tail_msgs: usize,
+    force_emergency: bool,
+    active_turn_start: Option<usize>,
 ) -> ProactivePruneResult {
     const MIN_DEDUP_CHARS: usize = 400;
     const MIN_RESULT_PRUNE_CHARS: usize = 600;
@@ -1625,6 +1670,14 @@ pub fn proactive_prune_context_with_archive(
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(&cand, i, id);
+                    // Pada pemangkasan proaktif non-darurat, JANGAN meringkas hasil `read_file`
+                    // milik giliran aktif agar `edit_file` tetap melihat isi berkas utuh!
+                    if !force_emergency
+                        && tname == "read_file"
+                        && active_turn_start.map(|ts| i >= ts).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     res_targets.push((i, bi, id.clone(), tname));
                 }
             }

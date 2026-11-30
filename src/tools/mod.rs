@@ -272,6 +272,22 @@ impl Ctx {
         let extras = self.extra_workspaces_snapshot();
         crate::security::resolve_in_workspaces(&self.cwd, &extras, path)
     }
+    /// Selesaikan path khusus operasi BACA (`read_file`, `search_text`): selain `cwd` &
+    /// `extra_workspaces`, selalu mengizinkan pembacaan arsip `spillover`/`pruned` milik sesi
+    /// aktif (`self.session_id`), sambil tetap menolak keras arsip milik sesi lain (Fase 2 #4 v0.5.38).
+    pub fn resolve_read_path(&self, path: &std::path::Path) -> Result<PathBuf> {
+        match self.resolve_path(path) {
+            Ok(p) => Ok(p),
+            Err(ws_err) => {
+                if let Some(sid) = self.session_id.as_deref() {
+                    if let Some(archive_p) = crate::security::resolve_in_session_archive(sid, path)? {
+                        return Ok(archive_p);
+                    }
+                }
+                Err(ws_err)
+            }
+        }
+    }
     /// Snapshot daftar nama env var yang diizinkan pemilik untuk passthrough (Masalah 5).
     pub fn env_passthrough_snapshot(&self) -> Vec<String> {
         self.env_passthrough_allowlist

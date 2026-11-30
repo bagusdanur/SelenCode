@@ -13,10 +13,37 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Batas pengulangan panggilan tool dengan argumen persis sama sebelum peringatan loop.
+/// Batas pengulangan panggilan tool dengan argumen persis sama sebelum peringatan loop (tier 1).
 pub const MAX_IDENTICAL_CALLS: usize = 3;
-/// Batas error tool beruntun tanpa kemajuan sebelum peringatan stagnasi.
-pub const MAX_CONSECUTIVE_ERRORS: usize = 4;
+/// Ambang pengingat advisory pengulangan `(tool, canonical_args)` identik berturut-turut
+/// (port DeepSeek Harness `packages/guard/repeat-tool-reminder/src/index.ts`: `[3, 5, 8]`).
+pub const REPEAT_REMINDER_THRESHOLDS: &[usize] = &[3, 5, 8];
+/// Batas ronde LLM beruntun TANPA kemajuan sama sekali (dan bukan penolakan gerbang harness)
+/// sebelum rem buntu sungguhan aktif (v0.5.38 — naik dari 4 call-dalam-1-batch menjadi 6 ronde penuh!).
+pub const MAX_NO_PROGRESS_ROUNDS: usize = 6;
+/// Alias kompatibilitas untuk batas buntu beruntun (`6` ronde/kesalahan model tanpa kemajuan).
+pub const MAX_CONSECUTIVE_ERRORS: usize = MAX_NO_PROGRESS_ROUNDS;
+
+/// Deteksi apakah pesan error tool merupakan penolakan oleh GERBANG HARNESS / KEBIJAKAN LINGKUNGAN
+/// sendiri (bukan kegagalan penalaran model), sehingga TIDAK PERNAH dihitung ke rem stagnasi
+/// (Fase 2 #2 v0.5.38 — bukti produksi sesi `c5c312cc` T06/T10/T12/T14/T25/T28/T30).
+pub fn is_harness_gate_denial(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("ditolak: di luar folder project")
+        || low.contains("di luar folder project")
+        || low.contains("ditolak: symlink")
+        || low.contains("ditolak: keluar dari direktori")
+        || low.contains("ditolak: arsip spillover/pruned milik sesi lain")
+        || low.contains("ditolak: termasuk file rahasia")
+        || low.contains("ditolak: file rahasia")
+        || low.contains("ditolak: jangan mengedit isi node_modules")
+        || low.contains("ditolak: jangan memodifikasi isi node_modules")
+        || low.contains("ditolak demi keamanan")
+        || low.contains("ditolak oleh sandbox")
+        || low.contains("mode read-only")
+        || low.contains("os_isolate=strict")
+        || low.contains("ditolak user")
+}
 
 /// Kanonisasi nilai JSON (urutkan kunci objek secara alfabetis secara rekursif) agar
 /// `{"a":1,"b":2}` dan `{"b":2,"a":1}` menghasilkan fingerprint identik (Tahap 2).
@@ -439,21 +466,33 @@ fn fnv1a_hash_str(seed: u64, s: &str) -> u64 {
     hash
 }
 
-/// Pendeteksi pengulangan panggilan tool, pengulangan hasil identik 3x beruntun (SelenCode),
-/// kegagalan berulang, & stagnasi error dalam satu giliran agent.
+/// Pendeteksi pengulangan panggilan tool & buntu sungguhan (rombak total v0.5.38 — adaptasi
+/// DeepSeek Harness `repeat-tool-reminder` + Hermes `conversation_loop.py`):
+/// - Pengingat advisory pada pengulangan `(tool, canonical_args)` IDENTIK (`[3, 5, 8]`) — TIDAK PERNAH
+///   mengarang klaim "argumen identik" untuk panggilan berargumen berbeda.
+/// - Penolakan gerbang harness (`is_harness_gate_denial`) TIDAK PERNAH dihitung sebagai stagnasi model.
+/// - Evaluasi stagnasi berbasis RONDE LLM (`begin_round`/`finish_round`): 1 batch paralel gagal dihitung
+///   paling banyak 1 ronde, bukan N error; setiap aksi sukses menyela langsung me-reset hitungan buntu ke 0.
+/// - Rem keras (`is_stagnated()`) hanya aktif pada buntu sungguhan (`>= MAX_NO_PROGRESS_ROUNDS = 6` ronde
+///   berturut-turut dengan nol kemajuan dan hanya kegagalan model).
 #[derive(Debug, Default)]
 pub struct LoopGuard {
     call_counts: HashMap<u64, usize>,
     identical_fail_counts: HashMap<u64, usize>,
-    tool_fail_counts: HashMap<String, usize>,
     consecutive_errors: usize,
+    no_progress_rounds: usize,
     stagnated: bool,
-    /// Batas kegagalan tool yang sama sebelum peringatan (aktif di runtime Tahap 2 = `Some(3)`).
-    tool_fail_limit: Option<usize>,
+    /// Sedang berada di dalam 1 ronde LLM (`begin_round()` aktif) — seluruh batch paralel
+    /// dinilai sebagai 1 ronde tunggal pada `finish_round()`.
+    in_round: bool,
+    round_had_success: bool,
+    round_had_model_error: bool,
     /// Fingerprint `(tool, args)` terakhir untuk mendeteksi rentetan identik berturut-turut.
     last_call_fp: Option<u64>,
-    /// Fingerprint `(tool, args, result)` terakhir (pola terstruktur `tool_guardrails.py`).
+    /// Fingerprint `(tool, args, result)` terakhir.
     last_result_fp: Option<u64>,
+    /// Jumlah panggilan `(tool, canonical_args)` identik berturut-turut.
+    consecutive_identical_call_streak: usize,
     /// Jumlah panggilan identik berturut-turut dengan hasil yang sama (ambang = 3).
     consecutive_identical_streak: usize,
 }
@@ -463,26 +502,58 @@ impl LoopGuard {
         Self::default()
     }
 
-    /// Guard lengkap Tahap 2 (SelenCode): peringatkan pada 2x gagal identik ATAU 3x gagal tool yang sama.
+    /// Guard standar v0.5.38 (advisory repeat-tool-reminder `[3, 5, 8]` + rem buntu sungguhan 6 ronde).
     pub fn with_default_guards() -> Self {
-        Self {
-            tool_fail_limit: Some(3),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     pub fn is_stagnated(&self) -> bool {
         self.stagnated
     }
 
-    /// Catat satu eksekusi tool (API lama tetap utuh untuk kompatibilitas tes).
+    pub fn no_progress_rounds(&self) -> usize {
+        self.no_progress_rounds
+    }
+
+    /// Tandai awal 1 ronde eksekusi batch tool dari satu respons assistant (batch paralel = 1 ronde).
+    pub fn begin_round(&mut self) {
+        self.in_round = true;
+        self.round_had_success = false;
+        self.round_had_model_error = false;
+    }
+
+    /// Evaluasi hasil agregat 1 ronde LLM sesudah seluruh tool call dalam batch selesai:
+    /// - Bila ada SATU SAJA aksi sukses di ronde ini → kemajuan terbukti, reset `no_progress_rounds = 0` & batalkan stagnasi!
+    /// - Bila tidak ada sukses tetapi ada error model non-gerbang → `no_progress_rounds += 1`; hanya vonis
+    ///   stagnasi jika mencapai `MAX_NO_PROGRESS_ROUNDS` (6 ronde penuh berturut-turut tanpa kemajuan).
+    /// - Bila seluruh error adalah penolakan gerbang harness (`is_harness_gate_denial`) → tidak dihitung stagnasi!
+    pub fn finish_round(&mut self) {
+        if !self.in_round {
+            return;
+        }
+        self.in_round = false;
+        if self.round_had_success {
+            self.no_progress_rounds = 0;
+            self.consecutive_errors = 0;
+            self.stagnated = false;
+        } else if self.round_had_model_error {
+            self.no_progress_rounds += 1;
+            self.consecutive_errors = self.no_progress_rounds;
+            if self.no_progress_rounds >= MAX_NO_PROGRESS_ROUNDS {
+                self.stagnated = true;
+            }
+        }
+        // Catatan: jika hanya penolakan gerbang harness (atau polling), `no_progress_rounds`
+        // dan `stagnated` sengaja TIDAK dinaikkan.
+    }
+
+    /// Catat satu eksekusi tool (API kompatibel tes).
     pub fn record(&mut self, tool_name: &str, args: &Value, is_error: bool) -> LoopWarning {
         self.record_internal(tool_name, args, None, is_error)
     }
 
-    /// Catat satu eksekusi tool beserta keluarannya (v0.5.14 Perbaikan 1 #4, pola terstruktur `tool_guardrails.py`):
-    /// menempelkan peringatan tepat pada pengulangan `(tool, args, result)` identik ke-3 berturut-turut,
-    /// sambil mengecualikan tool polling/penunggu yang sah (`watch_job`).
+    /// Catat satu eksekusi tool beserta keluarannya (v0.5.38: bebas false-positive batch paralel &
+    /// mengecualikan penolakan gerbang harness maupun poller sah).
     pub fn record_with_result(
         &mut self,
         tool_name: &str,
@@ -501,17 +572,29 @@ impl LoopGuard {
         is_error: bool,
     ) -> LoopWarning {
         if is_polling_tool(tool_name, args) {
-            // Tool polling sah (mis. `watch_job` status/wait) tidak boleh memicu peringatan berputar.
             if !is_error {
                 self.consecutive_errors = 0;
+                self.no_progress_rounds = 0;
+                self.stagnated = false;
+                if self.in_round {
+                    self.round_had_success = true;
+                }
             }
             return LoopWarning::None;
         }
 
+        let gate_denial = is_error && output.map(is_harness_gate_denial).unwrap_or(false);
         let fp = canonical_tool_fingerprint(tool_name, args);
         let count = self.call_counts.entry(fp).or_insert(0);
         *count += 1;
         let current_count = *count;
+
+        let same_call_as_prev = self.last_call_fp == Some(fp);
+        if same_call_as_prev {
+            self.consecutive_identical_call_streak += 1;
+        } else {
+            self.consecutive_identical_call_streak = 1;
+        }
 
         // Lacak rentetan `(tool, args, result)` identik berturut-turut (ambang standar = 3).
         let mut distinct_mcp_progress = false;
@@ -520,10 +603,9 @@ impl LoopGuard {
             let is_dedup_stub = trimmed.starts_with("[Dedup:");
             let res_fp = fnv1a_hash_str(fp, trimmed);
             let same_as_prev = if is_dedup_stub {
-                // Stub dedup membuktikan `(tool, args)` sama dengan hasil dasar yang belum berubah.
-                self.last_call_fp == Some(fp)
+                same_call_as_prev
             } else {
-                self.last_call_fp == Some(fp) && self.last_result_fp == Some(res_fp)
+                same_call_as_prev && self.last_result_fp == Some(res_fp)
             };
             if same_as_prev {
                 self.consecutive_identical_streak += 1;
@@ -543,17 +625,48 @@ impl LoopGuard {
             self.consecutive_identical_streak = 1;
         }
 
+        if gate_denial {
+            // Penolakan gerbang harness TIDAK PERNAH dihitung sebagai stagnasi atau error model!
+            // Hanya bila model berulang kali mengirim `(tool, canonical_args)` persis identik
+            // pada ambang advisory `[3, 5, 8]`, beri pengingat halus non-fatal.
+            if REPEAT_REMINDER_THRESHOLDS.contains(&self.consecutive_identical_call_streak) {
+                return LoopWarning::RepeatedCall {
+                    name: tool_name.to_string(),
+                    count: self.consecutive_identical_call_streak,
+                };
+            }
+            return LoopWarning::None;
+        }
+
         if is_error {
-            self.consecutive_errors += 1;
             let id_fails = self.identical_fail_counts.entry(fp).or_insert(0);
             *id_fails += 1;
             let id_fail_now = *id_fails;
 
-            let t_fails = self.tool_fail_counts.entry(tool_name.to_string()).or_insert(0);
-            *t_fails += 1;
-            let t_fail_now = *t_fails;
+            if self.in_round {
+                self.round_had_model_error = true;
+                // Di dalam batch paralel satu ronde, JANGAN langsung memvonis stagnasi per call!
+                // Hanya beri pengingat advisory bila `(tool, canonical_args)` IDENTIK gagal berulang.
+                if output.is_some() && self.consecutive_identical_streak >= MAX_IDENTICAL_CALLS {
+                    return LoopWarning::ConsecutiveIdenticalResult {
+                        name: tool_name.to_string(),
+                        count: self.consecutive_identical_streak,
+                    };
+                }
+                if id_fail_now >= 2 {
+                    return LoopWarning::RepeatedCall {
+                        name: tool_name.to_string(),
+                        count: id_fail_now,
+                    };
+                }
+                return LoopWarning::None;
+            }
 
-            if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            // Mode panggilan tunggal (standalone/unit test di luar `begin_round`):
+            self.consecutive_errors += 1;
+            self.no_progress_rounds = self.consecutive_errors;
+
+            if self.consecutive_errors >= MAX_NO_PROGRESS_ROUNDS {
                 self.stagnated = true;
                 return LoopWarning::Stagnation {
                     consecutive_errors: self.consecutive_errors,
@@ -565,20 +678,21 @@ impl LoopGuard {
                     count: self.consecutive_identical_streak,
                 };
             }
-            // Tahap 2: peringatan pada 2x kegagalan identik, atau 3x kegagalan tool sama bila guard aktif.
-            if id_fail_now >= 2
-                || self
-                    .tool_fail_limit
-                    .map(|lim| t_fail_now >= lim)
-                    .unwrap_or(false)
-            {
+            // Hanya beri peringatan `RepeatedCall` bila argumen BENAR-BENAR IDENTIK gagal >= 2x!
+            if id_fail_now >= 2 {
                 return LoopWarning::RepeatedCall {
                     name: tool_name.to_string(),
-                    count: id_fail_now.max(t_fail_now),
+                    count: id_fail_now,
                 };
             }
         } else {
+            // Keberhasilan apa pun (termasuk di sela kegagalan) langsung membatalkan vonis stagnasi!
             self.consecutive_errors = 0;
+            self.no_progress_rounds = 0;
+            self.stagnated = false;
+            if self.in_round {
+                self.round_had_success = true;
+            }
         }
 
         if output.is_some() && self.consecutive_identical_streak >= MAX_IDENTICAL_CALLS {
@@ -588,14 +702,15 @@ impl LoopGuard {
             };
         }
 
-        // Perbaikan 2 (v0.5.23): pemanggilan batch MCP yang sah (mis. `pptx_add_slide` 6-7x berurutan
-        // dengan argumen sama namun setiap panggilan sukses dan menghasilkan keluaran berbeda)
-        // BUKAN loop — hanya beri peringatan bila gagal berulang atau keluaran identik beruntun.
+        // Pengingat advisory ala DeepSeek Harness `repeat-tool-reminder` untuk `(tool, canonical_args)`
+        // yang benar-benar identik (tetap mengecualikan kemajuan batch MCP yang hasilnya berbeda).
         if !distinct_mcp_progress && current_count >= MAX_IDENTICAL_CALLS {
-            return LoopWarning::RepeatedCall {
-                name: tool_name.to_string(),
-                count: current_count,
-            };
+            if !self.in_round || REPEAT_REMINDER_THRESHOLDS.contains(&current_count) {
+                return LoopWarning::RepeatedCall {
+                    name: tool_name.to_string(),
+                    count: current_count,
+                };
+            }
         }
         LoopWarning::None
     }

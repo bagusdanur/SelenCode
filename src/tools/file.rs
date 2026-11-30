@@ -577,7 +577,12 @@ fn format_sliced_text(
     }
     let end = raw_end.unwrap_or(lines.len()).min(lines.len());
     if start > lines.len() && !lines.is_empty() {
-        return Err(anyhow!("start={start} melebihi jumlah baris {}", lines.len()));
+        return Err(anyhow!(
+            "start={start} melebihi jumlah baris berkas '{}' ({} baris). Gunakan rentang sah start=1..={}.",
+            rel,
+            lines.len(),
+            lines.len()
+        ));
     }
     let start_idx = (start - 1).min(lines.len());
     let end_idx = end.max(start_idx);
@@ -658,11 +663,14 @@ impl Tool for ReadFile {
     }
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
         let rel = str_arg(&args, "path").ok_or_else(|| anyhow!("argumen 'path' wajib"))?;
-        let p = ctx.resolve_path(std::path::Path::new(rel))?;
+        let p = ctx.resolve_read_path(std::path::Path::new(rel))?;
         if is_secret_file(&p) {
             return Err(anyhow!("file '{rel}' ditolak: termasuk file rahasia (.env/*.key/*.pem/id_rsa)"));
         }
-        let meta = std::fs::metadata(&p).map_err(|e| anyhow!("gagal membaca {rel}: {e}"))?;
+        let meta = std::fs::metadata(&p).map_err(|e| {
+            let hint = missing_file_sibling_hint(&p);
+            anyhow!("gagal membaca {rel}: {e}{hint}")
+        })?;
 
         // 1. Jalur multimodal GAMBAR (PNG/JPEG/WebP/GIF, v0.5.28).
         if let Some(mime) = crate::providers::detect_image_mime(&p) {
@@ -966,45 +974,362 @@ fn reindent_replacement(matched_lines: &[&str], old_lines: &[&str], new_text: &s
     adjusted.join(nl)
 }
 
-fn closest_window_hint(text: &str, old: &str) -> Option<String> {
-    let file_lines: Vec<&str> = text.lines().collect();
-    let old_lines: Vec<&str> = old.lines().collect();
-    if file_lines.is_empty() || old_lines.is_empty() {
-        return None;
-    }
-    let win = old_lines.len().clamp(1, 20).min(file_lines.len());
-    let mut best_score = 0.0f32;
-    let mut best_start = 0usize;
-    for i in 0..=file_lines.len() - win {
-        let cand = file_lines[i..i + win].join("\n");
-        let score = TextDiff::from_lines(cand.as_str(), old).ratio();
-        if score > best_score {
-            best_score = score;
-            best_start = i;
+/// Saran berkas saudara terdekat saat `read_file`/`edit_file` gagal `NotFound` agar model pulih
+/// dalam satu langkah (prinsip galat mengajar Fase 2 #1 v0.5.38).
+fn missing_file_sibling_hint(missing_path: &std::path::Path) -> String {
+    let Some(parent) = missing_path.parent() else {
+        return String::new();
+    };
+    let target_name = missing_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return String::new();
+    };
+    let mut scored: Vec<(f32, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
         }
+        let p = entry.path();
+        if is_secret_file(&p) {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        let score = if target_name.is_empty() {
+            0.5
+        } else {
+            TextDiff::from_chars(target_name.as_str(), low.as_str()).ratio()
+        };
+        let label = if p.is_dir() { format!("{name}/") } else { name };
+        scored.push((score, label));
     }
-    if best_score < 0.45 {
-        return None;
+    if scored.is_empty() {
+        return String::new();
     }
-    let preview: String = file_lines[best_start..best_start + win]
-        .iter()
-        .enumerate()
-        .map(|(k, l)| format!("{:>4}| {}", best_start + k + 1, l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(format!(
-        "Maksudmu baris {}-{} (kemiripan {:.0}%)?\n{preview}",
-        best_start + 1,
-        best_start + win,
-        best_score * 100.0
-    ))
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    let top: Vec<String> = scored.into_iter().take(8).map(|(_, n)| n).collect();
+    format!(
+        "\nBerkas/folder yang tersedia di '{}': {}",
+        parent.display(),
+        top.join(", ")
+    )
 }
 
-/// Pencocokan & penggantian bertingkat untuk `edit_file` (desain internal SelenCode):
-/// 1. `exact` — cocok persis (unik 1x).
-/// 2. `line_trimmed` — toleran spasi ujung & CRLF/LF (unik 1x).
-/// 3. `indent_preserving` — toleran selisih indentasi dengan melestarikan indentasi blok target (unik 1x).
-/// 4. `unicode_normalized` — normalisasi tanda kutip pintar/dash/NBSP (SelenCode `UNICODE_MAP`, unik 1x).
+/// Visualisasikan whitespace awal baris agar selisih tab vs spasi langsung terlihat
+/// (adaptasi Hermes `tools/fuzzy_match.py::_visualize_whitespace`).
+fn visualize_leading_ws(line: &str) -> String {
+    let stripped = line.trim_start_matches([' ', '\t']);
+    let prefix = &line[..line.len() - stripped.len()];
+    let vis = prefix.replace('\t', "→").replace(' ', "·");
+    format!("{vis}{stripped}")
+}
+
+/// Kemiripan tingkat-karakter (bukan tingkat-baris) agar diff 1 baris atau 1 token tetap terbaca
+/// (memperbaiki bug v0.5.37 di mana `TextDiff::from_lines` mengembalikan 0.0 pada diff 1 baris).
+fn char_similarity(a: &str, b: &str) -> f32 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    TextDiff::from_chars(a, b).ratio()
+}
+
+/// Cari hingga `max_results` wilayah baris SEGAR terdekat di `content` terhadap `old`
+/// (port Hermes `tools/fuzzy_match.py::find_closest_lines`, ambang char-level `> 0.30`,
+/// disertai konteks `±2` baris bernomor dan visualisasi tab/spasi `→`/`·`).
+pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_results: usize) -> Option<String> {
+    if old.trim().is_empty() || content.is_empty() {
+        return None;
+    }
+    let content_lines: Vec<&str> = content.lines().collect();
+    let old_lines: Vec<&str> = old.lines().collect();
+    if content_lines.is_empty() || old_lines.is_empty() {
+        return None;
+    }
+    let anchor = old_lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if anchor.is_empty() {
+        return None;
+    }
+
+    let mut scored: Vec<(f32, usize)> = content_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let t = line.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let mut s = char_similarity(anchor, t);
+            // Bonus bila blok multi-baris di posisi ini juga dekat secara karakter.
+            if old_lines.len() >= 2 && i + old_lines.len() <= content_lines.len() {
+                let win_str = content_lines[i..i + old_lines.len()]
+                    .iter()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let old_trimmed = old_lines
+                    .iter()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let block_s = char_similarity(&old_trimmed, &win_str);
+                s = s.max(block_s);
+            }
+            (s > 0.30).then_some((s, i))
+        })
+        .collect();
+
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
+    let best_score = scored[0].0;
+    let best_idx = scored[0].1;
+    let mut primary_span = (best_idx + 1, (best_idx + old_lines.len()).min(content_lines.len()));
+
+    for (score, line_idx) in scored {
+        if sections.len() >= max_results {
+            break;
+        }
+        let start = line_idx.saturating_sub(context_lines);
+        let end = (line_idx + old_lines.len() + context_lines).min(content_lines.len());
+        if seen_ranges.iter().any(|&(s, e)| start < e && end > s) {
+            continue;
+        }
+        if sections.is_empty() {
+            primary_span = (start + 1, end);
+        }
+        seen_ranges.push((start, end));
+        let snippet = content_lines[start..end]
+            .iter()
+            .enumerate()
+            .map(|(k, l)| format!("{:>4}| {}", start + k + 1, l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = score;
+        sections.push(snippet);
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "Maksudmu baris {}-{} (kemiripan {:.0}%, isi berkas SEGAR di disk)?\n{}",
+        primary_span.0,
+        primary_span.1,
+        best_score * 100.0,
+        sections.join("\n---\n")
+    );
+
+    let best_line = content_lines[best_idx];
+    let first_old = old_lines[0];
+    if best_line.trim() == anchor && best_line != first_old {
+        out.push_str(&format!(
+            "\n\nPerbedaan whitespace terdeteksi (→ = tab, · = spasi):\n  berkas: {}\n  input : {}\nGunakan whitespace persis seperti pada baris 'berkas'.",
+            visualize_leading_ws(best_line),
+            visualize_leading_ws(first_old)
+        ));
+    }
+    Some(out)
+}
+
+fn closest_window_hint(text: &str, old: &str) -> Option<String> {
+    find_closest_lines(old, text, 2, 3)
+}
+
+/// Format hingga `cap` lokasi kecocokan ambigu (`  L<baris>: <cuplikan>`) agar model langsung
+/// mempersempit `old` dalam satu langkah (adaptasi Hermes `_format_match_locations`).
+fn format_match_locations(content: &str, byte_starts: &[usize], cap: usize) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    for &start in byte_starts.iter().take(cap) {
+        let clamped = start.min(content.len());
+        let line_no = content[..clamped].bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_start = content[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = content[line_start..]
+            .find('\n')
+            .map(|i| line_start + i)
+            .unwrap_or(content.len());
+        let snippet_raw = content[line_start..line_end].trim();
+        let snippet: String = if snippet_raw.chars().count() > 80 {
+            let cut: String = snippet_raw.chars().take(77).collect();
+            format!("{cut}...")
+        } else {
+            snippet_raw.to_string()
+        };
+        rows.push(format!("  L{line_no}: {snippet}"));
+    }
+    if byte_starts.len() > cap {
+        rows.push(format!("  ... dan {} lokasi lain", byte_starts.len() - cap));
+    }
+    rows.join("\n")
+}
+
+/// Cek apakah edit sudah diterapkan sebelumnya di berkas (idempotensi Hermes `is_already_applied`):
+/// `new_s` non-trivial (`>= 8` char trimmed) sudah ada persis, sedangkan `old_s` tidak ada lagi.
+pub fn is_already_applied(content: &str, old_s: &str, new_s: &str) -> bool {
+    new_s.trim().chars().count() >= 8 && content.contains(new_s) && !content.contains(old_s)
+}
+
+/// Kolaps rentang spasi/tab `[ \t]+` menjadi satu spasi dan kembalikan `(normalized, byte_map)`
+/// dengan `byte_map[norm_byte_idx]` menunjuk offset byte awal pada string asli (aman UTF-8).
+fn collapse_horizontal_ws_with_map(s: &str) -> (String, Vec<usize>) {
+    let mut norm = String::with_capacity(s.len());
+    let mut map: Vec<usize> = Vec::with_capacity(s.len() + 1);
+    let mut in_ws = false;
+    for (byte_idx, ch) in s.char_indices() {
+        if ch == ' ' || ch == '\t' {
+            if !in_ws {
+                in_ws = true;
+                norm.push(' ');
+                map.push(byte_idx);
+            }
+        } else {
+            in_ws = false;
+            let start_len = norm.len();
+            norm.push(ch);
+            for _ in start_len..norm.len() {
+                map.push(byte_idx);
+            }
+        }
+    }
+    map.push(s.len());
+    (norm, map)
+}
+
+/// Kolaps seluruh whitespace `\s+` (termasuk newline) menjadi satu spasi untuk teks *hard-wrapped*
+/// (port Hermes `_strategy_whitespace_collapsed`), mengembalikan span byte pada `content` asli.
+fn find_whitespace_collapsed_spans(content: &str, pattern: &str) -> Vec<(usize, usize)> {
+    if pattern != pattern.trim() || pattern.trim().is_empty() {
+        return Vec::new();
+    }
+    let collapse_all = |src: &str| -> (String, Vec<(usize, usize)>) {
+        // Setiap byte di `norm` memetakan ke `(orig_char_start, orig_run_end)`.
+        let mut norm = String::with_capacity(src.len());
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(src.len());
+        let mut iter = src.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if ch.is_whitespace() {
+                let run_start = idx;
+                let mut run_end = idx + ch.len_utf8();
+                while let Some(&(nidx, nch)) = iter.peek() {
+                    if nch.is_whitespace() {
+                        run_end = nidx + nch.len_utf8();
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                norm.push(' ');
+                spans.push((run_start, run_end));
+            } else {
+                let end = idx + ch.len_utf8();
+                let before = norm.len();
+                norm.push(ch);
+                for _ in before..norm.len() {
+                    spans.push((idx, end));
+                }
+            }
+        }
+        (norm, spans)
+    };
+    let (norm_c, c_spans) = collapse_all(content);
+    let (norm_p, _) = collapse_all(pattern);
+    if norm_p.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = norm_c[search_from..].find(&norm_p) {
+        let ns = search_from + rel;
+        let ne = ns + norm_p.len();
+        if ns < c_spans.len() && ne > 0 && ne <= c_spans.len() {
+            let orig_s = c_spans[ns].0;
+            let orig_e = c_spans[ne - 1].1;
+            out.push((orig_s, orig_e));
+        }
+        search_from = ne;
+    }
+    out
+}
+
+/// Kupas awalan nomor baris `N|` atau `  42| ` hasil tempelan `read_file`
+/// (port Hermes `tools/fuzzy_match.py::_strip_line_number_gutter`).
+fn strip_line_number_gutter(text: &str, min_numbered: usize) -> Option<String> {
+    let mut stripped: Vec<&str> = Vec::new();
+    let mut expected: Option<usize> = None;
+    let mut numbered = 0usize;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed_lead = line.trim_start_matches(' ');
+        let digit_end = trimmed_lead
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_end > 0 && trimmed_lead.as_bytes().get(digit_end) == Some(&b'|') {
+            let num: usize = trimmed_lead[..digit_end].parse().ok()?;
+            if let Some(exp) = expected {
+                if num != exp {
+                    return None;
+                }
+            }
+            expected = Some(num + 1);
+            numbered += 1;
+            let after_pipe = &trimmed_lead[digit_end + 1..];
+            // Kupas tepat 1 spasi pemisah sesudah `|` bila berasal dari format `{:>4}| `.
+            let body = after_pipe.strip_prefix(' ').unwrap_or(after_pipe);
+            stripped.push(body);
+        } else if line.trim().is_empty() {
+            if let Some(exp) = expected {
+                expected = Some(exp + 1);
+            }
+            stripped.push("");
+        } else {
+            return None;
+        }
+    }
+    (numbered >= min_numbered).then(|| stripped.join("\n"))
+}
+
+fn content_has_gutter_lines(content: &str) -> bool {
+    content.lines().any(|line| {
+        let t = line.trim_start_matches(' ');
+        let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+        d > 0 && t.as_bytes().get(d) == Some(&b'|')
+    })
+}
+
+/// Strategi tier keserupaan (bukan exact/normalisasi): wajib diberi catatan jujur agar model
+/// memeriksa diff guna memastikan batas blok tepat (port Hermes `SIMILARITY_STRATEGIES`).
+pub fn is_similarity_edit_strategy(strategy: &str) -> bool {
+    matches!(strategy, "block_anchor" | "context_aware")
+}
+
+/// Pencocokan & penggantian bertingkat 10 strategi untuk `edit_file`
+/// (port Hermes `tools/fuzzy_match.py`, Fase 2 #1 v0.5.38):
+/// 1. `exact` — cocok persis (unik 1×).
+/// 2. `line_trimmed` — toleran spasi ujung & CRLF/LF (unik 1×).
+/// 3. `indent_preserving` — toleran selisih indentasi sambil melestarikan indentasi berkas target.
+/// 4. `whitespace_normalized` — kolaps `[ \t]+` → `' '` di dalam baris.
+/// 5. `escape_normalized` — unescape literal `\n`/`\t`/`\r` bila ter-double-escape (dijaga anti-drift).
+/// 6. `trimmed_boundary` — pangkas whitespace hanya pada baris pertama & terakhir.
+/// 7. `unicode_normalized` — normalisasi penuh `UNICODE_MAP` (kutip pintar, dash, NBSP, Zs spaces).
+/// 8. `whitespace_collapsed` — teks hard-wrapped (`\s+` → `' '`, tanpa spasi pinggir).
+/// 9. `gutter_stripped` — kupas awalan `N|` hasil tempelan `read_file` lalu cocokkan presisi.
+/// 10. `block_anchor` & `context_aware` — tier keserupaan untuk blok `>= 3` baris (non-`replace_all`).
+/// + Idempotensi `already_applied` bila `new` (`>= 8` char) sudah persis ada dan `old` sudah tiada.
 /// Mengembalikan `(isi_baru, nama_strategi)`.
 pub fn fuzzy_find_and_replace(
     content: &str,
@@ -1013,119 +1338,380 @@ pub fn fuzzy_find_and_replace(
     label: &str,
 ) -> Result<(String, &'static str)> {
     if old_s.is_empty() {
-        return Err(anyhow!("'old' tidak boleh kosong"));
+        return Err(anyhow!(
+            "'old' kosong — tidak ada teks yang bisa dicocokkan di {label}. \
+             Sertakan potongan teks eksisting yang ingin diganti (panggil `read_file` dulu bila ragu), \
+             atau gunakan `write_file` untuk membuat/menulis ulang berkas."
+        ));
+    }
+    if old_s.trim().is_empty() {
+        return Err(anyhow!(
+            "'old' hanya berisi whitespace di {label} — sertakan baris kode non-kosong yang ingin diganti."
+        ));
     }
     if old_s == new_s {
         return Err(anyhow!(
             "tidak ada perubahan karena 'old' dan 'new' identik di {label}"
         ));
     }
-    // 1. Exact literal match
-    let exact_count = content.matches(old_s).count();
-    if exact_count == 1 {
-        return Ok((content.replacen(old_s, new_s, 1), "exact"));
-    }
-    if exact_count > 1 {
-        return Err(anyhow!(
-            "'old' muncul {exact_count} kali di {label} — harus unik, persempit potongannya"
-        ));
+
+    if let Some(res) = run_precise_strategies(content, old_s, new_s, label)? {
+        return Ok(res);
     }
 
+    // 9. Pemulihan tempelan gutter `N|` dari `read_file` (sebelum tier keserupaan!)
+    if !content_has_gutter_lines(content) {
+        if let Some(stripped_old) = strip_line_number_gutter(old_s, 1) {
+            if !stripped_old.trim().is_empty() {
+                let stripped_new =
+                    strip_line_number_gutter(new_s, 1).unwrap_or_else(|| new_s.to_string());
+                if stripped_old != stripped_new {
+                    if let Some((updated, _)) =
+                        run_precise_strategies(content, &stripped_old, &stripped_new, label)?
+                    {
+                        return Ok((updated, "gutter_stripped"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. Tier keserupaan (`block_anchor` & `context_aware`) — khusus blok >= 3 baris agar
+    // edit 1-2 baris dengan literal/nama simbol salah TIDAK pernah salah menimpa baris lain!
     let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let file_lines = split_lines_preserve_ending(content);
     let old_lines_raw = split_lines_preserve_ending(old_s);
-    if file_lines.is_empty() || old_lines_raw.is_empty() || old_lines_raw.len() > file_lines.len() {
-        let hint = closest_window_hint(content, old_s)
-            .map(|h| format!("\n{h}"))
-            .unwrap_or_default();
-        return Err(anyhow!("'old' tidak ditemukan di {label}{hint}"));
-    }
     let n = old_lines_raw.len();
-    let mut offsets = Vec::with_capacity(file_lines.len() + 1);
-    let mut off = 0usize;
-    for l in &file_lines {
-        offsets.push(off);
-        off += l.len();
-    }
-    offsets.push(off);
-
-    let replace_window = |start_idx: usize, repl_body: String| -> String {
-        let span_start = offsets[start_idx];
-        let last_line = file_lines[start_idx + n - 1];
-        let had_trailing_nl = last_line.ends_with('\n');
-        let span_end = offsets[start_idx + n];
-        let mut out = String::with_capacity(content.len() + repl_body.len());
-        out.push_str(&content[..span_start]);
-        out.push_str(&repl_body);
-        if !repl_body.is_empty() && had_trailing_nl && !repl_body.ends_with('\n') {
-            out.push_str(nl);
+    if n >= 3 && n <= file_lines.len() {
+        let mut offsets = Vec::with_capacity(file_lines.len() + 1);
+        let mut off = 0usize;
+        for l in &file_lines {
+            offsets.push(off);
+            off += l.len();
         }
-        out.push_str(&content[span_end..]);
-        out
-    };
+        offsets.push(off);
+        let replace_window = |start_idx: usize, repl_body: String| -> String {
+            let span_start = offsets[start_idx];
+            let last_line = file_lines[start_idx + n - 1];
+            let had_trailing_nl = last_line.ends_with('\n');
+            let span_end = offsets[start_idx + n];
+            let mut out = String::with_capacity(content.len() + repl_body.len());
+            out.push_str(&content[..span_start]);
+            out.push_str(&repl_body);
+            if !repl_body.is_empty() && had_trailing_nl && !repl_body.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(&content[span_end..]);
+            out
+        };
 
-    // 2. Line-end trimmed (toleran trailing spaces & CRLF vs LF)
-    let old_rt: Vec<&str> = old_lines_raw.iter().map(|l| line_body(l).trim_end()).collect();
-    let hits_rt: Vec<usize> = (0..=file_lines.len() - n)
-        .filter(|&i| {
-            (0..n).all(|k| line_body(file_lines[i + k]).trim_end() == old_rt[k])
-        })
-        .collect();
-    if hits_rt.len() == 1 {
-        let norm_new = new_s
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect::<Vec<_>>()
-            .join(nl);
-        return Ok((replace_window(hits_rt[0], norm_new), "line_trimmed"));
-    }
-    if hits_rt.len() > 1 {
-        return Err(anyhow!(
-            "'old' muncul {} kali di {label} (line_trimmed) — harus unik, persempit potongannya",
-            hits_rt.len()
-        ));
+        // 10a. `block_anchor`: baris pertama & terakhir cocok (setelah normalisasi Unicode) +
+        // kemiripan bagian tengah >= 0.50 (kandidat tunggal) atau >= 0.70 (jamak).
+        let norm_file_lines: Vec<String> = file_lines
+            .iter()
+            .map(|l| normalize_unicode_typographic(line_body(l)))
+            .collect();
+        let norm_old_lines: Vec<String> = old_lines_raw
+            .iter()
+            .map(|l| normalize_unicode_typographic(line_body(l)))
+            .collect();
+        let first_pat = norm_old_lines[0].trim();
+        let last_pat = norm_old_lines[n - 1].trim();
+        if !first_pat.is_empty() && !last_pat.is_empty() {
+            let anchors: Vec<usize> = (0..=file_lines.len() - n)
+                .filter(|&i| {
+                    norm_file_lines[i].trim() == first_pat
+                        && norm_file_lines[i + n - 1].trim() == last_pat
+                })
+                .collect();
+            let threshold = if anchors.len() == 1 { 0.50 } else { 0.70 };
+            let pat_mid = norm_old_lines[1..n - 1]
+                .iter()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hits_ba: Vec<usize> = anchors
+                .into_iter()
+                .filter(|&i| {
+                    let cand_mid = norm_file_lines[i + 1..i + n - 1]
+                        .iter()
+                        .map(|l| l.trim())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    char_similarity(&pat_mid, &cand_mid) >= threshold
+                })
+                .collect();
+            if hits_ba.len() == 1 {
+                let i = hits_ba[0];
+                let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
+                return Ok((replace_window(i, repl), "block_anchor"));
+            }
+            if hits_ba.len() > 1 {
+                let starts: Vec<usize> = hits_ba.iter().map(|&i| offsets[i]).collect();
+                return Err(anyhow!(
+                    "'old' cocok di {} lokasi di {label} (block_anchor) — persempit potongannya:\n{}",
+                    hits_ba.len(),
+                    format_match_locations(content, &starts, 5)
+                ));
+            }
+        }
+
+        // 10b. `context_aware`: baris pertama & terakhir >= 0.80 DAN setiap baris non-kosong >= 0.80.
+        let hits_ca: Vec<usize> = (0..=file_lines.len() - n)
+            .filter(|&i| {
+                let f_sim = char_similarity(line_body(old_lines_raw[0]).trim(), line_body(file_lines[i]).trim());
+                let l_sim = char_similarity(
+                    line_body(old_lines_raw[n - 1]).trim(),
+                    line_body(file_lines[i + n - 1]).trim(),
+                );
+                if f_sim < 0.80 || l_sim < 0.80 {
+                    return false;
+                }
+                (0..n).all(|k| {
+                    let p_t = line_body(old_lines_raw[k]).trim();
+                    p_t.is_empty() || char_similarity(p_t, line_body(file_lines[i + k]).trim()) >= 0.80
+                })
+            })
+            .collect();
+        if hits_ca.len() == 1 {
+            let i = hits_ca[0];
+            let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
+            return Ok((replace_window(i, repl), "context_aware"));
+        }
+        if hits_ca.len() > 1 {
+            let starts: Vec<usize> = hits_ca.iter().map(|&i| offsets[i]).collect();
+            return Err(anyhow!(
+                "'old' cocok di {} lokasi di {label} (context_aware) — persempit potongannya:\n{}",
+                hits_ca.len(),
+                format_match_locations(content, &starts, 5)
+            ));
+        }
     }
 
-    // 3. Indentation-preserving trimmed lines
-    let old_tr: Vec<&str> = old_lines_raw.iter().map(|l| line_body(l).trim()).collect();
-    let hits_tr: Vec<usize> = (0..=file_lines.len() - n)
-        .filter(|&i| (0..n).all(|k| line_body(file_lines[i + k]).trim() == old_tr[k]))
-        .collect();
-    if hits_tr.len() == 1 {
-        let i = hits_tr[0];
-        let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
-        return Ok((replace_window(i, repl), "indent_preserving"));
-    }
-    if hits_tr.len() > 1 {
-        return Err(anyhow!(
-            "'old' muncul {} kali di {label} (indent_preserving) — harus unik, persempit potongannya",
-            hits_tr.len()
-        ));
-    }
-
-    // 4. Unicode typographic normalization (SelenCode UNICODE_MAP)
-    let old_uni: Vec<String> = old_lines_raw
-        .iter()
-        .map(|l| normalize_unicode_typographic(line_body(l).trim_end()))
-        .collect();
-    let hits_uni: Vec<usize> = (0..=file_lines.len() - n)
-        .filter(|&i| {
-            (0..n).all(|k| normalize_unicode_typographic(line_body(file_lines[i + k]).trim_end()) == old_uni[k])
-        })
-        .collect();
-    if hits_uni.len() == 1 {
-        let norm_new = new_s
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect::<Vec<_>>()
-            .join(nl);
-        return Ok((replace_window(hits_uni[0], norm_new), "unicode_normalized"));
+    // Idempotensi: jika perubahan sudah persis terpasang di disk, laporkan sukses no-op!
+    if is_already_applied(content, old_s, new_s) {
+        return Ok((content.to_string(), "already_applied"));
     }
 
     let hint = closest_window_hint(content, old_s)
         .map(|h| format!("\n{h}"))
         .unwrap_or_default();
     Err(anyhow!("'old' tidak ditemukan di {label}{hint}"))
+}
+
+/// Rantai strategi presisi (1..8) — dipanggil langsung maupun sesudah kupas gutter `N|`.
+fn run_precise_strategies(
+    content: &str,
+    old_s: &str,
+    new_s: &str,
+    label: &str,
+) -> Result<Option<(String, &'static str)>> {
+    // 1. Exact literal match
+    let exact_starts: Vec<usize> = content.match_indices(old_s).map(|(i, _)| i).collect();
+    if exact_starts.len() == 1 {
+        return Ok(Some((content.replacen(old_s, new_s, 1), "exact")));
+    }
+    if exact_starts.len() > 1 {
+        return Err(anyhow!(
+            "'old' muncul {} kali di {label} — harus unik, persempit potongannya atau pakai replace_all=true:\n{}",
+            exact_starts.len(),
+            format_match_locations(content, &exact_starts, 5)
+        ));
+    }
+
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let file_lines = split_lines_preserve_ending(content);
+    let old_lines_raw = split_lines_preserve_ending(old_s);
+    let n = old_lines_raw.len();
+
+    if !file_lines.is_empty() && n > 0 && n <= file_lines.len() {
+        let mut offsets = Vec::with_capacity(file_lines.len() + 1);
+        let mut off = 0usize;
+        for l in &file_lines {
+            offsets.push(off);
+            off += l.len();
+        }
+        offsets.push(off);
+
+        let replace_window = |start_idx: usize, repl_body: String| -> String {
+            let span_start = offsets[start_idx];
+            let last_line = file_lines[start_idx + n - 1];
+            let had_trailing_nl = last_line.ends_with('\n');
+            let span_end = offsets[start_idx + n];
+            let mut out = String::with_capacity(content.len() + repl_body.len());
+            out.push_str(&content[..span_start]);
+            out.push_str(&repl_body);
+            if !repl_body.is_empty() && had_trailing_nl && !repl_body.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(&content[span_end..]);
+            out
+        };
+
+        let norm_new_nl = || -> String {
+            new_s
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .collect::<Vec<_>>()
+                .join(nl)
+        };
+
+        // 2. Line-end trimmed (toleran trailing spaces & CRLF vs LF)
+        let old_rt: Vec<&str> = old_lines_raw.iter().map(|l| line_body(l).trim_end()).collect();
+        let hits_rt: Vec<usize> = (0..=file_lines.len() - n)
+            .filter(|&i| (0..n).all(|k| line_body(file_lines[i + k]).trim_end() == old_rt[k]))
+            .collect();
+        if hits_rt.len() == 1 {
+            return Ok(Some((replace_window(hits_rt[0], norm_new_nl()), "line_trimmed")));
+        }
+        if hits_rt.len() > 1 {
+            let starts: Vec<usize> = hits_rt.iter().map(|&i| offsets[i]).collect();
+            return Err(anyhow!(
+                "'old' muncul {} kali di {label} (line_trimmed) — harus unik, persempit potongannya:\n{}",
+                hits_rt.len(),
+                format_match_locations(content, &starts, 5)
+            ));
+        }
+
+        // 3. Indentation-preserving trimmed lines (jaga indentasi berkas target!)
+        let old_tr: Vec<&str> = old_lines_raw.iter().map(|l| line_body(l).trim()).collect();
+        let hits_tr: Vec<usize> = (0..=file_lines.len() - n)
+            .filter(|&i| (0..n).all(|k| line_body(file_lines[i + k]).trim() == old_tr[k]))
+            .collect();
+        if hits_tr.len() == 1 {
+            let i = hits_tr[0];
+            let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
+            return Ok(Some((replace_window(i, repl), "indent_preserving")));
+        }
+        if hits_tr.len() > 1 {
+            let starts: Vec<usize> = hits_tr.iter().map(|&i| offsets[i]).collect();
+            return Err(anyhow!(
+                "'old' muncul {} kali di {label} (indent_preserving) — harus unik, persempit potongannya:\n{}",
+                hits_tr.len(),
+                format_match_locations(content, &starts, 5)
+            ));
+        }
+
+        // 4. Trimmed boundary (pangkas whitespace baris pertama & terakhir saja)
+        if n >= 2 {
+            let hits_tb: Vec<usize> = (0..=file_lines.len() - n)
+                .filter(|&i| {
+                    (0..n).all(|k| {
+                        let fl = line_body(file_lines[i + k]);
+                        let ol = line_body(old_lines_raw[k]);
+                        if k == 0 || k == n - 1 {
+                            fl.trim() == ol.trim()
+                        } else {
+                            fl == ol
+                        }
+                    })
+                })
+                .collect();
+            if hits_tb.len() == 1 {
+                let i = hits_tb[0];
+                let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
+                return Ok(Some((replace_window(i, repl), "trimmed_boundary")));
+            }
+        }
+
+        // 5. Unicode typographic normalization (Hermes UNICODE_MAP: exact/line_trimmed/indent)
+        let old_uni: Vec<String> = old_lines_raw
+            .iter()
+            .map(|l| normalize_unicode_typographic(line_body(l).trim()))
+            .collect();
+        let hits_uni: Vec<usize> = (0..=file_lines.len() - n)
+            .filter(|&i| {
+                (0..n).all(|k| {
+                    normalize_unicode_typographic(line_body(file_lines[i + k]).trim()) == old_uni[k]
+                })
+            })
+            .collect();
+        if hits_uni.len() == 1 {
+            let i = hits_uni[0];
+            let repl = reindent_replacement(&file_lines[i..i + n], &old_lines_raw, new_s, nl);
+            return Ok(Some((replace_window(i, repl), "unicode_normalized")));
+        }
+    }
+
+    // 6. Whitespace normalized (`[ \t]+` -> `' '` dalam baris, span dipetakan ke byte asli)
+    {
+        let (norm_c, c_map) = collapse_horizontal_ws_with_map(content);
+        let (norm_o, _) = collapse_horizontal_ws_with_map(old_s);
+        if !norm_o.is_empty() {
+            let hits_ws: Vec<(usize, usize)> = norm_c
+                .match_indices(&norm_o)
+                .filter_map(|(ns, _)| {
+                    let ne = ns + norm_o.len();
+                    if ns < c_map.len() && ne < c_map.len() {
+                        Some((c_map[ns], c_map[ne]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if hits_ws.len() == 1 {
+                let (s, e) = hits_ws[0];
+                let mut out = String::with_capacity(content.len() + new_s.len());
+                out.push_str(&content[..s]);
+                out.push_str(new_s);
+                out.push_str(&content[e..]);
+                return Ok(Some((out, "whitespace_normalized")));
+            }
+            if hits_ws.len() > 1 {
+                let starts: Vec<usize> = hits_ws.iter().map(|&(s, _)| s).collect();
+                return Err(anyhow!(
+                    "'old' muncul {} kali di {label} (whitespace_normalized) — persempit potongannya:\n{}",
+                    hits_ws.len(),
+                    format_match_locations(content, &starts, 5)
+                ));
+            }
+        }
+    }
+
+    // 7. Escape normalized (literal `\n`/`\t`/`\r` yang ter-double-escape; jaga anti-drift pada new_s)
+    if old_s.contains("\\n") || old_s.contains("\\t") || old_s.contains("\\r") {
+        let unesc_old = old_s
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\r", "\r");
+        if unesc_old != old_s {
+            let hits_esc: Vec<usize> = content.match_indices(&unesc_old).map(|(i, _)| i).collect();
+            if hits_esc.len() == 1 {
+                // Jika `new_s` juga membawa literal `\n` sementara wilayah cocok berisi newline asli,
+                // tolak dengan pesan escape-drift yang jelas agar tidak menulis `\n` literal ke berkas!
+                let region_has_nl = unesc_old.contains('\n');
+                if region_has_nl && new_s.contains("\\n") && old_s.matches("\\n").count() > unesc_old.matches("\\n").count() {
+                    return Err(anyhow!(
+                        "Escape-drift terdeteksi di {label}: `old` dan `new` memuat `\\n` literal untuk baris baru nyata. \
+                         Kirim ulang `old`/`new` memakai newline aktual (bukan `\\\\n`)."
+                    ));
+                }
+                let eff_new = new_s.replace("\\t", "\t").replace("\\r", "\r");
+                return Ok(Some((content.replacen(&unesc_old, &eff_new, 1), "escape_normalized")));
+            }
+        }
+    }
+
+    // 8. Whitespace collapsed (teks hard-wrapped `\s+` -> `' '`, hanya bila tanpa spasi pinggir)
+    let hits_wc = find_whitespace_collapsed_spans(content, old_s);
+    if hits_wc.len() == 1 {
+        let (s, e) = hits_wc[0];
+        let mut out = String::with_capacity(content.len() + new_s.len());
+        out.push_str(&content[..s]);
+        out.push_str(new_s);
+        out.push_str(&content[e..]);
+        return Ok(Some((out, "whitespace_collapsed")));
+    }
+    if hits_wc.len() > 1 {
+        let starts: Vec<usize> = hits_wc.iter().map(|&(s, _)| s).collect();
+        return Err(anyhow!(
+            "'old' muncul {} kali di {label} (whitespace_collapsed) — persempit potongannya:\n{}",
+            hits_wc.len(),
+            format_match_locations(content, &starts, 5)
+        ));
+    }
+
+    Ok(None)
 }
 
 /// Ganti SEMUA kemunculan non-tumpang-tindih `old_s` -> `new_s` (exact dulu, fallback line-trimmed) untuk `edit_file(replace_all=true)`.
@@ -1250,7 +1836,12 @@ impl Tool for EditFile {
             ));
         }
         ctx.sandbox.check_write_allowed("edit_file", rel)?;
-        let text = std::fs::read_to_string(&p).map_err(|e| anyhow!("gagal membaca {rel}: {e}"))?;
+        // Selalu baca berkas SEGAR langsung dari disk (tidak pernah bersandar pada hasil `read_file`
+        // yang sempat diringkas kompresi — memperbaiki akar kontradiksi 17:35 WIB, Fase 2 #1 v0.5.38).
+        let text = std::fs::read_to_string(&p).map_err(|e| {
+            let hint = missing_file_sibling_hint(&p);
+            anyhow!("gagal membaca {rel}: {e}{hint}")
+        })?;
         let mut working = text.clone();
         let mut strategies: Vec<&'static str> = Vec::with_capacity(ops.len());
         let mut total_replacements = 0usize;
@@ -1263,9 +1854,16 @@ impl Tool for EditFile {
             } else {
                 let (updated, strat) = fuzzy_find_and_replace(&working, old_s, new_s, rel)?;
                 working = updated;
-                total_replacements += 1;
+                if strat != "already_applied" {
+                    total_replacements += 1;
+                }
                 strategies.push(strat);
             }
+        }
+        if working == text && strategies.iter().all(|s| *s == "already_applied") {
+            return Ok(format!(
+                "OK: {rel} sudah memuat perubahan yang diminta (cocok via already_applied) — tidak perlu mengulang edit."
+            ));
         }
         let diff = unified_diff(&text, &working, rel);
         if !ctx.approver.ask(&format!("edit_file {rel}"), &diff).await {
@@ -1287,22 +1885,48 @@ impl Tool for EditFile {
                 after: working.into_bytes(),
             });
         }
+        let similarity_used: Vec<&str> = strategies
+            .iter()
+            .copied()
+            .filter(|s| is_similarity_edit_strategy(s))
+            .collect();
+        let boundary_warn = if similarity_used.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n[Catatan batas aproksimasi ({})] Wilayah edit dicocokkan lewat keserupaan — periksa diff di bawah untuk memastikan batas baris akurat:\n{}",
+                similarity_used.join(", "),
+                diff
+            )
+        };
+        let gutter_warn = if strategies.contains(&"gutter_stripped") {
+            "\n[Catatan] Awalan nomor baris `N|` dari `read_file` dikupas otomatis sebelum mencocokkan; lain kali kirim teks berkas tanpa awalan `N|`."
+        } else {
+            ""
+        };
         if ops.len() > 1 {
+            let strat_list = strategies.join(", ");
             if total_replacements > ops.len() {
                 Ok(format!(
-                    "OK: {rel} diedit ({} patch diterapkan, {total_replacements} penggantian).",
+                    "OK: {rel} diedit ({} patch diterapkan, {total_replacements} penggantian; strategi: {strat_list}).{gutter_warn}{boundary_warn}",
                     ops.len()
                 ))
             } else {
-                Ok(format!("OK: {rel} diedit ({} patch diterapkan).", ops.len()))
+                Ok(format!(
+                    "OK: {rel} diedit ({} patch diterapkan; strategi: {strat_list}).{gutter_warn}{boundary_warn}",
+                    ops.len()
+                ))
             }
         } else if ops[0].2 {
             Ok(format!(
-                "OK: {rel} diedit ({total_replacements} penggantian via {}).",
+                "OK: {rel} diedit ({total_replacements} penggantian via {}).{gutter_warn}{boundary_warn}",
                 strategies[0]
             ))
         } else if strategies[0] != "exact" {
-            Ok(format!("OK: {rel} diedit (cocok via {}).", strategies[0]))
+            Ok(format!(
+                "OK: {rel} diedit (cocok via {}).{gutter_warn}{boundary_warn}",
+                strategies[0]
+            ))
         } else {
             Ok(format!("OK: {rel} diedit."))
         }

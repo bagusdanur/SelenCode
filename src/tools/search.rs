@@ -97,10 +97,19 @@ impl Tool for SearchText {
         let re = regex::RegexBuilder::new(&pat)
             .case_insensitive(case_insensitive)
             .build()
-            .map_err(|e| anyhow!("regex tidak valid: {e}"))?;
+            .map_err(|e| {
+                anyhow!(
+                    "regex '{query}' tidak valid: {e}. Bila mencari teks literal (berisi karakter khusus seperti `[](){}?+*`), ulangi dengan `fixed_strings: true`."
+                )
+            })?;
 
         let sub = str_arg(&args, "path").unwrap_or(".");
-        let root = ctx.resolve_path(std::path::Path::new(sub))?;
+        let root = ctx.resolve_read_path(std::path::Path::new(sub))?;
+        if !root.exists() {
+            return Err(anyhow!(
+                "path pencarian '{sub}' tidak ditemukan. Cek struktur folder dengan `list_files` atau gunakan `path: \".\"`."
+            ));
+        }
         let glob_filter = compile_path_glob(str_arg(&args, "glob"))?;
 
         let mut out: Vec<String> = Vec::new();
