@@ -1,7 +1,11 @@
 //! Tes integrasi v0.5.43 — Auto-open browser lintas platform (`selen web`),
 //! tampilan URL lokal + LAN, fallback port otomatis (`4320..=4330`), dan pagar token awal.
 
-use selencode::agent::context::{build_system_prompt, estimate_tokens};
+use selencode::agent::context::{analyze_token_breakdown, build_system_prompt};
+use selencode::agent::plan::TurnMode;
+use selencode::agent::toolsets::{active_tool_specs, select_initial_toolsets};
+use selencode::providers::{Message, Role};
+use selencode::tools::default_registry;
 use selencode::web::launcher::{
     build_display_urls, candidate_ports, format_startup_banner, resolve_browser_commands,
     LaunchEnvironment, DEFAULT_WEB_PORT, FALLBACK_PORT_SPAN,
@@ -135,10 +139,27 @@ fn display_urls_port_candidates_and_banner_are_accurate() {
 
 #[test]
 fn main_agent_lean_prompt_cap_unchanged_v0543() {
-    let prompt = build_system_prompt(Path::new("."), "selencode-test");
-    let est = estimate_tokens(&prompt);
-    assert!(
-        est < 2_000,
-        "Prompt sistem awal wajib tetap ramping (< 2.000 token), terukur {est}"
+    let dir = std::env::temp_dir().join(format!("selen_v0543_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reg = default_registry();
+    let all_specs = reg.specs();
+    let simple_ts = select_initial_toolsets(
+        "buat file hello.txt berisi Halo Dunia",
+        &dir,
+        false,
+        TurnMode::Execute,
     );
+    let simple_specs = active_tool_specs(&reg, &simple_ts, TurnMode::Execute);
+    let sys = build_system_prompt(&dir, &simple_specs);
+    let msgs = vec![
+        Message::text(Role::System, sys),
+        Message::text(Role::User, "buat file hello.txt berisi Halo Dunia"),
+    ];
+    let bd = analyze_token_breakdown(&msgs, &simple_specs, all_specs.len());
+    assert!(
+        bd.total_tokens() < 2_000,
+        "Prompt sistem awal wajib tetap ramping (< 2.000 token), terukur {}",
+        bd.total_tokens()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
