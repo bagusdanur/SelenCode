@@ -1705,13 +1705,14 @@ async fn run_turn_inner(
         //   pesan > 20! Mutasi prefiks bergeser setiap langkah mematahkan prompt cache prefiks provider
         //   (Gemini/OpenAI/Anthropic) pada panggilan #11..#77; pemangkasan konteks sesi biasa kini
         //   sepenuhnya ditangani prune proaktif bergelombang dengan landasan histeresis (rearm runway).
+        let protect_resume_reads = turn_requests_edit || !corrector.edited_files.is_empty();
         let mut pruned_now = pruned_skills
             + if lean_resume && step >= 2 {
                 prune_old_tool_results_with_archive_protecting_turn(
                     messages,
                     &prune_dir,
                     2,
-                    Some(active_turn_start_idx),
+                    protect_resume_reads.then_some(active_turn_start_idx),
                 )
             } else {
                 0
