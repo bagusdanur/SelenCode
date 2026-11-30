@@ -511,7 +511,7 @@ async fn m5_narrow_audited_env_passthrough_forwards_allowlisted_and_scrubs_other
 
     #[cfg(windows)]
     let inspect_cmd = format!(
-        "if defined {allow_var} (echo A=SET) else (echo A=UNSET) & if defined {deny_var} (echo D=SET) else (echo D=UNSET)"
+        "(if defined {allow_var} (echo A=SET) else (echo A=UNSET)) & (if defined {deny_var} (echo D=SET) else (echo D=UNSET))"
     );
     #[cfg(not(windows))]
     let inspect_cmd = format!(
