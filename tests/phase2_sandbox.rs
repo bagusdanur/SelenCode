@@ -46,6 +46,7 @@ async fn sandbox_read_only_blocks_write_edit_and_shell_and_records_audit_log() {
         scrub_env: true,
         allow_network: true,
         audit_log: true,
+        extra_workspaces: Vec::new(),
     };
     let sandbox = Arc::new(SandboxController::from_config(&cfg, audit.clone()));
     let ctx = Ctx::new(cwd.clone(), true).with_sandbox(sandbox.clone());
@@ -123,6 +124,7 @@ fn sandbox_strict_os_isolation_fails_closed_when_backend_unavailable() {
         scrub_env: true,
         allow_network: false,
         audit_log: true,
+        extra_workspaces: Vec::new(),
     };
     let sandbox = SandboxController::with_backend_for_test(
         &cfg,

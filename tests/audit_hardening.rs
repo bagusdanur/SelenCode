@@ -31,6 +31,7 @@ fn p0_1_and_p0_3_strict_unrestricted_enforces_bwrap_and_honest_network_status() 
         scrub_env: true,
         allow_network: false,
         audit_log: false,
+        extra_workspaces: Vec::new(),
     };
     let ctrl_bwrap = SandboxController::with_backend_for_test(
         &cfg_strict_unres,
@@ -58,6 +59,7 @@ fn p0_1_and_p0_3_strict_unrestricted_enforces_bwrap_and_honest_network_status() 
         scrub_env: true,
         allow_network: false,
         audit_log: false,
+        extra_workspaces: Vec::new(),
     };
     let ctrl_ph = SandboxController::with_backend_for_test(
         &cfg_off_net,
