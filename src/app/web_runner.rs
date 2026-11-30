@@ -1,6 +1,7 @@
-//! Runner CLI untuk `selen web` (Tahap W3-B, v0.5.40):
-//! Menghubungkan server HTTP/SSE native (`selencode::web::server`) ke engine agent asli
-//! (`run_turn_ui_mode`, `Approver::channel`, `run_background_review`, dan SQLite `Store`).
+//! Runner CLI untuk `selen web` (Tahap W3-B + v0.5.42):
+//! Menghubungkan server HTTP/SSE + SvelteKit SPA tertanam (`selencode::web::server`)
+//! ke engine agent asli (`run_turn_ui_mode`, `Approver::channel`, `run_background_review`,
+//! live `Config` untuk `/api/models` + `/api/providers`, dan SQLite `Store`).
 
 use super::{make_review_provider, make_routed_provider};
 use anyhow::{anyhow, Result};
@@ -17,16 +18,16 @@ use selencode::security::{ApprovalRequest, Approver};
 use selencode::store::Store;
 use selencode::tools::{default_registry_with_shell, Ctx};
 use selencode::web::server::{
-    start_web_server, WebChatExecutor, WebChatRequest, WebModelOption, WebServerConfig,
+    start_web_server_with_config, WebChatExecutor, WebChatRequest, WebModelOption, WebServerConfig,
     WebStreamEvent,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 struct NativeWebExecutor {
-    cfg: Config,
+    cfg: Arc<Mutex<Config>>,
     store: Arc<Store>,
 }
 
@@ -38,7 +39,17 @@ impl WebChatExecutor for NativeWebExecutor {
         events: mpsc::Sender<WebStreamEvent>,
         approvals: mpsc::Sender<ApprovalRequest>,
     ) {
-        let (prov_name, mut pcfg, api_key) = match self.cfg.resolve_provider(None) {
+        let cfg_snap = self
+            .cfg
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Config::empty());
+        let prov_override = req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (prov_name, mut pcfg, api_key) = match cfg_snap.resolve_provider(prov_override) {
             Ok(v) => v,
             Err(e) => {
                 let _ = events
@@ -54,7 +65,7 @@ impl WebChatExecutor for NativeWebExecutor {
         }
         let telemetry = Arc::new(std::sync::Mutex::new(RouterTelemetry::default()));
         let provider = match make_routed_provider(
-            &self.cfg,
+            &cfg_snap,
             &prov_name,
             &pcfg,
             &api_key,
@@ -108,7 +119,7 @@ impl WebChatExecutor for NativeWebExecutor {
             })
             .await;
 
-        let registry = default_registry_with_shell(&self.cfg.shell);
+        let registry = default_registry_with_shell(&cfg_snap.shell);
         if messages.is_empty() {
             let sys = build_system_prompt(&req.cwd, &registry.specs());
             messages.push(Message::text(Role::System, sys));
@@ -121,19 +132,18 @@ impl WebChatExecutor for NativeWebExecutor {
                 .unwrap_or_else(|| infer_model_context_limit(&pcfg.model));
         ctx.store = Some(Arc::clone(&self.store));
         ctx.session_id = Some(session_id.clone());
-        ctx.guard = self.cfg.guard.clone();
-        ctx.tool_budget = self.cfg.tool_budget.clone();
-        ctx.skills = self.cfg.skills.clone();
-        ctx.auto_skills = self.cfg.agent.auto_skills;
-        ctx.self_correct = self.cfg.agent.self_correct;
+        ctx.guard = cfg_snap.guard.clone();
+        ctx.tool_budget = cfg_snap.tool_budget.clone();
+        ctx.skills = cfg_snap.skills.clone();
+        ctx.auto_skills = cfg_snap.agent.auto_skills;
+        ctx.self_correct = cfg_snap.agent.self_correct;
         ctx.router_telemetry = Some(telemetry);
-        ctx.memory_cfg = self.cfg.memory.clone();
+        ctx.memory_cfg = cfg_snap.memory.clone();
         ctx.is_resumed_session = is_resumed;
-        ctx.context_cfg = self.cfg.context.clone();
-        ctx.web_cfg = self.cfg.web.clone();
+        ctx.context_cfg = cfg_snap.context.clone();
+        ctx.web_cfg = cfg_snap.web.clone();
         if let Ok(mut extra) = ctx.extra_workspaces.write() {
-            *extra = self
-                .cfg
+            *extra = cfg_snap
                 .sandbox
                 .extra_workspaces
                 .iter()
@@ -193,7 +203,7 @@ impl WebChatExecutor for NativeWebExecutor {
             &ctx,
             &mut messages,
             &req.message,
-            self.cfg.agent.max_steps,
+            cfg_snap.agent.max_steps,
             ui_tx,
             mode,
         )
@@ -203,13 +213,12 @@ impl WebChatExecutor for NativeWebExecutor {
 
         match turn_res {
             Ok(final_text) => {
-                // Jalankan Selena Improvement secara ringan pasca-giliran bila memenuhi syarat.
                 if let Some(rev_prov) =
-                    make_review_provider(&self.cfg, &prov_name, &pcfg, Arc::clone(&provider))
+                    make_review_provider(&cfg_snap, &prov_name, &pcfg, Arc::clone(&provider))
                 {
                     if let Ok(Some(outcome)) = run_background_review(
                         rev_prov,
-                        &self.cfg,
+                        &cfg_snap,
                         &self.store,
                         &req.cwd,
                         &session_id,
@@ -261,6 +270,7 @@ pub(crate) async fn run_web_server_cli(
     workspace: Option<String>,
 ) -> Result<()> {
     let (cfg, _) = config::load_or_empty()?;
+    let config_path = config::global_config_path();
     let store = Arc::new(Store::open()?);
     let default_ws = match workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(w) => PathBuf::from(w),
@@ -281,7 +291,6 @@ pub(crate) async fn run_web_server_cli(
         ui_dir.map(PathBuf::from),
     );
 
-    // Muat katalog model live dari router/provider (best-effort, timeout singkat).
     if let Ok((_, pcfg, key)) = cfg.resolve_provider(None) {
         if pcfg.kind == "openai" && !key.trim().is_empty() {
             if let Some(base_url) = pcfg.base_url.as_deref() {
@@ -312,8 +321,9 @@ pub(crate) async fn run_web_server_cli(
         }
     }
 
+    let shared_cfg = Arc::new(Mutex::new(cfg));
     let exec = Arc::new(NativeWebExecutor {
-        cfg,
+        cfg: Arc::clone(&shared_cfg),
         store: Arc::clone(&store),
     });
     let auth_state = if web_cfg.auth_token.is_some() {
@@ -321,10 +331,12 @@ pub(crate) async fn run_web_server_cli(
     } else {
         "tanpa token (akses non-localhost diblokir 403)"
     };
-    let handle = start_web_server(web_cfg, store, exec).await?;
+    let handle =
+        start_web_server_with_config(web_cfg, store, exec, shared_cfg, config_path).await?;
     println!(
-        "Selen Web UI native (v{}) berjalan di http://{}",
+        "Selen Web UI native (v{}, {} aset SPA tertanam) berjalan di http://{}",
         env!("CARGO_PKG_VERSION"),
+        selencode::web::ui_assets::embedded_file_count(),
         handle.addr
     );
     println!("Workspace default: {}", default_ws.display());

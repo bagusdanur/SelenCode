@@ -156,6 +156,17 @@ impl<'a> SseWriter<'a> {
         Ok(())
     }
 
+    pub async fn send_event(&mut self, event_name: &str, value: &serde_json::Value) -> Result<()> {
+        let payload = format!(
+            "event: {event_name}\ndata: {}\n\n",
+            serde_json::to_string(value)?
+        );
+        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+        self.stream.write_all(chunk.as_bytes()).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
     pub async fn finish(self) -> Result<()> {
         self.stream.write_all(b"0\r\n\r\n").await?;
         self.stream.flush().await?;

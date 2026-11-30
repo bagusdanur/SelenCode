@@ -186,9 +186,13 @@ async fn selen_web_serves_pwa_assets_and_status_with_workspaces() {
     let base = format!("http://{}", handle.addr);
     let client = reqwest::Client::new();
 
-    // 1. HTML utama + manifest + SW + favicon
+    // 1. HTML utama (SvelteKit SPA tertanam Lunar Slate) + manifest + SW + favicon
     let html = client.get(&base).send().await.unwrap().text().await.unwrap();
-    assert!(html.contains("Selen Agent") && html.contains("/manifest.webmanifest") && html.contains("/sw.js"));
+    assert!(
+        html.contains("<title>Selen")
+            && html.contains("/manifest.webmanifest")
+            && html.contains("/_app/immutable/")
+    );
 
     let man_resp = client.get(format!("{base}/manifest.webmanifest")).send().await.unwrap();
     assert_eq!(man_resp.status().as_u16(), 200);

@@ -118,7 +118,8 @@ pub fn has_valid_session(headers: &HashMap<String, String>, expected_token: Opti
     false
 }
 
-/// Aset PWA & endpoint auth yang harus selalu lolos agar browser bisa memverifikasi manifest & login.
+/// Aset PWA, bundel statis SPA (`/_app/*`), & endpoint auth yang harus selalu lolos agar
+/// browser bisa memverifikasi manifest PWA dan merender halaman `/login` sebelum login.
 pub fn is_public_path(path: &str) -> bool {
     matches!(
         path,
@@ -130,6 +131,7 @@ pub fn is_public_path(path: &str) -> bool {
             | "/api/auth/logout"
             | "/api/auth/status"
     ) || path.starts_with("/icons/")
+        || path.starts_with("/_app/")
 }
 
 /// Evaluasi kebijakan autentikasi untuk satu request HTTP.

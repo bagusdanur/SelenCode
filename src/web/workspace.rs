@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct AllowedWorkspace {
     pub path: String,
+    pub name: String,
     pub label: String,
+    pub source: String,
     pub is_default: bool,
 }
 
@@ -32,26 +34,29 @@ pub fn discover_allowed_workspaces(
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    let mut push_dir = |candidate: &Path, is_default: bool| {
+    let mut push_dir = |candidate: &Path, source: &str, is_default: bool| {
         if !candidate.exists() || !candidate.is_dir() {
             return;
         }
         let canon = normalize_sandbox_path(candidate);
         if seen.insert(canon.clone()) {
+            let lbl = dir_label(&canon);
             out.push(AllowedWorkspace {
                 path: canon.to_string_lossy().to_string(),
-                label: dir_label(&canon),
+                name: lbl.clone(),
+                label: lbl,
+                source: source.to_string(),
                 is_default,
             });
         }
     };
 
-    push_dir(default_dir, true);
+    push_dir(default_dir, "sandbox", true);
 
     for raw in extra_workspaces {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            push_dir(Path::new(trimmed), false);
+            push_dir(Path::new(trimmed), "config", false);
         }
     }
 
@@ -59,7 +64,7 @@ pub fn discover_allowed_workspaces(
         for part in env_raw.split([',', ';']) {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
-                push_dir(Path::new(trimmed), false);
+                push_dir(Path::new(trimmed), "env", false);
             }
         }
     }

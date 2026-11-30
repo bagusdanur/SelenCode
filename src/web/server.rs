@@ -1,8 +1,12 @@
-//! Server HTTP/1.1 + SSE native untuk `selen web` (Tahap W3-B, v0.5.40).
+//! Server HTTP/1.1 + SSE native untuk `selen web` (Tahap W3-B + v0.5.42):
+//! Menyajikan bundel SvelteKit SPA + PWA Lunar Slate tertanam (`assets/webui-spa.bin`),
+//! autentikasi non-localhost (`SELEN_WEBUI_TOKEN`), allowlist workspace, `/api/models`,
+//! `/api/providers` (sinkron 1-ke-1 ke `config.toml`), serta streaming chat SSE in-process.
 
-use crate::config::Config;
+use crate::config::{self, Config, ProviderCfg};
+use crate::providers::openai::fetch_models_with_context;
 use crate::providers::{Block, Message, Role};
-use crate::security::{ApprovalRequest, normalize_sandbox_path};
+use crate::security::{normalize_sandbox_path, ApprovalRequest};
 use crate::store::Store;
 use crate::web::auth::{
     build_auth_status, build_login_cookie, build_logout_cookie, constant_time_eq, evaluate_auth,
@@ -21,6 +25,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,6 +42,7 @@ pub struct WebChatRequest {
     pub message: String,
     pub session_id: Option<String>,
     pub cwd: PathBuf,
+    pub provider: Option<String>,
     pub model: Option<String>,
     pub plan_mode: bool,
     pub auto_approve: bool,
@@ -70,8 +76,6 @@ pub enum WebStreamEvent {
     },
 }
 
-/// Kontrak eksekusi chat untuk `selen web` agar runner produksi (`web_runner.rs`)
-/// dan tes integrasi (`tests/v0540_selen_web_pwa.rs`) berbagi server HTTP/SSE yang sama persis.
 #[async_trait]
 pub trait WebChatExecutor: Send + Sync {
     async fn run_chat(
@@ -160,6 +164,8 @@ struct ActiveRun {
 
 struct SharedState {
     cfg: WebServerConfig,
+    app_config: Arc<Mutex<Config>>,
+    config_path: Option<PathBuf>,
     allowed_workspaces: Vec<AllowedWorkspace>,
     store: Arc<Store>,
     executor: Arc<dyn WebChatExecutor>,
@@ -190,6 +196,36 @@ pub async fn start_web_server(
     store: Arc<Store>,
     executor: Arc<dyn WebChatExecutor>,
 ) -> Result<WebServerHandle> {
+    let mut app_cfg = Config::empty();
+    if !cfg.active_provider.is_empty() {
+        app_cfg.default_provider = cfg.active_provider.clone();
+        let saved: Vec<String> = cfg.models.iter().map(|m| m.id.clone()).collect();
+        app_cfg.providers.insert(
+            cfg.active_provider.clone(),
+            ProviderCfg {
+                kind: "openai".into(),
+                base_url: None,
+                model: cfg.active_model.clone(),
+                models: saved,
+                api_key_env: String::new(),
+                api_key: None,
+                price_in: None,
+                price_out: None,
+                context_limit: None,
+                fallback: Vec::new(),
+            },
+        );
+    }
+    start_web_server_with_config(cfg, store, executor, Arc::new(Mutex::new(app_cfg)), None).await
+}
+
+pub async fn start_web_server_with_config(
+    cfg: WebServerConfig,
+    store: Arc<Store>,
+    executor: Arc<dyn WebChatExecutor>,
+    app_config: Arc<Mutex<Config>>,
+    config_path: Option<PathBuf>,
+) -> Result<WebServerHandle> {
     let listener = TcpListener::bind(cfg.bind_addr).await?;
     let addr = listener.local_addr()?;
     let allowed_workspaces = discover_allowed_workspaces(
@@ -199,6 +235,8 @@ pub async fn start_web_server(
     );
     let state = Arc::new(SharedState {
         cfg,
+        app_config,
+        config_path,
         allowed_workspaces,
         store,
         executor,
@@ -285,9 +323,14 @@ async fn handle_connection(
         | AuthDecision::AllowPublicAsset => {}
     }
 
-    // Streaming SSE endpoint
     if req.method == "POST" && req.path == "/api/chat/stream" {
         handle_chat_stream(req, stream, state).await;
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/api/models" {
+        let resp = handle_get_models(&req, &state).await;
+        let _ = resp.write_to(stream).await;
         return;
     }
 
@@ -311,6 +354,9 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .with_header("Set-Cookie", build_logout_cookie())
         }
         ("GET", "/api/status") => handle_status(req, state),
+        ("POST", "/api/models") => handle_post_models(req, state),
+        ("GET", "/api/providers") => handle_get_providers(state),
+        ("POST", "/api/providers") => handle_post_providers(req, state),
         ("GET", "/api/sessions") => handle_list_sessions(req, state),
         ("POST", "/api/sessions/new") => handle_new_session(req, state),
         ("GET", p) if p.starts_with("/api/sessions/") => {
@@ -329,51 +375,578 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .trim_end_matches("/cancel");
             handle_cancel(run_id, state)
         }
-        ("GET", "/login") => serve_static_or_fallback(
-            state.cfg.ui_dir.as_deref(),
-            "login.html",
-            "text/html; charset=utf-8",
-            "no-cache",
-            ui_assets::LOGIN_HTML.as_bytes(),
-        ),
-        ("GET", "/manifest.webmanifest") => serve_static_or_fallback(
-            state.cfg.ui_dir.as_deref(),
-            "manifest.webmanifest",
-            "application/manifest+json; charset=utf-8",
-            "public, max-age=3600",
-            ui_assets::MANIFEST_JSON.as_bytes(),
-        ),
-        ("GET", "/sw.js") => serve_static_or_fallback(
-            state.cfg.ui_dir.as_deref(),
-            "sw.js",
-            "text/javascript; charset=utf-8",
-            "no-cache",
-            ui_assets::SERVICE_WORKER_JS.as_bytes(),
-        ),
-        ("GET", "/favicon.svg") => serve_static_or_fallback(
-            state.cfg.ui_dir.as_deref(),
-            "favicon.svg",
-            "image/svg+xml",
-            "public, max-age=86400",
-            ui_assets::FAVICON_SVG.as_bytes(),
-        ),
-        ("GET", "/") | ("GET", "/index.html") => serve_static_or_fallback(
-            state.cfg.ui_dir.as_deref(),
-            "index.html",
-            "text/html; charset=utf-8",
-            "no-cache",
-            ui_assets::INDEX_HTML.as_bytes(),
-        ),
-        ("GET", p) if state.cfg.ui_dir.is_some() => {
-            let rel = p.trim_start_matches('/');
-            if let Some(resp) = try_serve_ui_dir_file(state.cfg.ui_dir.as_deref().unwrap(), rel) {
-                resp
-            } else {
-                HttpResponse::not_found()
-            }
-        }
+        ("GET", p) if !p.starts_with("/api/") => serve_spa_route(state.cfg.ui_dir.as_deref(), p),
         _ => HttpResponse::not_found(),
     }
+}
+
+fn serve_spa_route(ui_dir: Option<&Path>, path: &str) -> HttpResponse {
+    let clean = if path == "/" || path.is_empty() {
+        "/index.html"
+    } else {
+        path
+    };
+    let rel = clean.trim_start_matches('/');
+
+    // 1. Cek --ui-dir eksternal terlebih dahulu bila disediakan
+    if let Some(dir) = ui_dir {
+        if let Some(resp) = try_serve_ui_dir_file(dir, rel) {
+            return resp;
+        }
+    }
+
+    // 2. Cari berkas persis di bundel SvelteKit SPA tertanam (`assets/webui-spa.bin`)
+    if let Some(bytes) = ui_assets::lookup_embedded(clean) {
+        let (ctype, cache) = guess_mime_and_cache(clean);
+        return HttpResponse::ok_bytes(ctype, bytes.to_vec(), cache);
+    }
+
+    // 3. Fallback SPA (`/login`, route klien tanpa ekstensi file) -> sajikan `/index.html`
+    let has_ext = rel
+        .rsplit('/')
+        .next()
+        .map(|seg| seg.contains('.'))
+        .unwrap_or(false);
+    if !has_ext {
+        if let Some(dir) = ui_dir {
+            if let Some(resp) = try_serve_ui_dir_file(dir, "index.html") {
+                return resp;
+            }
+        }
+        if let Some(index_bytes) = ui_assets::lookup_embedded("/index.html") {
+            return HttpResponse::ok_bytes(
+                "text/html; charset=utf-8",
+                index_bytes.to_vec(),
+                "no-cache",
+            );
+        }
+        return HttpResponse::ok_html(ui_assets::FALLBACK_INDEX_HTML);
+    }
+
+    HttpResponse::not_found()
+}
+
+fn provider_has_api_key(pcfg: &ProviderCfg) -> bool {
+    if pcfg
+        .api_key
+        .as_deref()
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let env_name = pcfg.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(v) = std::env::var(env_name) {
+            if !v.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_provider_api_key(pcfg: &ProviderCfg) -> Option<String> {
+    if let Some(k) = pcfg.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(k.to_string());
+    }
+    let env_name = pcfg.api_key_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(v) = std::env::var(env_name) {
+            if !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn provider_summary_json(name: &str, pcfg: &ProviderCfg) -> Value {
+    let mut saved = pcfg.models.clone();
+    if !pcfg.model.trim().is_empty()
+        && pcfg.model != "(belum diatur)"
+        && !saved.iter().any(|m| m == &pcfg.model)
+    {
+        saved.insert(0, pcfg.model.clone());
+    }
+    json!({
+        "name": name,
+        "kind": pcfg.kind,
+        "baseUrl": pcfg.base_url.clone().unwrap_or_default(),
+        "model": pcfg.model,
+        "savedModels": saved,
+        "apiKeyEnv": pcfg.api_key_env,
+        "hasApiKey": provider_has_api_key(pcfg)
+    })
+}
+
+fn build_models_snapshot_json(
+    cfg: &Config,
+    target_provider_opt: Option<&str>,
+    catalog_models: Option<Vec<Value>>,
+    catalog_source: Option<&str>,
+    catalog_error: Option<String>,
+) -> Value {
+    let mut names: Vec<String> = cfg.providers.keys().cloned().collect();
+    names.sort();
+    let active_provider = if !cfg.default_provider.trim().is_empty()
+        && cfg.providers.contains_key(&cfg.default_provider)
+    {
+        cfg.default_provider.clone()
+    } else {
+        names.first().cloned().unwrap_or_default()
+    };
+    let active_model = cfg
+        .providers
+        .get(&active_provider)
+        .map(|p| p.model.clone())
+        .unwrap_or_default();
+    let target_provider = target_provider_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && cfg.providers.contains_key(*s))
+        .map(str::to_string)
+        .unwrap_or_else(|| active_provider.clone());
+
+    let providers: Vec<Value> = names
+        .iter()
+        .filter_map(|n| cfg.providers.get(n).map(|p| provider_summary_json(n, p)))
+        .collect();
+
+    let saved_models: Vec<Value> = cfg
+        .providers
+        .get(&target_provider)
+        .map(|pcfg| {
+            let mut list: Vec<String> = pcfg.models.clone();
+            if !pcfg.model.trim().is_empty()
+                && pcfg.model != "(belum diatur)"
+                && !list.iter().any(|m| m == &pcfg.model)
+            {
+                list.insert(0, pcfg.model.clone());
+            }
+            list.into_iter()
+                .map(|m| {
+                    let is_def = target_provider == active_provider && m == active_model;
+                    json!({
+                        "id": m,
+                        "label": short_model_label(&m),
+                        "provider": target_provider,
+                        "model": m,
+                        "isDefault": is_def
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut obj = json!({
+        "activeProvider": active_provider,
+        "activeModel": active_model,
+        "targetProvider": target_provider,
+        "providers": providers,
+        "savedModels": saved_models
+    });
+    if let Some(cat) = catalog_models {
+        obj["catalogModels"] = Value::Array(cat);
+    }
+    if let Some(src) = catalog_source {
+        obj["catalogSource"] = Value::String(src.to_string());
+    }
+    if let Some(err) = catalog_error {
+        obj["catalogError"] = Value::String(err);
+    }
+    obj
+}
+
+fn short_model_label(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    tail.strip_prefix("gemini-4-")
+        .or_else(|| tail.strip_prefix("gemini-"))
+        .unwrap_or(tail)
+        .to_string()
+}
+
+fn persist_app_config(state: &SharedState, cfg: &Config) -> Result<()> {
+    if let Some(path) = &state.config_path {
+        config::save_to(cfg, path)?;
+    }
+    Ok(())
+}
+
+async fn handle_get_models(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let target_prov = req
+        .query
+        .get("provider")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let include_catalog = matches!(
+        req.query.get("catalog").map(|s| s.as_str()),
+        Some("1" | "true")
+    );
+
+    let cfg_snap = state
+        .app_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Config::empty());
+
+    if !include_catalog {
+        return HttpResponse::ok_json(&build_models_snapshot_json(
+            &cfg_snap,
+            target_prov.as_deref(),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let eff_prov = target_prov
+        .clone()
+        .filter(|p| cfg_snap.providers.contains_key(p))
+        .unwrap_or_else(|| cfg_snap.default_provider.clone());
+    let mut catalog: Vec<Value> = Vec::new();
+    let mut source = "fallback";
+    let mut err_msg: Option<String> = None;
+
+    if let Some(pcfg) = cfg_snap.providers.get(&eff_prov) {
+        if pcfg.kind == "openai" {
+            if let (Some(base_url), Some(key)) =
+                (pcfg.base_url.as_deref(), resolve_provider_api_key(pcfg))
+            {
+                match fetch_models_with_context(base_url, &key).await {
+                    Ok(remote) if !remote.is_empty() => {
+                        source = "live";
+                        catalog = remote
+                            .into_iter()
+                            .map(|(id, _)| {
+                                json!({
+                                    "id": id,
+                                    "label": short_model_label(&id),
+                                    "provider": eff_prov,
+                                    "model": id,
+                                    "isDefault": id == pcfg.model
+                                })
+                            })
+                            .collect();
+                    }
+                    Ok(_) => {
+                        err_msg = Some("Endpoint /models mengembalikan daftar kosong.".into());
+                    }
+                    Err(e) => {
+                        err_msg = Some(format!("Gagal memuat katalog /models: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    if catalog.is_empty() {
+        for m in &state.cfg.models {
+            catalog.push(json!({
+                "id": m.id,
+                "label": short_model_label(&m.id),
+                "provider": eff_prov,
+                "model": m.id,
+                "isDefault": m.id == state.cfg.active_model
+            }));
+        }
+    }
+
+    HttpResponse::ok_json(&build_models_snapshot_json(
+        &cfg_snap,
+        Some(&eff_prov),
+        Some(catalog),
+        Some(source),
+        err_msg,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ModelsPostBody {
+    action: String,
+    #[serde(default)]
+    provider: Option<String>,
+    model: String,
+}
+
+fn handle_post_models(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let body: ModelsPostBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Payload JSON tidak valid"}),
+            );
+        }
+    };
+    let model = body.model.trim().to_string();
+    if model.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Model ID wajib diisi"}),
+        );
+    }
+
+    let mut cfg = match state.app_config.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return HttpResponse::json_status(
+                500,
+                "Internal Server Error",
+                &json!({"error": "Config lock gagal"}),
+            );
+        }
+    };
+    let target_prov = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.default_provider.clone());
+    let Some(pcfg) = cfg.providers.get_mut(&target_prov) else {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": format!("Provider '{target_prov}' tidak ditemukan")}),
+        );
+    };
+
+    match body.action.trim() {
+        "select" => {
+            pcfg.model = model.clone();
+            if !pcfg.models.iter().any(|m| m == &model) {
+                pcfg.models.push(model);
+            }
+            cfg.default_provider = target_prov.clone();
+        }
+        "save" => {
+            if !pcfg.models.iter().any(|m| m == &model) {
+                pcfg.models.push(model);
+            }
+        }
+        "remove" => {
+            pcfg.models.retain(|m| m != &model);
+        }
+        _ => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Action tidak valid (gunakan select, save, atau remove)"}),
+            );
+        }
+    }
+
+    if let Err(e) = persist_app_config(state, &cfg) {
+        return HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal menyimpan config: {e}")}),
+        );
+    }
+
+    HttpResponse::ok_json(&build_models_snapshot_json(
+        &cfg,
+        Some(&target_prov),
+        None,
+        None,
+        None,
+    ))
+}
+
+fn handle_get_providers(state: &SharedState) -> HttpResponse {
+    let cfg = state
+        .app_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Config::empty());
+    let snap = build_models_snapshot_json(&cfg, None, None, None, None);
+    HttpResponse::ok_json(&json!({
+        "activeProvider": snap["activeProvider"],
+        "activeModel": snap["activeModel"],
+        "providers": snap["providers"]
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvidersPostBody {
+    action: String,
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    set_active: bool,
+}
+
+fn handle_post_providers(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let body: ProvidersPostBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Payload JSON tidak valid"}),
+            );
+        }
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Nama provider tidak valid (hanya huruf/angka/-/_)."}),
+        );
+    }
+
+    let mut cfg = match state.app_config.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return HttpResponse::json_status(
+                500,
+                "Internal Server Error",
+                &json!({"error": "Config lock gagal"}),
+            );
+        }
+    };
+
+    match body.action.trim() {
+        "select" => {
+            if !cfg.providers.contains_key(&name) {
+                return HttpResponse::json_status(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("Provider '{name}' tidak ditemukan")}),
+                );
+            }
+            cfg.default_provider = name.clone();
+        }
+        "upsert" => {
+            let kind = body
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| matches!(*k, "openai" | "anthropic" | "gemini"))
+                .unwrap_or("openai")
+                .to_string();
+            let base_url = body
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let existing = cfg.providers.get(&name).cloned();
+            let model = body
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|e| e.model.clone()))
+                .unwrap_or_default();
+            let api_key_env = body
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|e| e.api_key_env.clone()))
+                .unwrap_or_default();
+            let api_key = if body.clear_api_key {
+                None
+            } else if let Some(k) = body
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(k.to_string())
+            } else {
+                existing.as_ref().and_then(|e| e.api_key.clone())
+            };
+            let mut models = existing
+                .as_ref()
+                .map(|e| e.models.clone())
+                .unwrap_or_default();
+            if !model.is_empty() && !models.iter().any(|m| m == &model) {
+                models.insert(0, model.clone());
+            }
+            cfg.providers.insert(
+                name.clone(),
+                ProviderCfg {
+                    kind,
+                    base_url,
+                    model,
+                    models,
+                    api_key_env,
+                    api_key,
+                    price_in: existing.as_ref().and_then(|e| e.price_in),
+                    price_out: existing.as_ref().and_then(|e| e.price_out),
+                    context_limit: existing.as_ref().and_then(|e| e.context_limit),
+                    fallback: existing.map(|e| e.fallback).unwrap_or_default(),
+                },
+            );
+            if body.set_active || cfg.default_provider.trim().is_empty() {
+                cfg.default_provider = name.clone();
+            }
+        }
+        "delete" => {
+            if cfg.providers.len() <= 1 {
+                return HttpResponse::json_status(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Minimal 1 provider harus dipertahankan."}),
+                );
+            }
+            cfg.providers.remove(&name);
+            if cfg.default_provider == name {
+                if let Some(first) = cfg.providers.keys().next().cloned() {
+                    cfg.default_provider = first;
+                }
+            }
+        }
+        _ => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Action tidak valid (gunakan select, upsert, atau delete)"}),
+            );
+        }
+    }
+
+    if let Err(e) = persist_app_config(state, &cfg) {
+        return HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal menyimpan provider: {e}")}),
+        );
+    }
+
+    let target = if cfg.providers.contains_key(&name) {
+        name
+    } else {
+        cfg.default_provider.clone()
+    };
+    HttpResponse::ok_json(&build_models_snapshot_json(
+        &cfg,
+        Some(&target),
+        None,
+        None,
+        None,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -439,15 +1012,65 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         .filter(|(s, _, _)| s.cwd == default_ws)
         .count();
 
+    let app_cfg = state
+        .app_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Config::empty());
+    let snap = build_models_snapshot_json(&app_cfg, None, None, None, None);
+    let active_provider = snap["activeProvider"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(state.cfg.active_provider.as_str())
+        .to_string();
+    let active_model = snap["activeModel"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(state.cfg.active_model.as_str())
+        .to_string();
+    let key_configured = app_cfg
+        .providers
+        .get(&active_provider)
+        .map(provider_has_api_key)
+        .unwrap_or(state.cfg.key_configured)
+        || state.cfg.key_configured;
+    let models_json = if snap["savedModels"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+    {
+        snap["savedModels"].clone()
+    } else {
+        json!(state
+            .cfg
+            .models
+            .iter()
+            .map(|m| json!({
+                "id": m.id,
+                "label": short_model_label(&m.id),
+                "provider": active_provider,
+                "model": m.id,
+                "isDefault": m.id == active_model
+            }))
+            .collect::<Vec<_>>())
+    };
+
     HttpResponse::ok_json(&json!({
         "connected": true,
         "mode": "native-rust-selen-web",
+        "binaryPath": std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "selen".into()),
+        "binaryExists": true,
         "version": env!("CARGO_PKG_VERSION"),
         "sandboxDir": default_ws,
-        "activeProvider": state.cfg.active_provider,
-        "activeModel": state.cfg.active_model,
-        "keyConfigured": state.cfg.key_configured,
-        "models": state.cfg.models,
+        "dbPath": "selen.db",
+        "dbAvailable": true,
+        "activeProvider": active_provider,
+        "activeModel": active_model,
+        "providers": snap["providers"],
+        "keyConfigured": key_configured,
+        "keyHint": if key_configured { "configured" } else { "" },
+        "serverTime": chrono::Utc::now().to_rfc3339(),
+        "models": models_json,
         "allowedWorkspaces": state.allowed_workspaces,
         "auth": auth,
         "sqliteSessionCount": all_sessions.len(),
@@ -458,6 +1081,7 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "interactiveApproval": true,
             "planModeFlag": true,
             "cancelRun": true,
+            "externalExpose": true,
             "pwa": true,
             "nativeRust": true
         }
@@ -465,18 +1089,23 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
 }
 
 fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse {
-    let scope = req
+    let raw_scope = req
         .query
         .get("scope")
         .map(|s| s.as_str())
-        .unwrap_or("workspace");
-    let workspace_filter = if scope == "all" {
+        .unwrap_or("sandbox");
+    let is_all = raw_scope == "all";
+    let workspace_filter = if is_all {
         None
     } else if let Some(raw_ws) = req.query.get("workspace").filter(|s| !s.trim().is_empty()) {
         match resolve_allowed_workspace(raw_ws, &state.allowed_workspaces) {
             Ok(canon) => Some(canon.to_string_lossy().to_string()),
             Err(msg) => {
-                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                return HttpResponse::json_status(
+                    403,
+                    "Forbidden",
+                    &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+                );
             }
         }
     } else {
@@ -486,17 +1115,43 @@ fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse 
                 .to_string(),
         )
     };
+    let q = req
+        .query
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let limit: usize = req
+        .query
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
 
     let all = state
         .store
-        .list_all_sessions_with_counts(200)
+        .list_all_sessions_with_counts(500)
         .unwrap_or_default();
+    let total_count = all.len();
+    let ws_ref = workspace_filter.clone().unwrap_or_else(|| {
+        normalize_sandbox_path(&state.cfg.default_workspace)
+            .to_string_lossy()
+            .to_string()
+    });
+    let ws_count = all.iter().filter(|(s, _, _)| s.cwd == ws_ref).count();
+
     let sessions: Vec<Value> = all
         .into_iter()
         .filter(|(s, _, _)| match &workspace_filter {
             Some(ws) => s.cwd == *ws,
             None => true,
         })
+        .filter(|(s, _, _)| {
+            q.is_empty()
+                || s.title.to_ascii_lowercase().contains(&q)
+                || s.id.to_ascii_lowercase().contains(&q)
+                || s.model.to_ascii_lowercase().contains(&q)
+        })
+        .take(limit)
         .map(|(s, count, last_ts)| {
             let in_allowed = resolve_allowed_workspace(&s.cwd, &state.allowed_workspaces).is_ok();
             json!({
@@ -508,13 +1163,23 @@ fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse 
                 "createdAt": s.created_at,
                 "updatedAt": last_ts,
                 "messageCount": count,
+                "source": "sqlite",
                 "inSandbox": in_allowed,
                 "resumable": in_allowed
             })
         })
         .collect();
 
-    HttpResponse::ok_json(&json!({ "sessions": sessions }))
+    HttpResponse::ok_json(&json!({
+        "scope": if is_all { "all" } else { "sandbox" },
+        "workspace": workspace_filter,
+        "sessions": sessions,
+        "counts": {
+            "total": total_count,
+            "sandbox": ws_count,
+            "workspace": ws_count
+        }
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -535,32 +1200,58 @@ fn handle_new_session(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         Some(raw) => match resolve_allowed_workspace(raw, &state.allowed_workspaces) {
             Ok(p) => p,
             Err(msg) => {
-                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                return HttpResponse::json_status(
+                    403,
+                    "Forbidden",
+                    &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+                );
             }
         },
         None => normalize_sandbox_path(&state.cfg.default_workspace),
     };
-    let title = body
-        .title
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "(sesi baru)".to_string());
-    match state.store.create_session(
-        &cwd.to_string_lossy(),
-        &state.cfg.active_provider,
-        &state.cfg.active_model,
-        &title,
-    ) {
-        Ok(id) => HttpResponse::ok_json(&json!({
-            "id": id,
+    let now = chrono::Utc::now().to_rfc3339();
+    let app_cfg = state
+        .app_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Config::empty());
+    let prov = if !app_cfg.default_provider.is_empty() {
+        app_cfg.default_provider.clone()
+    } else {
+        state.cfg.active_provider.clone()
+    };
+    let model = app_cfg
+        .providers
+        .get(&prov)
+        .map(|p| p.model.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.cfg.active_model.clone());
+    let title = body.title.unwrap_or_default();
+    let draft_id = format!("draft-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+    HttpResponse::ok_json(&json!({
+        "ok": true,
+        "id": draft_id,
+        "cwd": cwd.to_string_lossy(),
+        "title": title,
+        "session": {
+            "id": draft_id,
+            "title": title,
+            "createdAt": now,
+            "updatedAt": now,
+            "provider": prov,
+            "model": model,
+            "planMode": false,
+            "approvalMode": "interactive",
             "cwd": cwd.to_string_lossy(),
-            "title": title
-        })),
-        Err(e) => HttpResponse::json_status(
-            500,
-            "Internal Server Error",
-            &json!({"error": e.to_string()}),
-        ),
-    }
+            "source": "draft",
+            "inSandbox": true,
+            "resumable": false,
+            "messages": [],
+            "toolEvents": [],
+            "improvements": []
+        }
+    }))
 }
 
 fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse {
@@ -568,7 +1259,7 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
         return HttpResponse::not_found();
     };
     let raw_msgs = state.store.load_messages(&info.id).unwrap_or_default();
-    let messages = project_messages_for_web(&raw_msgs);
+    let messages = project_messages_for_web(&raw_msgs, &info.created_at);
     let mut improvements: Vec<Value> = Vec::new();
     if let Ok(rows) = state.store.list_session_improvements(&info.id) {
         for (idx, (rid, report, ts)) in rows.into_iter().enumerate() {
@@ -595,15 +1286,19 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
             "provider": info.provider,
             "model": info.model,
             "createdAt": info.created_at,
+            "updatedAt": info.created_at,
+            "messageCount": messages.len(),
+            "source": "sqlite",
             "inSandbox": in_allowed,
             "resumable": in_allowed,
             "messages": messages,
+            "toolEvents": [],
             "improvements": improvements
         }
     }))
 }
 
-fn project_messages_for_web(raw: &[Message]) -> Vec<Value> {
+fn project_messages_for_web(raw: &[Message], fallback_ts: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for (idx, m) in raw.iter().enumerate() {
         let role = match m.role {
@@ -626,7 +1321,8 @@ fn project_messages_for_web(raw: &[Message]) -> Vec<Value> {
         out.push(json!({
             "id": format!("m-{idx}"),
             "role": role,
-            "content": text
+            "content": text,
+            "timestamp": fallback_ts
         }));
     }
     out
@@ -635,11 +1331,16 @@ fn project_messages_for_web(raw: &[Message]) -> Vec<Value> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatStreamBody {
-    message: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -666,7 +1367,13 @@ async fn handle_chat_stream(
             return;
         }
     };
-    if body.message.trim().is_empty() {
+    let text = body
+        .message
+        .or(body.prompt)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if text.is_empty() {
         let _ = HttpResponse::json_status(
             400,
             "Bad Request",
@@ -680,9 +1387,13 @@ async fn handle_chat_stream(
         Some(raw) => match resolve_allowed_workspace(raw, &state.allowed_workspaces) {
             Ok(p) => p,
             Err(msg) => {
-                let _ = HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}))
-                    .write_to(stream)
-                    .await;
+                let _ = HttpResponse::json_status(
+                    403,
+                    "Forbidden",
+                    &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+                )
+                .write_to(stream)
+                .await;
                 return;
             }
         },
@@ -690,21 +1401,33 @@ async fn handle_chat_stream(
     };
 
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
-    let auto_approve = body
+    let approval_mode_str = if body
         .approval_mode
         .as_deref()
         .map(|m| m.eq_ignore_ascii_case("auto"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+    {
+        "auto"
+    } else {
+        "interactive"
+    };
+    let auto_approve = approval_mode_str == "auto";
+    let started = Instant::now();
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<WebStreamEvent>(128);
     let (app_tx, mut app_rx) = mpsc::channel::<ApprovalRequest>(16);
 
+    let clean_sid = body
+        .session_id
+        .filter(|s| !s.trim().is_empty() && !s.starts_with("draft-"));
+
     let chat_req = WebChatRequest {
         run_id: run_id.clone(),
-        message: body.message,
-        session_id: body.session_id,
-        cwd,
-        model: body.model,
+        message: text.clone(),
+        session_id: clean_sid.clone(),
+        cwd: cwd.clone(),
+        provider: body.provider.clone(),
+        model: body.model.clone(),
         plan_mode: body.plan_mode,
         auto_approve,
     };
@@ -735,28 +1458,93 @@ async fn handle_chat_stream(
 
     let mut ev_closed = false;
     let mut app_closed = false;
+    let mut tool_events_acc: Vec<Value> = Vec::new();
+    let mut improvements_acc: Vec<Value> = Vec::new();
+    let mut seq = 0usize;
+
     while !(ev_closed && app_closed) {
         tokio::select! {
             ev = ev_rx.recv(), if !ev_closed => {
                 match ev {
                     Some(WebStreamEvent::Start { run_id: rid, session_id }) => {
-                        if sse.send_json(&json!({"type":"start","runId":rid,"sessionId":session_id})).await.is_err() { break; }
+                        let payload = json!({
+                            "type": "run_start",
+                            "runId": rid,
+                            "sessionId": session_id,
+                            "commandPreview": "selen web (native)",
+                            "cwd": cwd.to_string_lossy(),
+                            "approvalMode": approval_mode_str,
+                            "resumedSessionId": clean_sid,
+                            "source": "selen"
+                        });
+                        if sse.send_event("run_start", &payload).await.is_err() { break; }
                     }
                     Some(WebStreamEvent::Delta { text }) => {
-                        if sse.send_json(&json!({"type":"delta","runId":run_id,"text":text})).await.is_err() { break; }
+                        let payload = json!({"type":"delta","runId":run_id,"text":text});
+                        if sse.send_event("delta", &payload).await.is_err() { break; }
                     }
                     Some(WebStreamEvent::ToolEvent { name, status, summary }) => {
-                        if sse.send_json(&json!({"type":"tool_event","runId":run_id,"event":{"name":name,"status":status,"summary":summary}})).await.is_err() { break; }
+                        seq += 1;
+                        let norm_status = match status.as_str() {
+                            "running" => "running",
+                            "error" => "error",
+                            _ => "ok",
+                        };
+                        let ev_obj = json!({
+                            "id": format!("te-{seq}"),
+                            "timestamp": chrono::Utc::now().to_rfc3339(),
+                            "kind": "tool",
+                            "name": name,
+                            "summary": summary,
+                            "status": norm_status
+                        });
+                        tool_events_acc.push(ev_obj.clone());
+                        let payload = json!({"type":"tool_event","runId":run_id,"event":ev_obj});
+                        if sse.send_event("tool_event", &payload).await.is_err() { break; }
                     }
                     Some(WebStreamEvent::Improvement { id, text, raw_line }) => {
-                        if sse.send_json(&json!({"type":"improvement","runId":run_id,"item":{"id":id,"text":text,"rawLine":raw_line}})).await.is_err() { break; }
+                        let item = json!({
+                            "id": id,
+                            "timestamp": chrono::Utc::now().to_rfc3339(),
+                            "text": text,
+                            "rawLine": raw_line
+                        });
+                        improvements_acc.push(item.clone());
+                        let payload = json!({"type":"improvement","runId":run_id,"item":item});
+                        if sse.send_event("improvement", &payload).await.is_err() { break; }
                     }
                     Some(WebStreamEvent::Done { session_id, final_text }) => {
-                        let _ = sse.send_json(&json!({"type":"done","runId":run_id,"sessionId":session_id,"text":final_text})).await;
+                        let dur = started.elapsed().as_millis() as u64;
+                        let asst_msg = json!({
+                            "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
+                            "role": "assistant",
+                            "content": final_text,
+                            "timestamp": chrono::Utc::now().to_rfc3339(),
+                            "model": body.model.clone().unwrap_or_else(|| state.cfg.active_model.clone()),
+                            "provider": body.provider.clone().unwrap_or_else(|| state.cfg.active_provider.clone()),
+                            "planMode": body.plan_mode,
+                            "status": "ok",
+                            "durationMs": dur,
+                            "exitCode": 0,
+                            "toolEvents": tool_events_acc,
+                            "improvements": improvements_acc
+                        });
+                        let payload = json!({
+                            "type": "done",
+                            "runId": run_id,
+                            "sessionId": session_id,
+                            "dbSessionId": session_id,
+                            "text": final_text,
+                            "assistantMessage": asst_msg,
+                            "exitCode": 0,
+                            "durationMs": dur
+                        });
+                        let _ = sse.send_event("done", &payload).await;
                         break;
                     }
                     Some(WebStreamEvent::Error { message }) => {
-                        let _ = sse.send_json(&json!({"type":"error","runId":run_id,"message":message})).await;
+                        let payload = json!({"type":"error","runId":run_id,"message":message});
+                        let _ = sse.send_event("error", &payload).await;
                         break;
                     }
                     None => {
@@ -775,11 +1563,24 @@ async fn handle_chat_stream(
                                 ar.approvals.insert(aid.clone(), req.reply);
                             }
                         }
-                        if sse.send_json(&json!({
+                        let payload = json!({
                             "type": "approval_required",
                             "runId": run_id,
-                            "approval": { "id": aid, "title": title, "detail": detail }
-                        })).await.is_err() {
+                            "approval": {
+                                "id": aid,
+                                "runId": run_id,
+                                "title": title,
+                                "toolName": title,
+                                "command": detail,
+                                "description": detail,
+                                "promptText": detail,
+                                "detail": detail,
+                                "risk": "medium",
+                                "createdAt": chrono::Utc::now().to_rfc3339(),
+                                "source": "selen"
+                            }
+                        });
+                        if sse.send_event("approval_required", &payload).await.is_err() {
                             break;
                         }
                     }
@@ -856,21 +1657,6 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
     }
 }
 
-fn serve_static_or_fallback(
-    ui_dir: Option<&Path>,
-    rel_name: &str,
-    content_type: &str,
-    cache_control: &str,
-    fallback: &[u8],
-) -> HttpResponse {
-    if let Some(dir) = ui_dir {
-        if let Some(resp) = try_serve_ui_dir_file(dir, rel_name) {
-            return resp;
-        }
-    }
-    HttpResponse::ok_bytes(content_type, fallback.to_vec(), cache_control)
-}
-
 fn try_serve_ui_dir_file(ui_dir: &Path, rel: &str) -> Option<HttpResponse> {
     if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
         return None;
@@ -891,23 +1677,34 @@ fn try_serve_ui_dir_file(ui_dir: &Path, rel: &str) -> Option<HttpResponse> {
 
 fn guess_mime_and_cache(path: &str) -> (&'static str, &'static str) {
     let low = path.to_ascii_lowercase();
+    let is_immutable = low.contains("/_app/immutable/");
+    let static_cache = if is_immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
     if low.ends_with(".html") {
         ("text/html; charset=utf-8", "no-cache")
     } else if low.ends_with(".js") || low.ends_with(".mjs") {
-        ("text/javascript; charset=utf-8", "public, max-age=3600")
+        if low.ends_with("/sw.js") || low == "sw.js" {
+            ("text/javascript; charset=utf-8", "no-cache")
+        } else {
+            ("text/javascript; charset=utf-8", static_cache)
+        }
     } else if low.ends_with(".css") {
-        ("text/css; charset=utf-8", "public, max-age=3600")
+        ("text/css; charset=utf-8", static_cache)
     } else if low.ends_with(".webmanifest") {
-        (
-            "application/manifest+json; charset=utf-8",
-            "public, max-age=3600",
-        )
+        ("application/manifest+json; charset=utf-8", "public, max-age=3600")
     } else if low.ends_with(".json") {
         ("application/json; charset=utf-8", "no-cache")
     } else if low.ends_with(".svg") {
         ("image/svg+xml", "public, max-age=86400")
     } else if low.ends_with(".png") {
         ("image/png", "public, max-age=86400")
+    } else if low.ends_with(".woff2") {
+        ("font/woff2", static_cache)
+    } else if low.ends_with(".woff") {
+        ("font/woff", static_cache)
     } else if low.ends_with(".ico") {
         ("image/x-icon", "public, max-age=86400")
     } else {
