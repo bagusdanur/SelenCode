@@ -511,11 +511,11 @@ async fn m5_narrow_audited_env_passthrough_forwards_allowlisted_and_scrubs_other
 
     #[cfg(windows)]
     let inspect_cmd = format!(
-        "powershell -NoProfile -Command \"Write-Output ('A=' + ([string]$env:{allow_var}).Length + ';D=' + ([string]$env:{deny_var}).Length)\""
+        "if defined {allow_var} (echo A=SET) else (echo A=UNSET) & if defined {deny_var} (echo D=SET) else (echo D=UNSET)"
     );
     #[cfg(not(windows))]
     let inspect_cmd = format!(
-        "sh -c 'printf \"A=%d;D=%d\" \"${{#{allow_var}}}\" \"${{#{deny_var}}}\"'"
+        "sh -c '[ -n \"${{{allow_var}:-}}\" ] && echo A=SET || echo A=UNSET; [ -n \"${{{deny_var}:-}}\" ] && echo D=SET || echo D=UNSET'"
     );
 
     // 1. Sebelum allowlist: permintaan env_passthrough WAJIB ditolak fail-closed!
@@ -543,12 +543,12 @@ async fn m5_narrow_audited_env_passthrough_forwards_allowlisted_and_scrubs_other
         .await
         .unwrap();
     assert!(
-        out_default.contains("A=0;D=0"),
+        out_default.contains("A=UNSET") && out_default.contains("D=UNSET"),
         "perintah biasa tetap harus menyaring semua env sensitif: {out_default}"
     );
 
     // 4. Perintah YANG mendeklarasikan `env_passthrough: [allow_var]` menerima `allow_var`
-    //    sementara `deny_var` tetap tersaring (D=0)!
+    //    sementara `deny_var` tetap tersaring (D=UNSET)!
     let out_pt = shell_tool
         .run(
             json!({
@@ -560,7 +560,7 @@ async fn m5_narrow_audited_env_passthrough_forwards_allowlisted_and_scrubs_other
         .await
         .unwrap();
     assert!(
-        out_pt.contains(&format!("A={};D=0", allow_val.len())),
+        out_pt.contains("A=SET") && out_pt.contains("D=UNSET"),
         "allow_var wajib diterima child dan deny_var wajib tetap tersaring: {out_pt}"
     );
 

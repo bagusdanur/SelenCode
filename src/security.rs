@@ -102,6 +102,37 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
     resolve_in_workspaces(cwd, &[], path)
 }
 
+#[cfg(windows)]
+fn canonicalize_non_symlink_prefix(lex: &Path) -> PathBuf {
+    let mut probe = lex.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return lex.to_path_buf();
+                }
+                if let Ok(real) = probe.canonicalize() {
+                    let mut out = normalize(&strip_windows_verbatim(&real));
+                    for seg in tail.into_iter().rev() {
+                        out.push(seg);
+                    }
+                    return normalize(&out);
+                }
+                return lex.to_path_buf();
+            }
+            Err(_) => {
+                if let Some(name) = probe.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                if !probe.pop() {
+                    return lex.to_path_buf();
+                }
+            }
+        }
+    }
+}
+
 /// Selesaikan path terhadap `cwd` ATAU daftar workspace tambahan yang dideklarasikan eksplisit
 /// (v0.5.37 — Masalah 4, pola DeepSeek Harness `2026-06-17-filesystem-capability-seam.md`:
 /// memisahkan `cwd` dasar dari daftar root containment yang sah).
@@ -140,7 +171,15 @@ pub fn resolve_in_workspaces(
 
     let clean_req = strip_windows_verbatim(path);
     let joined = if clean_req.is_absolute() {
-        normalize(&clean_req)
+        let lex = normalize(&clean_req);
+        #[cfg(windows)]
+        {
+            canonicalize_non_symlink_prefix(&lex)
+        }
+        #[cfg(not(windows))]
+        {
+            lex
+        }
     } else {
         normalize(&cwd_abs.join(&clean_req))
     };
