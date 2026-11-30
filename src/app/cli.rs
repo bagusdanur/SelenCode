@@ -42,9 +42,9 @@ pub enum Commands {
         /// Alamat bind server (default: 127.0.0.1)
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// Port server Web UI (default: 4320)
-        #[arg(long, default_value_t = 4320)]
-        port: u16,
+        /// Port server Web UI (opsional; default 4320 dengan fallback otomatis ke 4321..4330 bila bentrok)
+        #[arg(long)]
+        port: Option<u16>,
         /// Token akses non-localhost (opsional; default membaca env SELEN_WEBUI_TOKEN)
         #[arg(long)]
         token: Option<String>,
@@ -54,6 +54,9 @@ pub enum Commands {
         /// Direktori workspace default (opsional; default folder kerja saat ini)
         #[arg(long)]
         workspace: Option<String>,
+        /// Jangan buka browser secara otomatis saat server Web UI mulai
+        #[arg(long = "no-open")]
+        no_open: bool,
     },
     /// Jalankan Agent Benchmark Engine untuk mengukur & membandingkan kualitas model
     Bench {

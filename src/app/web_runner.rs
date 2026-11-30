@@ -17,11 +17,16 @@ use selencode::providers::{Message, Role};
 use selencode::security::{ApprovalRequest, Approver};
 use selencode::store::Store;
 use selencode::tools::{default_registry_with_shell, Ctx};
+use selencode::web::launcher::{
+    build_display_urls, candidate_ports, detect_lan_ipv4, format_startup_banner, try_open_browser,
+    LaunchEnvironment, DEFAULT_WEB_PORT, FALLBACK_PORT_SPAN,
+};
 use selencode::web::server::{
     start_web_server_with_config, WebChatExecutor, WebChatRequest, WebModelOption, WebServerConfig,
     WebStreamEvent,
 };
-use std::net::SocketAddr;
+use std::io::{self, BufRead, IsTerminal};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -264,10 +269,11 @@ impl WebChatExecutor for NativeWebExecutor {
 
 pub(crate) async fn run_web_server_cli(
     host: String,
-    port: u16,
+    port: Option<u16>,
     token: Option<String>,
     ui_dir: Option<String>,
     workspace: Option<String>,
+    no_open: bool,
 ) -> Result<()> {
     let (cfg, _) = config::load_or_empty()?;
     let config_path = config::global_config_path();
@@ -279,12 +285,21 @@ pub(crate) async fn run_web_server_cli(
     let effective_token = token
         .filter(|t| !t.trim().is_empty())
         .or_else(|| std::env::var("SELEN_WEBUI_TOKEN").ok().filter(|t| !t.trim().is_empty()));
-    let bind_addr: SocketAddr = format!("{host}:{port}")
+    let host_trimmed = host.trim();
+    let host_norm = if host_trimmed.eq_ignore_ascii_case("localhost") || host_trimmed.is_empty() {
+        "127.0.0.1"
+    } else {
+        host_trimmed
+    };
+    let bind_ip: IpAddr = host_norm
         .parse()
-        .map_err(|e| anyhow!("alamat bind tidak valid '{host}:{port}': {e}"))?;
+        .map_err(|e| anyhow!("alamat host tidak valid '{host}': {e}"))?;
+    let ports = candidate_ports(port);
+    let explicit_port = port.is_some();
+    let initial_port = ports.first().copied().unwrap_or(DEFAULT_WEB_PORT);
 
     let mut web_cfg = WebServerConfig::from_config(
-        bind_addr,
+        SocketAddr::new(bind_ip, initial_port),
         default_ws.clone(),
         &cfg,
         effective_token,
@@ -321,29 +336,144 @@ pub(crate) async fn run_web_server_cli(
         }
     }
 
+    let has_token = web_cfg.auth_token.is_some();
     let shared_cfg = Arc::new(Mutex::new(cfg));
     let exec = Arc::new(NativeWebExecutor {
         cfg: Arc::clone(&shared_cfg),
         store: Arc::clone(&store),
     });
-    let auth_state = if web_cfg.auth_token.is_some() {
-        "token aktif (wajib login non-localhost)"
-    } else {
-        "tanpa token (akses non-localhost diblokir 403)"
+
+    let mut handle_opt = None;
+    let mut last_err = None;
+    for candidate in &ports {
+        let mut attempt_cfg = web_cfg.clone();
+        attempt_cfg.bind_addr = SocketAddr::new(bind_ip, *candidate);
+        match start_web_server_with_config(
+            attempt_cfg,
+            Arc::clone(&store),
+            Arc::clone(&exec) as Arc<dyn WebChatExecutor>,
+            Arc::clone(&shared_cfg),
+            config_path.clone(),
+        )
+        .await
+        {
+            Ok(h) => {
+                handle_opt = Some(h);
+                break;
+            }
+            Err(e) => {
+                let is_in_use = e
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::AddrInUse);
+                if !explicit_port && is_in_use {
+                    last_err = Some(e);
+                    continue;
+                }
+                if explicit_port && is_in_use {
+                    return Err(anyhow!(
+                        "Port {candidate} sedang dipakai proses lain. Gunakan --port <lain> atau jalankan `selen web` tanpa --port untuk pemilihan otomatis."
+                    ));
+                }
+                return Err(e);
+            }
+        }
+    }
+    let handle = match handle_opt {
+        Some(h) => h,
+        None => {
+            let detail = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "semua port kandidat sedang dipakai".to_string());
+            return Err(anyhow!(
+                "Gagal membuka port Web UI ({}..={}): {detail}",
+                DEFAULT_WEB_PORT,
+                DEFAULT_WEB_PORT + FALLBACK_PORT_SPAN
+            ));
+        }
     };
-    let handle =
-        start_web_server_with_config(web_cfg, store, exec, shared_cfg, config_path).await?;
-    println!(
-        "Selen Web UI native (v{}, {} aset SPA tertanam) berjalan di http://{}",
+
+    let lan_ip = if bind_ip.is_unspecified() {
+        detect_lan_ipv4()
+    } else {
+        None
+    };
+    let urls = build_display_urls(handle.addr, lan_ip);
+    let fallback_from =
+        (!explicit_port && handle.addr.port() != DEFAULT_WEB_PORT).then_some(DEFAULT_WEB_PORT);
+    let banner = format_startup_banner(
         env!("CARGO_PKG_VERSION"),
         selencode::web::ui_assets::embedded_file_count(),
-        handle.addr
+        &urls,
+        &default_ws,
+        has_token,
+        bind_ip.is_unspecified(),
+        fallback_from,
     );
-    println!("Workspace default: {}", default_ws.display());
-    println!("Keamanan: {auth_state}");
-    println!("Tekan Ctrl+C untuk berhenti.");
+    println!("{banner}");
 
-    tokio::signal::ctrl_c().await?;
+    let launch_env = LaunchEnvironment::detect();
+    if no_open {
+        println!(
+            "Auto-open dimatikan (--no-open). Buka di browser: {}",
+            urls.local_url
+        );
+    } else {
+        match try_open_browser(&urls.local_url, &launch_env) {
+            Some(prog) => {
+                println!("Membuka browser otomatis ({prog}) -> {}", urls.local_url);
+            }
+            None => {
+                println!("Buka di browser: {}", urls.local_url);
+            }
+        }
+    }
+
+    let mut quit_rx = if io::stdin().is_terminal() {
+        println!(
+            "Perintah cepat: ketik [o] + Enter untuk buka browser lagi, [q] + Enter atau Ctrl+C untuk berhenti."
+        );
+        let (tx, rx) = mpsc::channel::<()>(1);
+        let open_url = urls.local_url.clone();
+        let open_env = launch_env;
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(raw) = line else {
+                    let _ = tx.blocking_send(());
+                    break;
+                };
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "o" | "open" => match try_open_browser(&open_url, &open_env) {
+                        Some(prog) => println!("Membuka browser ({prog}) -> {open_url}"),
+                        None => {
+                            println!("Tidak ada browser GUI terdeteksi. Buka manual: {open_url}")
+                        }
+                    },
+                    "q" | "quit" | "exit" => {
+                        let _ = tx.blocking_send(());
+                        break;
+                    }
+                    "" => {}
+                    _ => println!("Perintah dikenal: [o] buka browser, [q] berhenti."),
+                }
+            }
+        });
+        Some(rx)
+    } else {
+        println!("Tekan Ctrl+C untuk berhenti.");
+        None
+    };
+
+    if let Some(rx) = quit_rx.as_mut() {
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = rx.recv() => {}
+        }
+    } else {
+        tokio::signal::ctrl_c().await?;
+    }
     println!("\nMenghentikan Selen Web UI...");
     handle.shutdown().await;
     Ok(())
