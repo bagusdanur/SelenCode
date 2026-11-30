@@ -511,7 +511,7 @@ async fn m5_narrow_audited_env_passthrough_forwards_allowlisted_and_scrubs_other
 
     #[cfg(windows)]
     let inspect_cmd = format!(
-        "powershell -NoProfile -Command \"Write-Output ('A=' + $env:{allow_var}.Length + ';D=' + $env:{deny_var}.Length)\""
+        "powershell -NoProfile -Command \"Write-Output ('A=' + ([string]$env:{allow_var}).Length + ';D=' + ([string]$env:{deny_var}).Length)\""
     );
     #[cfg(not(windows))]
     let inspect_cmd = format!(
@@ -957,9 +957,16 @@ async fn m9_env_facts_remembers_not_git_repo_short_circuits_and_survives_resume(
     let reg = Registry::new().register(Arc::new(NonGitShell(shell_execs.clone())));
     let ctx = Ctx::new(dir.clone(), true).with_store(store.clone(), sid.clone());
     let mut msgs = Vec::new();
-    let _ = run_turn_counted(prov, &reg, &ctx, &mut msgs, "Cek status repo", 5)
-        .await
-        .unwrap();
+    let _ = run_turn_counted(
+        prov,
+        &reg,
+        &ctx,
+        &mut msgs,
+        "Periksa kondisi repositori dan jalankan pemeriksaan berkas",
+        5,
+    )
+    .await
+    .unwrap();
 
     // `run_shell` hanya dijalankan 1× (`git status`), percobaan ke-2 (`git diff`) di-short-circuit!
     assert_eq!(shell_execs.load(Ordering::SeqCst), 1);
