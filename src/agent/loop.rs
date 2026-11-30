@@ -1259,9 +1259,12 @@ async fn run_turn_inner(
     };
 
     // Klasifikasi disiplin melapor-dulu (Masalah 3b) & pemecahan bertahap wajib (Masalah 2).
+    // `large_multistage_turn` hanya aktif bila registry memiliki `update_plan` (agent induk, bukan subagent/worker).
     let status_only_turn = mode == TurnMode::Execute && is_status_only_query(user_prompt);
-    let large_multistage_turn =
-        mode == TurnMode::Execute && !status_only_turn && is_large_multistage_task(user_prompt);
+    let large_multistage_turn = mode == TurnMode::Execute
+        && !status_only_turn
+        && registry.get("update_plan").is_some()
+        && is_large_multistage_task(user_prompt);
 
     // Progressive Disclosure (tiered toolsets + MCP >15 on-demand index + Skills System + Lean Resume v0.5.7):
     // Pada sesi RESUME (`ctx.is_resumed_session && !messages.is_empty()`), pakai toolset awal super-ramping
@@ -1936,12 +1939,17 @@ async fn run_turn_inner(
                 cond_sections.push(status_directive);
             }
             if !cond_sections.is_empty() {
-                let pos = if snapshot.first().map(|m| m.role == Role::System).unwrap_or(false) {
-                    1
+                let extra_block = cond_sections.join("\n\n");
+                if let Some(first_sys) = snapshot.first_mut().filter(|m| m.role == Role::System) {
+                    if let Some(Block::Text(t)) = first_sys.content.first_mut() {
+                        t.push_str("\n\n");
+                        t.push_str(&extra_block);
+                    } else {
+                        first_sys.content.push(Block::Text(extra_block));
+                    }
                 } else {
-                    0
-                };
-                snapshot.insert(pos, Message::text(Role::System, cond_sections.join("\n\n")));
+                    snapshot.insert(0, Message::text(Role::System, extra_block));
+                }
             }
             // PLAN_NOTE hanya disisipkan sementara pada snapshot giliran Plan (tidak
             // disimpan ke riwayat/DB) agar giliran Execute berikutnya tidak ikut
