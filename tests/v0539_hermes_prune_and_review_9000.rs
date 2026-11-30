@@ -549,9 +549,11 @@ async fn addendum_review_9000_enforces_hard_per_event_cap() {
 
     let msgs = vec![
         Message::text(Role::System, "Kamu Selena"),
+        Message::text(Role::User, "Tolong siapkan rilis baru sekarang."),
+        Message::text(Role::Assistant, "Saya langsung push ke main ya."),
         Message::text(
             Role::User,
-            "Bukan begitu, salah! Jangan langsung push tanpa cargo check, seharusnya selalu jalankan cargo check dulu.",
+            "Koreksi! Bukan begitu — mulai sekarang selalu pakai `cargo check` sebelum rilis agar tidak gagal build.",
         ),
         Message::text(Role::Assistant, "Siap, dicatat."),
     ];
