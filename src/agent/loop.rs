@@ -371,7 +371,7 @@ pub fn format_active_plan_for_injection(
             "in_progress" => "[>]",
             _ => "[ ]",
         };
-        lines.push(format!("{}. {mark} {} ({})", idx + 1, s.step, s.status));
+        lines.push(format!("{}. {mark} {} ({})", idx + 1, s.text, s.status));
     }
     Some(lines.join("\n"))
 }
@@ -390,12 +390,12 @@ pub fn build_time_budget_checkpoint_summary(
     let done_steps: Vec<&str> = plan_steps
         .iter()
         .filter(|s| s.status == "done")
-        .map(|s| s.step.as_str())
+        .map(|s| s.text.as_str())
         .collect();
     let remaining_steps: Vec<String> = plan_steps
         .iter()
         .filter(|s| s.status != "done")
-        .map(|s| format!("{} [{}]", s.step, s.status))
+        .map(|s| format!("{} [{}]", s.text, s.status))
         .collect();
 
     out.push_str("\n**Yang sudah selesai:**\n");
@@ -431,7 +431,7 @@ pub fn build_time_budget_checkpoint_summary(
     if let Some(next_step) = plan_steps.iter().find(|s| s.status != "done") {
         out.push_str(&format!(
             "- Balas \"Lanjutkan\" untuk meneruskan langsung dari tahap: {}\n",
-            next_step.step
+            next_step.text
         ));
     } else {
         out.push_str("- Balas \"Lanjutkan\" untuk menyambung dari checkpoint ini tanpa mengulang langkah selesai.\n");

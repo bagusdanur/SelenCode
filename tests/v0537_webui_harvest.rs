@@ -144,11 +144,11 @@ async fn m1_soft_turn_deadline_saves_checkpoint_and_next_turn_reads_it() {
     {
         let mut plan = ctx.plan_state.lock().unwrap();
         plan.push(PlanStep {
-            step: "Inspeksi struktur".into(),
+            text: "Inspeksi struktur".into(),
             status: "done".into(),
         });
         plan.push(PlanStep {
-            step: "Bangun halaman chat".into(),
+            text: "Bangun halaman chat".into(),
             status: "in_progress".into(),
         });
     }
@@ -266,11 +266,11 @@ async fn m2_large_multistage_task_activates_plan_and_injects_staged_directive() 
     // Format rencana aktif pasca-kompresi
     let steps = vec![
         PlanStep {
-            step: "Setup server".into(),
+            text: "Setup server".into(),
             status: "done".into(),
         },
         PlanStep {
-            step: "Halaman chat".into(),
+            text: "Halaman chat".into(),
             status: "in_progress".into(),
         },
     ];
