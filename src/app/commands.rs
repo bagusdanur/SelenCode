@@ -1622,7 +1622,7 @@ impl Session {
                  {skip_line}",
                 if self.cfg.review.enabled { "ya" } else { "nonaktif" },
                 self.cfg.review.max_tokens,
-                crate::agent::review::MAX_REVIEW_CALL_INPUT_TOKENS,
+                selencode::agent::review::MAX_REVIEW_CALL_INPUT_TOKENS,
                 self.cfg.review.cooldown_mins,
                 self.cfg.review.turns_interval,
                 self.cfg.review.min_tool_calls,
