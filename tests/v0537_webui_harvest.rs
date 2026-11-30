@@ -22,8 +22,8 @@ use selencode::config::{Config, SandboxCfg};
 use selencode::gateway_health::{GatewayIngressTracker, PerChatCancelRegistry};
 use selencode::providers::openai::OpenAiProvider;
 use selencode::providers::{
-    AssistantReply, Message, Provider, ProviderTimeouts, Role, StreamEvent, ToolCall, ToolSpec,
-    Usage,
+    AssistantReply, Block, Message, Provider, ProviderTimeouts, Role, StreamEvent, ToolCall,
+    ToolSpec, Usage,
 };
 use selencode::repl::{parse_slash_command, SlashCommand};
 use selencode::sandbox::SandboxController;
@@ -41,6 +41,17 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+
+fn msg_text(m: &Message) -> String {
+    m.content
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -114,7 +125,7 @@ async fn m1_soft_turn_deadline_saves_checkpoint_and_next_turn_reads_it() {
             let sys_texts: Vec<String> = msgs
                 .iter()
                 .filter(|m| m.role == Role::System)
-                .map(|m| m.text_content())
+                .map(msg_text)
                 .collect();
             *self.seen_second_turn_system.lock().unwrap() = sys_texts;
             Ok(AssistantReply {
@@ -225,7 +236,7 @@ async fn m2_large_multistage_task_activates_plan_and_injects_staged_directive() 
             *self.sys_out.lock().unwrap() = msgs
                 .iter()
                 .filter(|m| m.role == Role::System)
-                .map(|m| m.text_content())
+                .map(msg_text)
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(AssistantReply {
@@ -615,7 +626,7 @@ async fn m6_parallel_delegate_runs_concurrently_records_usage_and_writes_redacte
             self.peak.fetch_max(cur, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(120)).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            let prompt = msgs.last().map(|m| m.text_content()).unwrap_or_default();
+            let prompt = msgs.last().map(msg_text).unwrap_or_default();
             Ok(AssistantReply {
                 text: format!("Hasil terisolasi untuk: {}", prompt.lines().next().unwrap_or("")),
                 tool_calls: Vec::new(),
@@ -913,7 +924,7 @@ async fn m9_env_facts_remembers_not_git_repo_short_circuits_and_survives_resume(
                     *self.seen_sys_step1.lock().unwrap() = msgs
                         .iter()
                         .filter(|m| m.role == Role::System)
-                        .map(|m| m.text_content())
+                        .map(msg_text)
                         .collect::<Vec<_>>()
                         .join("\n");
                     // Model nakal tetap mencoba `git diff` pada langkah berikutnya -> harus di-short-circuit!
