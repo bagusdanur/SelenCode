@@ -1,6 +1,6 @@
 use super::{schema, str_arg, Ctx, Tool};
 use crate::providers::ToolSpec;
-use crate::security::{is_secret_file, resolve_in_sandbox};
+use crate::security::is_secret_file;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -97,18 +97,13 @@ impl Tool for ListFiles {
         }
     }
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
-        let cwd_norm = crate::security::normalize_sandbox_path(&ctx.cwd);
-        let root = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(&path_arg(&args)))?;
+        let root = ctx.resolve_path(std::path::Path::new(&path_arg(&args)))?;
         let glob_filter = super::search::compile_path_glob(str_arg(&args, "glob"))?;
         let mut out = Vec::new();
         for e in ignore::WalkBuilder::new(&root).require_git(false).build().flatten() {
             if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let ep = crate::security::strip_windows_verbatim(e.path());
-                let rel = ep
-                    .strip_prefix(&cwd_norm)
-                    .or_else(|_| ep.strip_prefix(&ctx.cwd))
-                    .unwrap_or(ep.as_path());
-                if !super::search::path_matches_glob(rel, &glob_filter) {
+                let rel = crate::security::display_path_in_workspaces(e.path(), &ctx.cwd);
+                if !super::search::path_matches_glob(&rel, &glob_filter) {
                     continue;
                 }
                 out.push(rel.display().to_string());
@@ -203,7 +198,17 @@ pub fn load_read_file_image_block(
     cwd: &std::path::Path,
     rel: &str,
 ) -> Option<(String, crate::providers::Block)> {
-    let p = resolve_in_sandbox(cwd, std::path::Path::new(rel)).ok()?;
+    load_read_file_image_block_in_workspaces(cwd, &[], rel)
+}
+
+/// Varian multimodal `read_file` yang juga mendukung workspace tambahan (Masalah 4 v0.5.37).
+pub fn load_read_file_image_block_in_workspaces(
+    cwd: &std::path::Path,
+    extra_workspaces: &[std::path::PathBuf],
+    rel: &str,
+) -> Option<(String, crate::providers::Block)> {
+    let p = crate::security::resolve_in_workspaces(cwd, extra_workspaces, std::path::Path::new(rel))
+        .ok()?;
     if is_secret_file(&p) || !p.is_file() {
         return None;
     }
@@ -642,7 +647,7 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".into(),
-            description: "Baca file teks (opsional baris start..end, 1-based), gambar (PNG/JPG/WebP/GIF), atau PDF.".into(),
+            description: "Baca file teks (start..end opsional), gambar, atau PDF.".into(),
             parameters: schema(
                 json!({"path": {"type": "string"},
                        "start": {"type": "integer"},
@@ -653,7 +658,7 @@ impl Tool for ReadFile {
     }
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
         let rel = str_arg(&args, "path").ok_or_else(|| anyhow!("argumen 'path' wajib"))?;
-        let p = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(rel))?;
+        let p = ctx.resolve_path(std::path::Path::new(rel))?;
         if is_secret_file(&p) {
             return Err(anyhow!("file '{rel}' ditolak: termasuk file rahasia (.env/*.key/*.pem/id_rsa)"));
         }
@@ -805,7 +810,7 @@ impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".into(),
-            description: "Tulis file baru/kecil; untuk ubah lokal file besar pakai edit_file.".into(),
+            description: "Tulis file baru/kecil; file besar pakai edit_file.".into(),
             parameters: schema(
                 json!({"path": {"type": "string"}, "content": {"type": "string"}}),
                 &["path", "content"],
@@ -818,7 +823,7 @@ impl Tool for WriteFile {
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
         let rel = str_arg(&args, "path").ok_or_else(|| anyhow!("argumen 'path' wajib"))?;
         let content = str_arg(&args, "content").ok_or_else(|| anyhow!("argumen 'content' wajib"))?;
-        let p = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(rel))?;
+        let p = ctx.resolve_path(std::path::Path::new(rel))?;
         if is_secret_file(&p) {
             return Err(anyhow!("file '{rel}' ditolak: file rahasia tidak boleh ditulis lewat tool"));
         }
@@ -1187,7 +1192,7 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Patch terarah (old->new, replace_all opsional, atau array edits[]) dengan pencocokan toleran spasi.".into(),
+            description: "Patch terarah (old->new, replace_all, atau edits[]) toleran spasi.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string"},
@@ -1234,7 +1239,7 @@ impl Tool for EditFile {
             let new_s = str_arg(&args, "new").ok_or_else(|| anyhow!("argumen 'new' wajib"))?;
             ops.push((old_s.to_string(), new_s.to_string(), top_replace_all));
         }
-        let p = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(rel))?;
+        let p = ctx.resolve_path(std::path::Path::new(rel))?;
         if is_secret_file(&p) {
             return Err(anyhow!("file '{rel}' ditolak: file rahasia tidak boleh diedit lewat tool"));
         }

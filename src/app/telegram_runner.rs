@@ -12,7 +12,8 @@ use selencode::agent::{run_turn_counted, run_turn_ui, run_turn_ui_mode, UiEvent}
 use selencode::config;
 use selencode::gateway_health::{
     format_recovery_notice, spawn_os_watchdog, trim_gateway_session_memory, GatewayHealthClock,
-    StallTracker, GATEWAY_SESSION_IDLE_SECS, MAX_CACHED_GATEWAY_SESSIONS,
+    GatewayIngressTracker, PerChatCancelRegistry, StallTracker, GATEWAY_SESSION_IDLE_SECS,
+    MAX_CACHED_GATEWAY_SESSIONS,
 };
 use selencode::providers::{Message, Role};
 use selencode::repl::{
@@ -21,12 +22,13 @@ use selencode::repl::{
 use selencode::security::{ApprovalMode, ApprovalRequest};
 use selencode::telegram::{
     build_tg_plan_confirm_card, classify_tg_message, escape_telegram_html,
-    extract_tg_voice_or_audio, format_telegram_progress_html, format_tg_document_too_large_reply,
-    format_tg_document_turn_prompt, format_tg_model_switched_html, format_tg_new_session_html,
-    markdown_to_telegram_html, parse_callback_config, parse_callback_cron, parse_callback_model,
-    parse_callback_plan, parse_callback_resume, parse_callback_review, parse_callback_skill,
-    save_tg_document_bytes, transcribe_audio_bytes, TelegramClient, TgApprovalHub, TgAskHub,
-    TgAudioAttachment, TgIngressClassification, TgModelCallback, TgPlanCallback, TypingLoopGuard,
+    extract_active_plan_stage, extract_tg_voice_or_audio, format_telegram_long_progress_html,
+    format_tg_document_too_large_reply, format_tg_document_turn_prompt,
+    format_tg_model_switched_html, format_tg_new_session_html, markdown_to_telegram_html,
+    parse_callback_config, parse_callback_cron, parse_callback_model, parse_callback_plan,
+    parse_callback_resume, parse_callback_review, parse_callback_skill, save_tg_document_bytes,
+    transcribe_audio_bytes, TelegramClient, TgApprovalHub, TgAskHub, TgAudioAttachment,
+    TgIngressClassification, TgModelCallback, TgPlanCallback, TypingLoopGuard,
     TELEGRAM_BOT_COMMANDS, TG_DOCUMENT_MAX_BYTES,
 };
 use std::collections::{HashMap, HashSet};
@@ -306,8 +308,8 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let busy_chats: Arc<std::sync::Mutex<HashSet<i64>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let cancel_tokens: Arc<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>> =
-        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let cancel_tokens: Arc<PerChatCancelRegistry> = Arc::new(PerChatCancelRegistry::new());
+    let ingress_tracker = GatewayIngressTracker::new(gw_store.clone());
     let chat_gens: Arc<std::sync::Mutex<HashMap<i64, Arc<AtomicU64>>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     // Pelacak message_id gelembung progres aktif per chat agar task approval dapat menjedanya.
@@ -616,20 +618,17 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                                             .clone()
                                     };
                                     let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let cancel_notify = {
-                                        let mut m =
-                                            cancel_tokens.lock().expect("cancel_tokens poisoned");
-                                        m.entry(chat_id)
-                                            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-                                            .clone()
-                                    };
+                                    let (cancel_notify, prev_cancel) =
+                                        cancel_tokens.register_turn(chat_id, my_gen);
                                     let was_busy = busy_chats
                                         .lock()
                                         .map(|mut b| !b.insert(chat_id))
                                         .unwrap_or(false);
                                     if was_busy {
                                         let _ = hub.cancel_chat_approvals(chat_id);
-                                        cancel_notify.notify_waiters();
+                                        if let Some(prev) = prev_cancel {
+                                            prev.notify_waiters();
+                                        }
                                     }
                                     let tg_c = tg.clone();
                                     let hub_c = hub.clone();
@@ -640,6 +639,15 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                                     let ui_c = tg_ui.clone();
                                     let prov_c = provider_override.clone();
                                     let cfg_c = latest_cfg.clone();
+                                    let cancel_reg_c = cancel_tokens.clone();
+                                    let ingress_c = ingress_tracker.clone();
+                                    let ingress_id = ingress_c.record_received(
+                                        chat_id,
+                                        cb.from.id,
+                                        upd.update_id,
+                                        mid_opt.unwrap_or(0),
+                                        "[plan:execute]",
+                                    );
                                     tokio::spawn(async move {
                                         let t_start = Instant::now();
                                         let res = handle_telegram_chat_message(
@@ -659,8 +667,11 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                                             chat_id,
                                             IncomingTgPayload::Text(exec_prompt),
                                             t_start,
+                                            ingress_c.clone(),
+                                            ingress_id,
                                         )
                                         .await;
+                                        cancel_reg_c.clear_if_generation(chat_id, my_gen);
                                         if gen_counter.load(Ordering::SeqCst) == my_gen {
                                             if let Ok(mut set) = busy_c.lock() {
                                                 set.remove(&chat_id);
@@ -671,6 +682,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                                         }
                                         if let Err(e) = res {
                                             let safe = tg_c.sanitize_error(&e.to_string());
+                                            ingress_c.mark(ingress_id, "error", &safe, "");
                                             let _ = tg_c
                                                 .send_long_markdown(chat_id, &format!("Error: {safe}"))
                                                 .await;
@@ -744,12 +756,27 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                 .as_ref()
                 .and_then(|u| u.username.clone().or_else(|| Some(u.first_name.clone())))
                 .unwrap_or_else(|| user_id.to_string());
+            let raw_preview = msg
+                .text
+                .as_deref()
+                .or(msg.caption.as_deref())
+                .unwrap_or("[lampiran/non-teks]");
+            // Masalah 8 (v0.5.37): rekam jejak penerimaan persisten untuk SETIAP pesan masuk
+            // sebelum validasi/disposisi apa pun agar tidak pernah ada pesan hilang tanpa jejak.
+            let ingress_id = ingress_tracker.record_received(
+                chat_id,
+                user_id,
+                upd.update_id,
+                msg.message_id,
+                raw_preview,
+            );
 
             // Tentukan payload ringan (unduh foto/dokumen dijalankan di dalam task chat agar loop polling tidak macet!).
             let (payload, display_text) = match classify_tg_message(&msg) {
                 TgIngressClassification::Text(raw_text) => {
                     let norm = normalize_tg_command(&raw_text);
                     if norm.is_empty() {
+                        ingress_tracker.mark(ingress_id, "rejected", "teks kosong setelah normalisasi", "");
                         continue;
                     }
                     (IncomingTgPayload::Text(norm.clone()), norm)
@@ -760,6 +787,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     caption,
                 } => {
                     if !latest_cfg.telegram.is_allowed(user_id, chat_id) {
+                        ingress_tracker.mark(ingress_id, "rejected", "tidak di whitelist (foto)", "");
                         if should_reply_unauth(&mut unauth_reply_cooldown, chat_id) {
                             let _ = tg
                                 .send_message(
@@ -792,6 +820,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     caption,
                 } => {
                     if !latest_cfg.telegram.is_allowed(user_id, chat_id) {
+                        ingress_tracker.mark(ingress_id, "rejected", "tidak di whitelist (dokumen)", "");
                         if should_reply_unauth(&mut unauth_reply_cooldown, chat_id) {
                             let _ = tg
                                 .send_message(
@@ -806,6 +835,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     }
                     // Pagu 20 MB Bot API: tolak segera sebelum unduh & tanpa giliran agent.
                     if let Some(sz) = file_size.filter(|&sz| sz > TG_DOCUMENT_MAX_BYTES) {
+                        ingress_tracker.mark(ingress_id, "rejected", "dokumen melebihi batas 20 MB", "");
                         let notice =
                             format_tg_document_too_large_reply(file_name.as_deref(), sz);
                         let _ = tg.send_message(chat_id, &notice).await;
@@ -828,6 +858,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                 }
                 TgIngressClassification::Unsupported { reply, .. } => {
                     if !latest_cfg.telegram.is_allowed(user_id, chat_id) {
+                        ingress_tracker.mark(ingress_id, "rejected", "tidak di whitelist (unsupported)", "");
                         if should_reply_unauth(&mut unauth_reply_cooldown, chat_id) {
                             let _ = tg
                                 .send_message(
@@ -844,6 +875,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                         if let Some(att) = extract_tg_voice_or_audio(&msg) {
                             if let Some(sz) = att.file_size.filter(|&sz| sz > TG_DOCUMENT_MAX_BYTES)
                             {
+                                ingress_tracker.mark(ingress_id, "rejected", "audio melebihi batas 20 MB", "");
                                 let notice = format_tg_document_too_large_reply(
                                     Some(&att.file_name),
                                     sz,
@@ -862,19 +894,25 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                             );
                             (IncomingTgPayload::Audio { att }, label)
                         } else {
+                            ingress_tracker.mark(ingress_id, "rejected", "jenis lampiran tidak didukung", "");
                             let _ = tg.send_message(chat_id, &reply).await;
                             continue;
                         }
                     } else {
+                        ingress_tracker.mark(ingress_id, "rejected", "jenis lampiran tidak didukung", "");
                         let _ = tg.send_message(chat_id, &reply).await;
                         continue;
                     }
                 }
-                TgIngressClassification::Ignore => continue,
+                TgIngressClassification::Ignore => {
+                    ingress_tracker.mark(ingress_id, "rejected", "diabaikan (pesan layanan/kosong)", "");
+                    continue;
+                }
             };
 
             // `/id` selalu dijawab (dibatasi cooldown untuk user non-whitelist agar tahan flood DoS).
             if display_text.eq_ignore_ascii_case("/id") {
+                ingress_tracker.mark(ingress_id, "command_handled", "/id", "");
                 let allowed = latest_cfg.telegram.is_allowed(user_id, chat_id);
                 if allowed || should_reply_unauth(&mut unauth_reply_cooldown, chat_id) {
                     let allowed_note = if allowed {
@@ -895,6 +933,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
             }
 
             if !latest_cfg.telegram.is_allowed(user_id, chat_id) {
+                ingress_tracker.mark(ingress_id, "rejected", "tidak di whitelist", "");
                 println!("[telegram] ditolak dari {sender_name} (user={user_id}, chat={chat_id})");
                 if should_reply_unauth(&mut unauth_reply_cooldown, chat_id) {
                     let _ = tg
@@ -918,15 +957,10 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
             if display_text.eq_ignore_ascii_case("/cancel")
                 || display_text.eq_ignore_ascii_case("/stop")
             {
+                ingress_tracker.mark(ingress_id, "command_handled", "/cancel", "");
                 let cancelled_approvals = hub.cancel_chat_approvals(chat_id);
                 let _ = ask_hub.cancel_chat_asks(chat_id);
-                let notify_opt = cancel_tokens
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&chat_id).cloned());
-                if let Some(n) = notify_opt {
-                    n.notify_waiters();
-                }
+                let _ = cancel_tokens.cancel_current(chat_id);
                 let msg = if cancelled_approvals > 0 {
                     format!("Dibatalkan ({cancelled_approvals} persetujuan tertunda ditolak).")
                 } else {
@@ -943,16 +977,11 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     .try_consume_text_reply(&tg, chat_id, &display_text)
                     .await
                 {
+                    ingress_tracker.mark(ingress_id, "ask_reply", "diteruskan ke ask_user tertunda", "");
                     continue;
                 }
             }
 
-            let cancel_notify = {
-                let mut map = cancel_tokens.lock().expect("cancel_tokens poisoned");
-                map.entry(chat_id)
-                    .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-                    .clone()
-            };
             let gen_counter = {
                 let mut map = chat_gens.lock().expect("chat_gens poisoned");
                 map.entry(chat_id)
@@ -960,15 +989,19 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     .clone()
             };
             let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let (cancel_notify, prev_cancel) = cancel_tokens.register_turn(chat_id, my_gen);
 
-            // Interupsi mulus: bila chat sedang sibuk, langsung batalkan giliran & approval lama lalu jalankan pesan baru.
+            // Interupsi mulus: bila chat sedang sibuk, batalkan HANYA token giliran sebelumnya (`prev_cancel`)
+            // sehingga token generasi baru (`cancel_notify`) tidak pernah ikut terpicu secara tidak sengaja!
             let was_busy = {
                 let mut set = busy_chats.lock().expect("busy_chats poisoned");
                 !set.insert(chat_id)
             };
             if was_busy {
                 let dropped = hub.cancel_chat_approvals(chat_id);
-                cancel_notify.notify_waiters();
+                if let Some(prev) = prev_cancel {
+                    prev.notify_waiters();
+                }
                 let notice = if dropped > 0 {
                     format!("Menginterupsi giliran sebelumnya ({dropped} persetujuan dibatalkan) — memproses pesan baru.")
                 } else {
@@ -994,6 +1027,8 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
             let tg_ui_clone = tg_ui.clone();
             let prov_clone = provider_override.clone();
             let latest_cfg_clone = latest_cfg.clone();
+            let cancel_reg_clone = cancel_tokens.clone();
+            let ingress_clone = ingress_tracker.clone();
 
             tokio::spawn(async move {
                 let t_start = Instant::now();
@@ -1014,8 +1049,11 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     chat_id,
                     payload,
                     t_start,
+                    ingress_clone.clone(),
+                    ingress_id,
                 )
                 .await;
+                cancel_reg_clone.clear_if_generation(chat_id, my_gen);
                 if gen_counter.load(Ordering::SeqCst) == my_gen {
                     if let Ok(mut set) = busy_clone.lock() {
                         set.remove(&chat_id);
@@ -1033,12 +1071,22 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
                     }
                     Err(e) => {
                         let safe = tg_clone.sanitize_error(&e.to_string());
+                        ingress_clone.mark(ingress_id, "error", &safe, "");
                         eprintln!("[telegram] error ({chat_id}): {safe}");
-                        let _ = tokio::time::timeout(
+                        let err_notice = format!("Error: {safe}");
+                        if tokio::time::timeout(
                             Duration::from_secs(15),
-                            tg_clone.send_long_markdown(chat_id, &format!("Error: {safe}")),
+                            tg_clone.send_long_markdown(chat_id, &err_notice),
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                tg_clone.send_message(chat_id, &err_notice),
+                            )
+                            .await;
+                        }
                     }
                 }
             });
@@ -1074,7 +1122,7 @@ async fn evict_idle_gateway_sessions(
     sessions: &Arc<tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<Session>>>>>,
     session_last_used: &Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
     busy_chats: &Arc<std::sync::Mutex<HashSet<i64>>>,
-    cancel_tokens: &Arc<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>>,
+    cancel_tokens: &Arc<PerChatCancelRegistry>,
     chat_gens: &Arc<std::sync::Mutex<HashMap<i64, Arc<AtomicU64>>>>,
     tg_ui: &Arc<TgUiSharedState>,
 ) {
@@ -1120,9 +1168,7 @@ async fn evict_idle_gateway_sessions(
     for cid in to_remove {
         map.remove(&cid);
         used.remove(&cid);
-        if let Ok(mut ct) = cancel_tokens.lock() {
-            ct.remove(&cid);
-        }
+        cancel_tokens.remove_chat(cid);
         if let Ok(mut cg) = chat_gens.lock() {
             cg.remove(&cid);
         }
@@ -1148,6 +1194,8 @@ async fn handle_telegram_chat_message(
     chat_id: i64,
     payload: IncomingTgPayload,
     t_start: Instant,
+    ingress_tracker: GatewayIngressTracker,
+    ingress_id: Option<i64>,
 ) -> Result<()> {
     let is_slash_cmd = match &payload {
         IncomingTgPayload::Text(t) => t.trim().starts_with('/'),
@@ -1490,8 +1538,14 @@ async fn handle_telegram_chat_message(
         }
     };
 
-    // Bila sudah ada pesan baru yang menginterupsi sebelum lock giliran ini didapat, lewati.
+    // Bila sudah ada pesan baru yang menginterupsi sebelum lock giliran ini didapat, catat eksplisit di ingress log.
     if gen_counter.load(Ordering::SeqCst) != my_gen {
+        ingress_tracker.mark(
+            ingress_id,
+            "superseded",
+            "digantikan pesan baru sebelum lock sesi didapat",
+            "",
+        );
         if let Some(mid) = progress_msg_id {
             tg.delete_message(chat_id, mid).await;
         }
@@ -1499,12 +1553,21 @@ async fn handle_telegram_chat_message(
     }
     let mut s_guard = session_arc.lock().await;
     if gen_counter.load(Ordering::SeqCst) != my_gen {
+        ingress_tracker.mark(
+            ingress_id,
+            "superseded",
+            "digantikan pesan baru saat menunggu lock sesi",
+            &s_guard.session_id,
+        );
         if let Some(mid) = progress_msg_id {
             tg.delete_message(chat_id, mid).await;
         }
         return Ok(());
     }
     let s: &mut Session = &mut *s_guard;
+    if is_slash_cmd {
+        ingress_tracker.mark(ingress_id, "command_handled", "perintah slash", &s.session_id);
+    }
 
     // Sinkronkan otomatis bila user mengganti router AI / model / sandbox dari terminal TUI atau callback!
     if provider_override.is_none() {
@@ -1711,6 +1774,16 @@ async fn handle_telegram_chat_message(
         }
         SlashCommand::Cd(arg) => {
             let reply = s.handle_cd(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
+        SlashCommand::Workspace(arg) => {
+            let reply = s.handle_workspace(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
+        SlashCommand::Env(arg) => {
+            let reply = s.handle_env(arg.as_deref())?;
             tg.send_menu_markup(chat_id, &reply).await?;
             return Ok(());
         }
@@ -2100,19 +2173,23 @@ async fn handle_telegram_chat_message(
     let tg_prog = tg.clone();
     let hub_for_col = hub.clone();
     let ask_hub_col = ask_hub.clone();
-    let max_steps_ui = 0usize;
     let stall_notice_secs = latest_cfg.telegram.stall_notice_secs;
     let turn_timeout_secs = latest_cfg.telegram.turn_timeout_secs;
+    let progress_update_secs = latest_cfg.telegram.progress_update_secs;
+    let col_turn_start = t_start;
     let mut collector_guard = AbortTaskOnDrop(Some(tokio::spawn(async move {
         let mut tool_events: Vec<selencode::tool_display::ToolActionEvent> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut cur_step: usize = 0;
+        let mut active_plan_stage: Option<String> = None;
+        let mut active_subagent: Option<String> = None;
         let mut active_tool_display: Option<String> = None;
         let mut active_tool_preview = String::new();
         let mut live_preview = String::new();
         let mut last_edit = Instant::now()
             .checked_sub(Duration::from_secs(2))
             .unwrap_or_else(Instant::now);
+        let mut last_periodic_push = Instant::now();
         let mut last_sent_html = String::new();
         let mut stall_tracker =
             StallTracker::new(Duration::from_secs(stall_notice_secs), Instant::now());
@@ -2141,6 +2218,11 @@ async fn handle_telegram_chat_message(
                         UiEvent::Step { current, .. } => {
                             cur_step = current;
                             stall_tracker.record_progress(Instant::now());
+                            changed = true;
+                        }
+                        UiEvent::PlanUpdated(rendered) => {
+                            stall_tracker.record_progress(Instant::now());
+                            active_plan_stage = extract_active_plan_stage(&rendered);
                             changed = true;
                         }
                         UiEvent::Token(tok) => {
@@ -2175,6 +2257,9 @@ async fn handle_telegram_chat_message(
                         } => {
                             stall_tracker.record_progress(Instant::now());
                             active_tool_display = None;
+                            if name == "delegate" {
+                                active_subagent = None;
+                            }
                             let preview = std::mem::take(&mut active_tool_preview);
                             tool_events.push(selencode::tool_display::ToolActionEvent {
                                 name,
@@ -2183,6 +2268,13 @@ async fn handle_telegram_chat_message(
                                 error_reason: is_error
                                     .then(|| selencode::tool_display::short_error_reason(&summary)),
                             });
+                            changed = true;
+                        }
+                        UiEvent::Info(info) if info.starts_with("✦ [subagent") => {
+                            stall_tracker.record_progress(Instant::now());
+                            active_subagent = Some(
+                                info.trim_start_matches("✦ ").trim().to_string(),
+                            );
                             changed = true;
                         }
                         UiEvent::Info(info) if info.starts_with("Model utama gagal") => {
@@ -2208,11 +2300,13 @@ async fn handle_telegram_chat_message(
                         }
                         if let Some(mid) = progress_msg_id {
                             if last_edit.elapsed() >= Duration::from_millis(1800) {
-                                let html = format_telegram_progress_html(
+                                let html = format_telegram_long_progress_html(
                                     cur_step,
-                                    max_steps_ui,
+                                    active_plan_stage.as_deref(),
                                     active_tool_display.as_deref(),
+                                    active_subagent.as_deref(),
                                     tool_events.len(),
+                                    col_turn_start.elapsed().as_secs(),
                                     &live_preview,
                                 );
                                 if html != last_sent_html {
@@ -2228,6 +2322,7 @@ async fn handle_telegram_chat_message(
                                     .await;
                                     last_sent_html = html;
                                     last_edit = Instant::now();
+                                    last_periodic_push = Instant::now();
                                 }
                             }
                         }
@@ -2237,6 +2332,39 @@ async fn handle_telegram_chat_message(
                     let waiting_user = hub_for_col.has_pending_for_chat(chat_id)
                         || ask_hub_col.has_pending_for_chat(chat_id);
                     stall_tracker.set_paused(waiting_user, Instant::now());
+                    // Masalah 3a (v0.5.37): pembaruan progres berkala di Telegram (tahap aktif + aksi + waktu berjalan)
+                    // sehingga chat tidak pernah tampil diam membeku selama giliran panjang!
+                    if !waiting_user
+                        && progress_update_secs > 0
+                        && last_periodic_push.elapsed() >= Duration::from_secs(progress_update_secs)
+                    {
+                        if let Some(mid) = progress_msg_id {
+                            let html = format_telegram_long_progress_html(
+                                cur_step,
+                                active_plan_stage.as_deref(),
+                                active_tool_display.as_deref(),
+                                active_subagent.as_deref(),
+                                tool_events.len(),
+                                col_turn_start.elapsed().as_secs(),
+                                &live_preview,
+                            );
+                            if html != last_sent_html {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    tg_prog.edit_html_message(
+                                        chat_id,
+                                        mid,
+                                        &html,
+                                        "Sedang bekerja...",
+                                    ),
+                                )
+                                .await;
+                                last_sent_html = html;
+                                last_edit = Instant::now();
+                            }
+                        }
+                        last_periodic_push = Instant::now();
+                    }
                     if let Some(notice) = stall_tracker.check_stall(Instant::now()) {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(10),
@@ -2257,14 +2385,25 @@ async fn handle_telegram_chat_message(
     }
 
     let _ = s.store.set_telegram_chat_session(chat_id, &s.session_id);
+    ingress_tracker.mark(ingress_id, "turn_created", "giliran agent dimulai", &s.session_id);
     let is_plan_turn = tg_ui.take_plan_next(chat_id);
+    // Masalah 1 (v0.5.37): pasok batas waktu lunak giliran (90 detik sebelum pagu keras 900s)
+    // ke `Ctx` agar harness menutup aman dengan checkpoint persisten + ringkasan parsial otomatis.
+    let turn_ctx = if turn_timeout_secs > 0 {
+        let wrapup = (turn_timeout_secs / 6).clamp(15, 90);
+        s.ctx
+            .clone()
+            .with_turn_deadline(Instant::now() + Duration::from_secs(turn_timeout_secs), wrapup)
+    } else {
+        s.ctx.clone()
+    };
     let turn_outcome = tokio::select! {
         r = async {
             if is_plan_turn {
                 run_turn_ui_mode(
                     s.provider.clone(),
                     &s.registry,
-                    &s.ctx,
+                    &turn_ctx,
                     &mut s.messages,
                     &text,
                     0,
@@ -2276,7 +2415,7 @@ async fn handle_telegram_chat_message(
                 run_turn_ui(
                     s.provider.clone(),
                     &s.registry,
-                    &s.ctx,
+                    &turn_ctx,
                     &mut s.messages,
                     &text,
                     0,
@@ -2345,14 +2484,27 @@ async fn handle_telegram_chat_message(
             if let Some(syn) = sanitize_interrupted_messages(&mut s.messages) {
                 let _ = s.store.save_message(&s.session_id, &syn);
             }
-            let reason = format!("batas waktu giliran ({secs} detik) tercapai");
-            let summary_md = if !tool_events.is_empty() {
-                selencode::tool_display::build_template_closing_summary(&tool_events, &reason)
-            } else {
-                format!(
-                    "Giliran dibatalkan otomatis karena {reason} tanpa jawaban selesai. Gateway tetap aktif — silakan kirim pesan lanjutan atau ulangi permintaan."
-                )
-            };
+            let reason = format!("batas waktu keras giliran ({secs} detik) tercapai");
+            let plan_snap = s
+                .ctx
+                .plan_state
+                .lock()
+                .map(|st| st.clone())
+                .unwrap_or_default();
+            let summary_md = selencode::agent::build_time_budget_checkpoint_summary(
+                &reason,
+                &plan_snap,
+                &[],
+                &tool_events,
+            );
+            let plan_json = serde_json::to_string(&plan_snap).unwrap_or_else(|_| "[]".to_string());
+            let _ = s.store.save_session_checkpoint(
+                &s.session_id,
+                &reason,
+                &summary_md,
+                &plan_json,
+                "[]",
+            );
             let timeout_msg = Message::text(Role::Assistant, summary_md.clone());
             let _ = s.store.save_message(&s.session_id, &timeout_msg);
             s.messages.push(timeout_msg);
@@ -2399,6 +2551,16 @@ async fn handle_telegram_chat_message(
             if let Some(syn) = sanitize_interrupted_messages(&mut s.messages) {
                 let _ = s.store.save_message(&s.session_id, &syn);
             }
+            // Masalah 8 (v0.5.37): rekam pesan error asisten ke riwayat/SQLite agar DB tidak pernah
+            // meninggalkan pesan `Role::User` yatim berdurasi 0,0 detik dengan 0 balasan.
+            let safe_err = tg.sanitize_error(&e.to_string());
+            let err_asst = Message::text(
+                Role::Assistant,
+                format!("[Giliran gagal] {safe_err}"),
+            );
+            let _ = s.store.save_message(&s.session_id, &err_asst);
+            s.messages.push(err_asst);
+            ingress_tracker.mark(ingress_id, "error", &safe_err, &s.session_id);
             let _ = trim_gateway_session_memory(&mut s.messages, &archive_dir);
             if let Some(mid) = progress_msg_id {
                 tg.delete_message(chat_id, mid).await;

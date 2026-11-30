@@ -137,6 +137,101 @@ impl WatchdogVerdict {
     }
 }
 
+/// Registri token pembatalan terisolasi per generasi giliran chat (v0.5.37 — Masalah 8).
+///
+/// Menggantikan 1 `Arc<Notify>` bersama per `chat_id` agar pembatalan giliran generasi `G`
+/// TIDAK PERNAH secara tidak sengaja membangunkan atau membatalkan giliran generasi `G + 1`.
+#[derive(Debug, Default)]
+pub struct PerChatCancelRegistry {
+    active: std::sync::Mutex<std::collections::HashMap<i64, (u64, Arc<tokio::sync::Notify>)>>,
+}
+
+impl PerChatCancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Daftarkan token pembatalan baru khusus untuk `(chat_id, generation)` dan kembalikan
+    /// token lama (bila ada) agar pemanggil dapat membatalkan giliran sebelumnya tanpa
+    /// menyentuh token milik `generation` baru.
+    pub fn register_turn(
+        &self,
+        chat_id: i64,
+        generation: u64,
+    ) -> (Arc<tokio::sync::Notify>, Option<Arc<tokio::sync::Notify>>) {
+        let fresh = Arc::new(tokio::sync::Notify::new());
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = map.insert(chat_id, (generation, fresh.clone())).map(|(_, n)| n);
+        (fresh, prev)
+    }
+
+    /// Batalkan giliran yang saat ini aktif pada `chat_id` (mis. lewat `/cancel` atau `/stop`).
+    pub fn cancel_current(&self, chat_id: i64) -> bool {
+        let token = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chat_id)
+            .map(|(_, n)| n.clone());
+        if let Some(n) = token {
+            n.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hapus entri hanya jika generasi aktif masih sama dengan `generation`.
+    pub fn clear_if_generation(&self, chat_id: i64, generation: u64) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&chat_id).map(|(g, _)| *g) == Some(generation) {
+            map.remove(&chat_id);
+        }
+    }
+
+    pub fn remove_chat(&self, chat_id: i64) {
+        if let Ok(mut map) = self.active.lock() {
+            map.remove(&chat_id);
+        }
+    }
+}
+
+/// Pelacak penerimaan pesan gateway tahan-hilang (v0.5.37 — Masalah 8, acuan Hermes
+/// `gateway/session_ingress.py` & DeepSeek Harness `2026-06-15-turn-enclosure-invariant.md`).
+/// Memastikan SETIAP pesan yang masuk memiliki rekaman persisten `received -> status akhir`.
+#[derive(Clone)]
+pub struct GatewayIngressTracker {
+    store: Option<Arc<crate::store::Store>>,
+}
+
+impl GatewayIngressTracker {
+    pub fn new(store: Option<Arc<crate::store::Store>>) -> Self {
+        Self { store }
+    }
+
+    pub fn record_received(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        update_id: i64,
+        message_id: i64,
+        text_preview: &str,
+    ) -> Option<i64> {
+        self.store
+            .as_ref()
+            .and_then(|st| {
+                st.record_gateway_ingress(chat_id, user_id, update_id, message_id, text_preview)
+                    .ok()
+            })
+    }
+
+    pub fn mark(&self, ingress_id: Option<i64>, status: &str, reason: &str, session_id: &str) {
+        if let (Some(st), Some(id)) = (&self.store, ingress_id) {
+            let _ = st.update_gateway_ingress(id, status, reason, session_id);
+        }
+    }
+}
+
 /// Jam detak jantung bebas-lock yang diperbarui oleh loop utama gateway dan dipantau oleh
 /// thread OS watchdog terpisah (tidak bergantung pada scheduler Tokio).
 #[derive(Debug)]

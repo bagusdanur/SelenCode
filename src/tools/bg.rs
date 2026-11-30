@@ -140,6 +140,20 @@ impl BgManager {
         cwd: &Path,
         sandbox: &crate::sandbox::SandboxController,
     ) -> Result<JobSnapshot> {
+        self.start_with_sandbox_and_passthrough(command, cwd, sandbox, &[], &[], &[])
+    }
+
+    /// Mulai proses baru di background dengan dukungan eksplisit `extra_workspaces` & `env_passthrough`
+    /// yang sempit & teraudit (v0.5.37 — Masalah 4 & 5).
+    pub fn start_with_sandbox_and_passthrough(
+        &self,
+        command: &str,
+        cwd: &Path,
+        sandbox: &crate::sandbox::SandboxController,
+        extra_workspaces: &[std::path::PathBuf],
+        requested_passthrough: &[String],
+        owner_allowlist: &[String],
+    ) -> Result<JobSnapshot> {
         let cmd_str = command.trim();
         if cmd_str.is_empty() {
             return Err(anyhow!("perintah kosong"));
@@ -168,7 +182,14 @@ impl BgManager {
             }
         }
 
-        let mut cmd = sandbox.prepare_shell_command("bg_start", cmd_str, cwd)?;
+        let mut cmd = sandbox.prepare_shell_command_with_passthrough(
+            "bg_start",
+            cmd_str,
+            cwd,
+            extra_workspaces,
+            requested_passthrough,
+            owner_allowlist,
+        )?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd
@@ -431,6 +452,15 @@ impl Tool for BgStart {
                     "command": {
                         "type": "string",
                         "description": "Perintah shell yang dijalankan di background"
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Opsional: folder kerja target (harus di dalam workspace yang dideklarasikan)"
+                    },
+                    "env_passthrough": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Opsional: daftar nama env var dari allowlist pemilik yang boleh diteruskan ke proses anak ini"
                     }
                 }),
                 &["command"],
@@ -455,18 +485,54 @@ impl Tool for BgStart {
                 "perintah ditolak demi keamanan (pola terlarang): {command}"
             ));
         }
+        let target_cwd = match str_arg(&args, "cwd").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => {
+                let resolved = ctx.resolve_path(Path::new(c))?;
+                if !resolved.is_dir() {
+                    return Err(anyhow!("folder cwd '{}' tidak ditemukan", resolved.display()));
+                }
+                resolved
+            }
+            None => ctx.cwd.clone(),
+        };
+        let requested_passthrough: Vec<String> = args
+            .get("env_passthrough")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owner_allowlist = ctx.env_passthrough_snapshot();
+        let extra_workspaces = ctx.extra_workspaces_snapshot();
+        let detail = if requested_passthrough.is_empty() {
+            format!("cwd: {}", target_cwd.display())
+        } else {
+            format!(
+                "cwd: {} | env_passthrough: [{}]",
+                target_cwd.display(),
+                requested_passthrough.join(", ")
+            )
+        };
         if !ctx
             .approver
-            .ask(&format!("bg_start: {command}"), &format!("cwd: {}", ctx.cwd.display()))
+            .ask(&format!("bg_start: {command}"), &detail)
             .await
         {
             return Ok(format!(
                 "Ditolak user — proses background TIDAK dijalankan: {command}"
             ));
         }
-        let snap = ctx
-            .bg_manager
-            .start_with_sandbox(&command, &ctx.cwd, &ctx.sandbox)?;
+        let snap = ctx.bg_manager.start_with_sandbox_and_passthrough(
+            &command,
+            &target_cwd,
+            &ctx.sandbox,
+            &extra_workspaces,
+            &requested_passthrough,
+            &owner_allowlist,
+        )?;
         Ok(format!(
             "Proses background dimulai:\n- job_id: {}\n- owner: {}\n- pid: {}\n- status: {}\n- command: {}\nGunakan bg_output(job_id=\"{}\") untuk membaca log atau bg_stop(job_id=\"{}\") untuk menghentikan.",
             snap.id,

@@ -126,13 +126,24 @@ impl Tool for RunShell {
             name: "run_shell".into(),
             description: "Jalankan perintah shell di workspace.".into(),
             parameters: schema(
-                json!({"command": {"type": "string"}}),
+                json!({
+                    "command": {"type": "string"},
+                    "env_passthrough": {"type": "array", "items": {"type": "string"}}
+                }),
                 &["command"],
             ),
         }
     }
 
     fn needs_approval(&self, args: &Value) -> bool {
+        let has_env_pt = args
+            .get("env_passthrough")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if has_env_pt {
+            return true;
+        }
         match str_arg(args, "command") {
             Some(cmd) => !self.is_allowlisted(cmd),
             None => true,
@@ -152,14 +163,37 @@ impl Tool for RunShell {
                 "perintah ditolak demi keamanan (pola terlarang, tidak bisa di-approve): {command}"
             ));
         }
-        // Cek batas sandbox lebih dulu sebelum minta approval agar tombol `[a]` tidak bocor saat ditolak sandbox.
-        let mut cmd = ctx
-            .sandbox
-            .prepare_shell_command("run_shell", &command, &ctx.cwd)?;
+        let requested_passthrough: Vec<String> = args
+            .get("env_passthrough")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owner_allowlist = ctx.env_passthrough_snapshot();
+        let extra_workspaces = ctx.extra_workspaces_snapshot();
+        // Cek batas sandbox & daftar boleh-teruskan env lebih dulu sebelum minta approval.
+        let mut cmd = ctx.sandbox.prepare_shell_command_with_passthrough(
+            "run_shell",
+            &command,
+            &ctx.cwd,
+            &extra_workspaces,
+            &requested_passthrough,
+            &owner_allowlist,
+        )?;
+        let detail = if requested_passthrough.is_empty() {
+            String::new()
+        } else {
+            format!("env_passthrough: [{}]", requested_passthrough.join(", "))
+        };
         if self.needs_approval(&args)
             && !ctx
                 .approver
-                .ask(&format!("run_shell: {command}"), "").await
+                .ask(&format!("run_shell: {command}"), &detail)
+                .await
         {
             return Ok(format!(
                 "Ditolak user — perintah TIDAK dijalankan: {command}"

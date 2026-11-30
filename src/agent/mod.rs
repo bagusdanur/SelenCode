@@ -17,12 +17,15 @@ pub use review::{
     ALLOWED_REVIEW_TOOLS, FROZEN_REVIEW_SYSTEM_PROMPT, MAX_REVIEW_FORK_STEPS,
 };
 pub use run::{
-    build_output_truncation_closing_message, classify_required_skill_for_turn,
-    classify_turn_api_error, compute_convergence_step, enforce_zero_edit_failure_header,
-    has_truncated_tool_call, is_output_length_truncated, jittered_backoff_ms,
+    build_output_truncation_closing_message, build_time_budget_checkpoint_summary,
+    classify_required_skill_for_turn, classify_turn_api_error, compute_convergence_step,
+    enforce_zero_edit_failure_header, format_active_plan_for_injection, has_truncated_tool_call,
+    is_deterministic_empty_streak, is_large_multistage_task, is_output_length_truncated,
+    is_status_only_query, is_status_query_blocked_tool, jittered_backoff_ms,
     prompt_explicitly_forbids_skill, prompt_opts_out_of_skill_gate, prompt_requests_file_change,
-    run_turn, run_turn_counted, run_turn_mode, run_turn_ui, run_turn_ui_mode, TurnApiErrorKind,
-    OUTPUT_TRUNCATION_HEADER, SKILL_GATE_SKIPPED_NOTE, STALE_STREAM_GIVEUP_LIMIT,
+    run_turn, run_turn_counted, run_turn_counted_with_ui, run_turn_mode, run_turn_ui,
+    run_turn_ui_mode, TurnApiErrorKind, MAX_EMPTY_REPLY_RETRIES, OUTPUT_TRUNCATION_HEADER,
+    SKILL_GATE_SKIPPED_NOTE, STALE_STREAM_GIVEUP_LIMIT, TURN_CHECKPOINT_HEADER,
     ZERO_EDIT_FAILURE_HEADER,
 };
 pub use ui::UiEvent;

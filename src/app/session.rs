@@ -378,6 +378,14 @@ impl Session {
             cfg.memory.max_profile_chars,
         );
         let is_resumed = resumed_note.is_some();
+        let extra_ws: Vec<std::path::PathBuf> = cfg
+            .sandbox
+            .extra_workspaces
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
         let ctx = Ctx::new(cwd, mode == ApprovalMode::AutoAll)
             .with_approver(approver)
             .with_context_limit(init_ctx_limit)
@@ -396,16 +404,21 @@ impl Session {
             .with_tool_preview_length(cfg.display.tool_preview_length)
             .with_frozen_user_memory(frozen_user_mem)
             .with_resumed_session(is_resumed)
+            .with_extra_workspaces(extra_ws)
+            .with_env_passthrough_allowlist(cfg.shell.env_passthrough.clone())
             .with_store(store.clone(), session_id.clone());
         // P2.2: subagent `delegate` & `orchestrate` berbagi handle `shared_provider`
         // sehingga ganti provider/model lewat `/model` otomatis memperbarui subagent juga!
         let shared_provider = Arc::new(std::sync::RwLock::new(provider.clone()));
+        let max_delegate_conc = cfg
+            .delegation
+            .effective_max_concurrent(cfg.agent.max_parallel_subagents);
         let mut registry = default_registry_with_shell(&cfg.shell)
             .register(Arc::new(
                 Delegate::new_shared(
                     shared_provider.clone(),
                     Arc::new(read_only_registry()),
-                    cfg.agent.max_parallel_subagents,
+                    max_delegate_conc,
                 )
                 .with_shell_cfg(cfg.shell.clone()),
             ))
@@ -1368,13 +1381,17 @@ impl Session {
         if !canon.is_dir() {
             anyhow::bail!("'{}' bukan direktori.", canon.display());
         }
-        // Keamanan Sandbox: saat mode != `unrestricted`, `/cd` tidak boleh kabur keluar `workspace_root`!
+        // Keamanan Sandbox: saat mode != `unrestricted`, `/cd` boleh berpindah di dalam `workspace_root`
+        // ATAU di dalam salah satu folder workspace tambahan yang telah dideklarasikan lewat `/workspace add`!
         if self.ctx.sandbox.mode() != selencode::sandbox::SandboxMode::Unrestricted {
             let root_norm = selencode::security::normalize_sandbox_path(&self.workspace_root);
             let target_norm = selencode::security::normalize_sandbox_path(&canon);
-            if !target_norm.starts_with(&root_norm) {
+            let extras = self.ctx.extra_workspaces_snapshot();
+            let in_allowed = target_norm.starts_with(&root_norm)
+                || extras.iter().any(|e| target_norm.starts_with(e));
+            if !in_allowed {
                 anyhow::bail!(
-                    "perpindahan `/cd` ke '{}' ditolak oleh sandbox ({}): di luar workspace root '{}'. Gunakan `/sandbox unrestricted` jika memang ingin berpindah keluar workspace.",
+                    "perpindahan `/cd` ke '{}' ditolak oleh sandbox ({}): di luar workspace root '{}'. Tambahkan dulu lewat `/workspace add <folder>` atau gunakan `/sandbox unrestricted`.",
                     canon.display(),
                     self.ctx.sandbox.mode().as_str(),
                     root_norm.display()
@@ -1394,6 +1411,134 @@ impl Session {
              > sebelumnya | {prev} | seluruh tool, indeks, LSP, & sandbox mengikuti folder baru",
             canon.display()
         ))
+    }
+
+    /// Kelola folder proyek/workspace tambahan yang dideklarasikan eksplisit untuk sesi ini
+    /// (`/workspace [list | add <folder> | rm <folder>]`, v0.5.37 — Masalah 4).
+    pub(crate) fn handle_workspace(&mut self, arg: Option<&str>) -> Result<String> {
+        let raw = arg.map(str::trim).unwrap_or("");
+        if raw.is_empty() || raw.eq_ignore_ascii_case("list") || raw.eq_ignore_ascii_case("ls") {
+            let extras = self.ctx.extra_workspaces_snapshot();
+            let mut out = format!(
+                "# Workspace Terdeklarasi (/workspace)\n\
+                 * utama (cwd) | {} | aktif\n",
+                self.ctx.cwd.display()
+            );
+            if extras.is_empty() {
+                out.push_str("> tambahan | (belum ada) | hanya folder utama yang dapat diakses tool berkas\n");
+            } else {
+                for (i, d) in extras.iter().enumerate() {
+                    out.push_str(&format!(
+                        "> tambahan #{} | {} | sah untuk read_file/edit_file/write_file/list_files/search_text\n",
+                        i + 1,
+                        d.display()
+                    ));
+                }
+            }
+            out.push_str("---\n! Tambah: /workspace add <folder>  ·  Cabut: /workspace rm <folder>");
+            return Ok(out);
+        }
+        let mut parts = raw.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let target = parts.next().map(str::trim).unwrap_or("");
+        match sub.as_str() {
+            "add" | "+" => {
+                if target.is_empty() {
+                    anyhow::bail!("format: /workspace add <folder>");
+                }
+                let expanded = if target == "~" {
+                    dirs::home_dir().unwrap_or_else(|| self.ctx.cwd.clone())
+                } else if let Some(rest) =
+                    target.strip_prefix("~/").or_else(|| target.strip_prefix("~\\"))
+                {
+                    dirs::home_dir()
+                        .map(|h| h.join(rest))
+                        .unwrap_or_else(|| self.ctx.cwd.join(target))
+                } else {
+                    std::path::PathBuf::from(target)
+                };
+                let added = self.ctx.add_extra_workspace(expanded)?;
+                Ok(format!(
+                    "# Workspace Tambahan Ditambahkan\n\
+                     * folder | {} | sah untuk seluruh tool berkas di sesi ini (tercatat di audit log)\n\
+                     > gerbang | path di luar folder utama & tambahan tetap ditolak keras",
+                    added.display()
+                ))
+            }
+            "rm" | "remove" | "del" | "-" => {
+                if target.is_empty() {
+                    anyhow::bail!("format: /workspace rm <folder>");
+                }
+                let p = std::path::PathBuf::from(target);
+                if self.ctx.remove_extra_workspace(&p) {
+                    Ok(format!(
+                        "# Workspace Tambahan Dicabut\n* folder | {} | tidak lagi dapat diakses tool berkas",
+                        p.display()
+                    ))
+                } else {
+                    Ok(format!(
+                        "# Workspace Tambahan\n! '{}' tidak ada di daftar workspace tambahan sesi ini.",
+                        p.display()
+                    ))
+                }
+            }
+            _ => anyhow::bail!("sub-perintah tidak dikenal. Gunakan `/workspace list`, `/workspace add <folder>`, atau `/workspace rm <folder>`."),
+        }
+    }
+
+    /// Kelola daftar sempit & teraudit nama env var yang boleh diteruskan ke perintah anak tertentu
+    /// (`/env [list | allow <NAMA> | rm <NAMA>]`, v0.5.37 — Masalah 5; nilai TIDAK PERNAH dicetak!).
+    pub(crate) fn handle_env(&mut self, arg: Option<&str>) -> Result<String> {
+        let raw = arg.map(str::trim).unwrap_or("");
+        if raw.is_empty() || raw.eq_ignore_ascii_case("list") || raw.eq_ignore_ascii_case("ls") {
+            let names = self.ctx.env_passthrough_snapshot();
+            let mut out = String::from("# Daftar Env Boleh-Teruskan (/env)\n");
+            if names.is_empty() {
+                out.push_str("> allowlist | (kosong) | seluruh env sensitif disaring penuh (scrub_env aktif)\n");
+            } else {
+                for name in &names {
+                    let present = if std::env::var_os(name).is_some() {
+                        "terpasang di host (nilai tersembunyi)"
+                    } else {
+                        "belum di-set di env host"
+                    };
+                    out.push_str(&format!("* {name} | {present} |\n"));
+                }
+            }
+            out.push_str("---\n! Izinkan: /env allow <NAMA_VAR>  ·  Cabut: /env rm <NAMA_VAR> (nilai tidak pernah dicetak)");
+            return Ok(out);
+        }
+        let mut parts = raw.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let var_name = parts.next().map(str::trim).unwrap_or("");
+        match sub.as_str() {
+            "allow" | "add" | "+" => {
+                if var_name.is_empty() {
+                    anyhow::bail!("format: /env allow <NAMA_VAR>");
+                }
+                let clean = self.ctx.allow_env_passthrough(var_name)?;
+                Ok(format!(
+                    "# Env Boleh-Teruskan Ditambahkan\n\
+                     * variabel | {clean} | diizinkan untuk `run_shell`/`bg_start` yang memintanya (tercatat di audit log, nilai tidak pernah dicetak)\n\
+                     > scrubbing | variabel sensitif lain tetap tersaring seperti biasa"
+                ))
+            }
+            "rm" | "revoke" | "remove" | "del" | "-" => {
+                if var_name.is_empty() {
+                    anyhow::bail!("format: /env rm <NAMA_VAR>");
+                }
+                if self.ctx.revoke_env_passthrough(var_name) {
+                    Ok(format!(
+                        "# Env Boleh-Teruskan Dicabut\n* variabel | {var_name} | tidak lagi diteruskan ke proses anak"
+                    ))
+                } else {
+                    Ok(format!(
+                        "# Daftar Env Boleh-Teruskan\n! '{var_name}' tidak ada di daftar boleh-teruskan sesi ini."
+                    ))
+                }
+            }
+            _ => anyhow::bail!("sub-perintah tidak dikenal. Gunakan `/env list`, `/env allow <NAMA_VAR>`, atau `/env rm <NAMA_VAR>`."),
+        }
     }
 
     /// Snapshot daftar sesi tersimpan untuk modal `/resume` interaktif di TUI.

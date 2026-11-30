@@ -140,6 +140,20 @@ pub async fn run_turn_counted(
 ) -> Result<(String, Option<Usage>)> {
     let (tx, rx) = mpsc::channel::<UiEvent>(256);
     drop(rx); // semua send di loop gagal diam-diam (diabaikan dengan let _)
+    run_turn_counted_with_ui(provider, registry, ctx, messages, user_prompt, max_steps, tx).await
+}
+
+/// Varian `run_turn_counted` yang meneruskan seluruh `UiEvent` anak ke pemantau live log
+/// subagent (v0.5.37 — Masalah 6 & 3, acuan Hermes `tools/delegation_live_log.py`).
+pub async fn run_turn_counted_with_ui(
+    provider: Arc<dyn Provider>,
+    registry: &Registry,
+    ctx: &Ctx,
+    messages: &mut Vec<Message>,
+    user_prompt: &str,
+    max_steps: usize,
+    ui: mpsc::Sender<UiEvent>,
+) -> Result<(String, Option<Usage>)> {
     run_turn_inner(
         provider,
         registry,
@@ -147,24 +161,298 @@ pub async fn run_turn_counted(
         messages,
         user_prompt,
         max_steps,
-        Some(tx),
+        Some(ui),
         TurnMode::Execute,
     )
     .await
 }
 
-/// Penanda info/log untuk retry otomatis satu kali saat model mengembalikan langkah kosong (v0.5.34).
+/// Penanda info/log untuk retry otomatis saat model mengembalikan langkah kosong (v0.5.34 / v0.5.37).
 pub const EMPTY_REPLY_RETRY_NOTE_PREFIX: &str = "✦ Respons model kosong";
 
-/// Batas keras retry otomatis untuk langkah model kosong nol-konten (tepat 1 kali, v0.5.34).
-pub const MAX_EMPTY_REPLY_RETRIES: usize = 1;
+/// Batas retry berjenjang bawaan untuk langkah model kosong nol-konten (v0.5.37 — acuan Hermes `DEFAULT_EMPTY_RETRY_BUDGET = 3`).
+pub const MAX_EMPTY_REPLY_RETRIES: usize = 3;
+
+/// Penanda baku penutupan checkpoint aman menjelang batas waktu giliran (v0.5.37 — Masalah 1; BUKAN max_steps).
+pub const TURN_CHECKPOINT_HEADER: &str = "[CHECKPOINT GILIRAN]";
 
 /// Deteksi penyelesaian kosong murni nol-konten (tanpa teks, tanpa panggilan tool, dan bukan
-/// generasi terpotong `finish_reason=length`/`max_tokens`) yang layak dicoba ulang 1 kali (v0.5.34).
+/// generasi terpotong `finish_reason=length`/`max_tokens`) yang layak dicoba ulang (v0.5.34 / v0.5.37).
 pub fn is_empty_zero_content_reply(reply: &crate::providers::AssistantReply) -> bool {
     reply.tool_calls.is_empty()
         && reply.text.trim().is_empty()
         && !is_output_length_truncated(reply.finish_reason.as_deref())
+}
+
+/// Deteksi apakah pesan pengguna murni menanyakan status/progres pekerjaan yang sedang atau telah
+/// berjalan (v0.5.37 — Masalah 3b, disiplin melapor-dulu).
+/// Mengembalikan `false` bila pesan juga mengandung perintah aksi eksplisit (mis. "sampai mana? lanjutkan ya").
+pub fn is_status_only_query(prompt: &str) -> bool {
+    let norm = normalize_ws_ascii_lower(prompt);
+    if norm.is_empty() || norm.chars().count() > 220 {
+        return false;
+    }
+    // Bila ada verba aksi/lanjutan eksplisit, ini BUKAN sekadar tanya status.
+    const ACTION_OVERRIDES: &[&str] = &[
+        "lanjutkan",
+        "lanjutin",
+        "teruskan",
+        "kerjakan",
+        "selesaikan",
+        "perbaiki",
+        "benerin",
+        "betulkan",
+        "buat ",
+        "buatkan ",
+        "tulis ",
+        "ubah ",
+        "edit ",
+        "hapus ",
+        "jalankan",
+        "mulai ",
+        "commit",
+        "deploy",
+        "install",
+        "pasang ",
+        "fix ",
+        "continue",
+        "proceed",
+        "implement",
+        "build ",
+        "run ",
+        "restart",
+        "ulangi",
+        "retry",
+    ];
+    if ACTION_OVERRIDES.iter().any(|kw| norm.contains(kw)) {
+        return false;
+    }
+    const STATUS_PHRASES: &[&str] = &[
+        "sampai mana",
+        "sampe mana",
+        "udah selesai belum",
+        "sudah selesai belum",
+        "udah belum",
+        "sudah belum",
+        "udah kelar belum",
+        "sudah kelar belum",
+        "gimana progres",
+        "bagaimana progres",
+        "progresnya",
+        "progressnya",
+        "progress nya",
+        "statusnya",
+        "status nya",
+        "cek status",
+        "cek lagi status",
+        "lagi ngapain",
+        "masih jalan",
+        "masih proses",
+        "udah beres belum",
+        "sudah beres belum",
+        "sudah sampai mana",
+        "udah sampai mana",
+        "where are we",
+        "how far along",
+        "are you done",
+        "is it done",
+        "status update",
+        "any update",
+    ];
+    STATUS_PHRASES.iter().any(|p| norm.contains(p))
+}
+
+/// Tool yang diblokir pada giliran pertanyaan status murni (disiplin melapor-dulu, Masalah 3b).
+pub fn is_status_query_blocked_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "write_file"
+            | "run_shell"
+            | "bg_start"
+            | "git_commit"
+            | "lsp_rename"
+            | "delegate"
+            | "orchestrate"
+            | "manage_cron"
+    )
+}
+
+/// Deteksi deterministik apakah prompt merupakan pekerjaan besar / multi-tahap yang wajib dipecah
+/// menjadi todo terlihat (`update_plan`) dan ditutup per tahap (v0.5.37 — Masalah 2).
+/// Mengembalikan `false` pada tugas singkat, tanya-jawab, edit 1 file, serta skenario regresi A+B & Resume E.
+pub fn is_large_multistage_task(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || is_status_only_query(trimmed) {
+        return false;
+    }
+    let norm = normalize_ws_ascii_lower(trimmed);
+    let char_len = trimmed.chars().count();
+
+    // Hitung butir bernomor/bullet pada prompt (mis. `1. ...`, `- ...`, `Tahap 1`, `Fase 1`).
+    let bullet_lines = trimmed
+        .lines()
+        .filter(|line| {
+            let l = line.trim_start();
+            l.starts_with("- ")
+                || l.starts_with("* ")
+                || (l.len() >= 3
+                    && l.as_bytes()[0].is_ascii_digit()
+                    && (l.as_bytes()[1] == b'.' || l.as_bytes()[1] == b')'))
+        })
+        .count();
+    if bullet_lines >= 3 && char_len >= 120 {
+        return true;
+    }
+
+    let explicit_phase_cues = [
+        "tahap 1",
+        "fase ",
+        "phase ",
+        "milestone",
+        "roadmap",
+        "bertahap",
+        "per tahap",
+        "end-to-end",
+        "end to end",
+        "dari nol",
+        "from scratch",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+    if explicit_phase_cues && char_len >= 120 {
+        return true;
+    }
+
+    if char_len >= 260 && prompt_requests_file_change(trimmed) {
+        let multi_scope_cues = [
+            "web ui",
+            "frontend",
+            "backend",
+            "dashboard",
+            "halaman",
+            "endpoint",
+            "modul",
+            "komponen",
+            "arsitektur",
+            "refactor",
+            "migrasi",
+            "seluruh",
+            "semua ",
+            "beberapa ",
+            "bangun ",
+            "aplikasi",
+            "sistem ",
+        ]
+        .iter()
+        .filter(|kw| norm.contains(**kw))
+        .count();
+        if multi_scope_cues >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Format daftar langkah `update_plan` yang masih aktif untuk injeksi konteks lintas langkah /
+/// pasca-kompresi (v0.5.37 — Masalah 2, diadaptasi dari Hermes `tools/todo_tool.py::format_for_injection`).
+/// Mengembalikan `None` bila kosong atau seluruh langkah sudah `done`.
+pub fn format_active_plan_for_injection(
+    steps: &[crate::tools::plan::PlanStep],
+) -> Option<String> {
+    if steps.is_empty() || steps.iter().all(|s| s.status == "done") {
+        return None;
+    }
+    let done = steps.iter().filter(|s| s.status == "done").count();
+    let mut lines = vec![format!("Progres rencana: {done}/{} tahap selesai", steps.len())];
+    for (idx, s) in steps.iter().enumerate() {
+        let mark = match s.status.as_str() {
+            "done" => "[x]",
+            "in_progress" => "[>]",
+            _ => "[ ]",
+        };
+        lines.push(format!("{}. {mark} {} ({})", idx + 1, s.step, s.status));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Bangun ringkasan checkpoint deterministik saat giliran ditutup aman menjelang batas waktu
+/// (fallback bila panggilan ringkasan model gagal/habis waktu, v0.5.37 — Masalah 1).
+pub fn build_time_budget_checkpoint_summary(
+    reason: &str,
+    plan_steps: &[crate::tools::plan::PlanStep],
+    edited_files: &[String],
+    actions: &[ToolActionEvent],
+) -> String {
+    let mut out = format!(
+        "{TURN_CHECKPOINT_HEADER} Giliran ditutup aman sebelum batas waktu ({reason}) agar progres tersimpan dan mudah dilanjutkan.\n"
+    );
+    let done_steps: Vec<&str> = plan_steps
+        .iter()
+        .filter(|s| s.status == "done")
+        .map(|s| s.step.as_str())
+        .collect();
+    let remaining_steps: Vec<String> = plan_steps
+        .iter()
+        .filter(|s| s.status != "done")
+        .map(|s| format!("{} [{}]", s.step, s.status))
+        .collect();
+
+    out.push_str("\n**Yang sudah selesai:**\n");
+    if !done_steps.is_empty() {
+        for s in &done_steps {
+            out.push_str(&format!("- {s}\n"));
+        }
+    }
+    if !edited_files.is_empty() {
+        out.push_str(&format!(
+            "- Berkas yang diubah ({}): {}\n",
+            edited_files.len(),
+            edited_files.join(", ")
+        ));
+    }
+    if done_steps.is_empty() && edited_files.is_empty() {
+        out.push_str(&format!(
+            "- {} aksi tool telah dijalankan pada giliran ini.\n",
+            actions.len()
+        ));
+    }
+
+    out.push_str("\n**Yang belum selesai:**\n");
+    if !remaining_steps.is_empty() {
+        for s in &remaining_steps {
+            out.push_str(&format!("- {s}\n"));
+        }
+    } else {
+        out.push_str("- Pekerjaan lanjutan serta verifikasi akhir masih perlu dituntaskan.\n");
+    }
+
+    out.push_str("\n**Langkah berikutnya:**\n");
+    if let Some(next_step) = plan_steps.iter().find(|s| s.status != "done") {
+        out.push_str(&format!(
+            "- Balas \"Lanjutkan\" untuk meneruskan langsung dari tahap: {}\n",
+            next_step.step
+        ));
+    } else {
+        out.push_str("- Balas \"Lanjutkan\" untuk menyambung dari checkpoint ini tanpa mengulang langkah selesai.\n");
+    }
+    out.trim_end().to_string()
+}
+
+/// Evaluasi deteksi `deterministic_empty` (v0.5.37 — diadaptasi dari Hermes `agent/empty_response_guard.py`):
+/// true bila terdapat >= 2 percobaan kosong beruntun dengan tanda tangan `(model, finish_reason)` identik
+/// yang semuanya terbukti output 0 token (baik lewat usage maupun tanpa konten).
+pub fn is_deterministic_empty_streak(attempts: &[(String, String, bool, bool)]) -> bool {
+    if attempts.len() < 2 {
+        return false;
+    }
+    let first = &attempts[0];
+    let same_sig = attempts
+        .iter()
+        .all(|a| a.0 == first.0 && a.1 == first.1);
+    let usage_zero = attempts.iter().all(|a| a.2 && a.3);
+    let absent_zero = attempts.iter().all(|a| !a.2 && a.3);
+    same_sig && (usage_zero || absent_zero)
 }
 
 /// Catatan terlihat yang direkam di transkrip & log sesi saat pengguna menonaktifkan gerbang skill
@@ -952,6 +1240,29 @@ async fn run_turn_inner(
     ui: Option<mpsc::Sender<UiEvent>>,
     mode: TurnMode,
 ) -> Result<(String, Option<Usage>)> {
+    // Sisipkan kanal `ui_tx` pada salinan lokal `Ctx` agar tool delegasi paralel (`delegate`)
+    // dapat meneruskan progres live ke induk/Telegram tanpa mengubah tanda tangan fungsi (Masalah 3 & 6).
+    let run_ctx = ctx.clone().with_ui_tx(ui.clone());
+    let ctx = &run_ctx;
+
+    // Hidrasi fakta lingkungan terverifikasi dari SQLite (Masalah 9 — selamat dari `/resume`).
+    if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+        if let Ok(mut ef) = ctx.env_facts.lock() {
+            ef.hydrate_from_store(store, sid);
+        }
+    }
+    // Muat checkpoint giliran sebelumnya yang belum selesai bila ada (Masalah 1).
+    let pending_checkpoint = if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+        store.latest_unconsumed_checkpoint(sid).ok().flatten()
+    } else {
+        None
+    };
+
+    // Klasifikasi disiplin melapor-dulu (Masalah 3b) & pemecahan bertahap wajib (Masalah 2).
+    let status_only_turn = mode == TurnMode::Execute && is_status_only_query(user_prompt);
+    let large_multistage_turn =
+        mode == TurnMode::Execute && !status_only_turn && is_large_multistage_task(user_prompt);
+
     // Progressive Disclosure (tiered toolsets + MCP >15 on-demand index + Skills System + Lean Resume v0.5.7):
     // Pada sesi RESUME (`ctx.is_resumed_session && !messages.is_empty()`), pakai toolset awal super-ramping
     // agar lantai token resume turun drastis sementara seluruh tool tetap dapat diaktifkan di giliran yang sama.
@@ -960,7 +1271,7 @@ async fn run_turn_inner(
     let lean_resume = ctx.is_resumed_session && !messages.is_empty();
     // Perbaikan 2 (v0.5.11) + Perbaikan 1 (v0.5.13): klasifikasi jenis tugas di level harness
     // untuk gerbang skill; instruksi eksplisit pengguna pada giliran berjalan selalu menang.
-    let raw_required_skill = if mode == TurnMode::Execute && ctx.guard.enabled {
+    let raw_required_skill = if mode == TurnMode::Execute && ctx.guard.enabled && !status_only_turn {
         classify_required_skill_for_turn_raw(user_prompt, &installed_skills)
     } else {
         None
@@ -986,6 +1297,9 @@ async fn run_turn_inner(
         if required_skill.is_some() {
             s.insert("skills_view".to_string());
         }
+        if large_multistage_turn {
+            s.insert("plan".to_string());
+        }
         if skill_gate_opted_out {
             s.remove("skills_view");
         }
@@ -995,6 +1309,9 @@ async fn run_turn_inner(
             crate::tools::toolsets::select_initial_toolsets(user_prompt, &ctx.cwd, has_mcp, mode);
         if !installed_skills.is_empty() && !skill_gate_opted_out {
             s.insert("skills_view".to_string());
+        }
+        if large_multistage_turn {
+            s.insert("plan".to_string());
         }
         if skill_gate_opted_out {
             s.remove("skills_view");
@@ -1295,6 +1612,8 @@ async fn run_turn_inner(
     let mut anti_spin_reminded = false;
     let mut turn_actions: Vec<ToolActionEvent> = Vec::new();
     let mut forced_stop_reason: Option<String> = None;
+    let mut is_time_budget_checkpoint = false;
+    let mut large_plan_reminded = false;
     let mut loaded_skills_in_turn: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut skill_gate_fired = false;
@@ -1339,6 +1658,31 @@ async fn run_turn_inner(
     for step in 0usize.. {
         if has_step_cap && step >= max_steps {
             break;
+        }
+        // Masalah 1 (v0.5.37): penutupan checkpoint aman menjelang batas waktu giliran jam-dinding
+        // (BUKAN max_steps!) agar giliran panjang tidak pernah mati senyap di pagu gateway 900s.
+        if step > 0 {
+            if let Some(deadline) = ctx.turn_deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining <= std::time::Duration::from_secs(ctx.turn_wrapup_window_secs) {
+                    is_time_budget_checkpoint = true;
+                    forced_stop_reason = Some(format!(
+                        "mendekati batas waktu giliran (sisa ~{} detik)",
+                        remaining.as_secs()
+                    ));
+                    let info_note = format!(
+                        "✦ Mendekati batas waktu giliran (sisa ~{} dtk) — menyimpan checkpoint & menyusun ringkasan penutup…",
+                        remaining.as_secs()
+                    );
+                    match &ui {
+                        Some(tx) => {
+                            let _ = tx.send(UiEvent::Info(info_note)).await;
+                        }
+                        None => eprintln!("[selen] {info_note}"),
+                    }
+                    break;
+                }
+            }
         }
         // Perbaikan 1 (v0.5.9) — Prune lebih dini hasil `skill_view` lama (di luar 2 pesan terakhir =
         // tepat sesudah model memakainya di 1 giliran berikutnya) ke stub ringkas + arsip byte-exact
@@ -1467,13 +1811,17 @@ async fn run_turn_inner(
                 }
             }
         }
-        // v0.5.17 Masalah 1 + v0.5.34: loop pemulihan panggilan API di dalam langkah yang sama agar
-        // stream macet (>90s/180s), koneksi putus tengah jalan, 429/5xx sementara, 413 overflow,
-        // atau penyelesaian model kosong nol-konten (maks tepat 1x retry) pulih tanpa mengulang
-        // langkah sebelumnya maupun mencemari riwayat percakapan!
+        // v0.5.17 Masalah 1 + v0.5.34 + v0.5.37 Masalah 7:
+        // Loop pemulihan panggilan API di dalam langkah yang sama (stream macet, putus jaringan,
+        // 429/5xx, 413 overflow, serta tangga retry berjenjang untuk respons model kosong beruntun
+        // dengan jejak audit `assistant_attempts` per percobaan ala DeepSeek Harness & deteksi
+        // deterministic-empty + request-only retry nudge ala Hermes `turn_empty_response.py`).
         let mut api_retry_count: usize = 0;
         let mut overflow_compactions: usize = 0;
         let mut empty_reply_retries: usize = 0;
+        let mut empty_retry_nudge = false;
+        let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
+        let empty_retry_limit = ctx.guard.empty_reply_max_retries;
         let (reply, breakdown) = loop {
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
@@ -1516,6 +1864,85 @@ async fn run_turn_inner(
                 }
                 snap
             };
+            // Suntikan kondisional snapshot-only (v0.5.37 — 0 byte pada tugas ringan A+B & Resume E!):
+            // (a) Workspace tambahan terdeklarasi (Masalah 4)
+            // (b) Fakta lingkungan sesi terverifikasi (Masalah 9)
+            // (c) Rencana tahap aktif `update_plan` (Masalah 2)
+            // (d) Checkpoint giliran sebelumnya yang belum tuntas (Masalah 1)
+            // (e) Kewajiban pecah tahap untuk pekerjaan besar (Masalah 2)
+            // (f) Disiplin melapor-dulu untuk pertanyaan status murni (Masalah 3b)
+            let mut cond_sections: Vec<String> = Vec::new();
+            let extra_ws = ctx.extra_workspaces_snapshot();
+            if !extra_ws.is_empty() {
+                let list: Vec<String> = extra_ws.iter().map(|p| p.display().to_string()).collect();
+                cond_sections.push(format!(
+                    "--- Workspace Tambahan Terdeklarasi ---\nTool berkas (`read_file`, `edit_file`, `write_file`, `list_files`, `search_text`) sah mengakses folder berikut selain `cwd`: {}",
+                    list.join(", ")
+                ));
+            }
+            if let Some(ef_block) = ctx
+                .env_facts
+                .lock()
+                .ok()
+                .and_then(|ef| ef.format_for_snapshot())
+            {
+                cond_sections.push(format!(
+                    "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
+                ));
+            }
+            if let Some(plan_block) = ctx
+                .plan_state
+                .lock()
+                .ok()
+                .and_then(|st| format_active_plan_for_injection(&st))
+            {
+                cond_sections.push(format!("--- Rencana Tahap Aktif ---\n{plan_block}"));
+            }
+            if let Some(ref cp) = pending_checkpoint {
+                let cp_clip: String = cp.summary.chars().take(1200).collect();
+                cond_sections.push(format!(
+                    "--- Checkpoint Giliran Sebelumnya (Sambung Dari Sini) ---\n{cp_clip}"
+                ));
+            }
+            if large_multistage_turn {
+                let has_plan_now = ctx
+                    .plan_state
+                    .lock()
+                    .map(|st| !st.is_empty())
+                    .unwrap_or(false);
+                if !has_plan_now {
+                    cond_sections.push(
+                        "[DISIPLIN TUGAS BERTAHAP (WAJIB)] Pekerjaan ini terdeteksi besar/multi-tahap. \
+                         WAJIB pecah dulu menjadi daftar tahap terlihat memakai `update_plan` (\"ini dulu, ini dulu\") \
+                         sebelum eksekusi panjang, perbarui status tiap tahap (`in_progress` -> `done`), dan tutup \
+                         setiap tahap dengan ringkasan singkat hasil tahap sebelum lanjut ke tahap berikut."
+                            .to_string(),
+                    );
+                }
+            }
+            if status_only_turn {
+                let bg_running = ctx.bg_manager.running_count();
+                let mut status_directive = String::from(
+                    "[DISIPLIN MELAPOR-DULU (PERTANYAAN STATUS)] Pengguna hanya menanyakan status/progres saat ini. \
+                     JAWAB LANGSUNG dengan laporan ringkas keadaan terakhir (apa yang sudah selesai, tahap aktif saat ini, \
+                     dan apa yang tersisa) TANPA menjalankan pekerjaan baru, edit berkas, atau perintah shell berat. \
+                     Pekerjaan lanjutan HANYA dilakukan bila pengguna mengirim perintah lanjutan berikutnya.",
+                );
+                if bg_running > 0 {
+                    status_directive.push_str(&format!(
+                        "\nCatatan: ada {bg_running} proses latar aktif di `bg_manager` (boleh cek baca-saja via `bg_status`/`bg_output` bila perlu)."
+                    ));
+                }
+                cond_sections.push(status_directive);
+            }
+            if !cond_sections.is_empty() {
+                let pos = if snapshot.first().map(|m| m.role == Role::System).unwrap_or(false) {
+                    1
+                } else {
+                    0
+                };
+                snapshot.insert(pos, Message::text(Role::System, cond_sections.join("\n\n")));
+            }
             // PLAN_NOTE hanya disisipkan sementara pada snapshot giliran Plan (tidak
             // disimpan ke riwayat/DB) agar giliran Execute berikutnya tidak ikut
             // terlarang menulis.
@@ -1526,6 +1953,16 @@ async fn run_turn_inner(
                     0
                 };
                 snapshot.insert(pos, Message::text(Role::System, PLAN_NOTE));
+            }
+            // Request-only retry nudge (tidak pernah disimpan ke riwayat `messages`/DB — acuan Hermes
+            // `turn_empty_response.py::add_empty_response_retry_hint`) saat terjadi kosong beruntun >= 2.
+            if empty_retry_nudge {
+                snapshot.push(Message::text(
+                    Role::User,
+                    "[Lanjutkan] Respons sebelumnya kosong tanpa teks atau panggilan tool. \
+                     Berikan jawaban langsung yang ringkas atau panggil tool yang diperlukan untuk melangkah maju."
+                        .to_string(),
+                ));
             }
             // Tahap 0 — Instrumentasi rincian estimasi token per komponen dari snapshot AKTUAL yang dikirim!
             let breakdown = analyze_token_breakdown(&snapshot, &tools, registry.names().len());
@@ -1582,15 +2019,11 @@ async fn run_turn_inner(
             match call_res {
                 Ok(r) => {
                     consecutive_stale_streams = 0;
-                    // v0.5.34: Retry otomatis TEPAT SATU KALI untuk langkah model kosong nol-konten
-                    // (tanpa teks, tanpa tool call, dan bukan terpotong `finish_reason=length`/`max_tokens`).
-                    // Percobaan ke-1 tetap dihitung secara jujur pada `usage` & `call_token_metrics`,
-                    // dicatat pada jejak `UiEvent::Info`/stderr & `audit.jsonl`, lalu langkah yang sama
-                    // diulang 1x dengan konteks identik tanpa menambah pesan palsu ke riwayat.
-                    if is_empty_zero_content_reply(&r)
-                        && empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
-                    {
-                        empty_reply_retries += 1;
+                    // v0.5.34 + v0.5.37 Masalah 7: Tangga retry berjenjang untuk langkah model kosong nol-konten
+                    // dengan catatan `assistant_attempts` per percobaan (DeepSeek Harness `assistant/attempt`)
+                    // + deteksi deterministic-empty & request-only retry nudge (Hermes `turn_empty_response.py`
+                    // & `empty_response_guard.py`).
+                    if is_empty_zero_content_reply(&r) {
                         let (served_opt, was_fb, _) = ctx
                             .router_telemetry
                             .as_ref()
@@ -1600,53 +2033,130 @@ async fn run_turn_inner(
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| provider.model_name());
-                        let empty_kind = if was_fb { "fallback" } else { "main" };
-                        persist_usage_kind(ctx, empty_model, r.usage, empty_kind);
+                        let fr_str = r.finish_reason.clone().unwrap_or_default();
+                        let (act_in, act_out) = r
+                            .usage
+                            .map(|u| (u.input_tokens, u.output_tokens))
+                            .unwrap_or((0, 0));
+                        let usage_present = r.usage.is_some() && act_in > 0;
+                        let zero_output = act_out == 0;
+                        empty_attempt_sigs.push((
+                            empty_model.to_string(),
+                            fr_str.clone(),
+                            usage_present,
+                            zero_output,
+                        ));
+                        let det_empty = is_deterministic_empty_streak(&empty_attempt_sigs);
+                        // Jika sudah mencapai batas retry ATAU deterministic-empty sudah dicoba dengan nudge,
+                        // hentikan retry dan biarkan jalur terminal di bawah memasang penutup teraudit.
+                        let can_retry = empty_reply_retries < empty_retry_limit
+                            && !(det_empty && empty_retry_nudge);
+                        if can_retry {
+                            empty_reply_retries += 1;
+                            let empty_kind = if was_fb { "fallback" } else { "main" };
+                            persist_usage_kind(ctx, empty_model, r.usage, empty_kind);
+                            // Jeda backoff berjenjang dengan jitter (0ms bila `api_retry_base_delay_ms == 0`).
+                            let backoff_ms = if ctx.api_retry_base_delay_ms == 0 {
+                                0
+                            } else {
+                                let tier_base = match empty_reply_retries {
+                                    1 => (ctx.api_retry_base_delay_ms / 2).clamp(250, 1_000),
+                                    2 => ctx.api_retry_base_delay_ms.min(2_500),
+                                    _ => ctx.api_retry_base_delay_ms.saturating_mul(2).min(5_000),
+                                };
+                                jittered_backoff_ms(1, tier_base, 5_000)
+                            };
+                            let use_nudge_next = empty_reply_retries >= 2 || det_empty;
+                            empty_retry_nudge = use_nudge_next;
+                            let detail_str = format!(
+                                "attempt={empty_reply_retries}/{empty_retry_limit} model={empty_model} finish={fr_str} det_empty={det_empty} nudge_next={use_nudge_next} backoff_ms={backoff_ms}"
+                            );
+                            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                let _ = store.record_call_token_metric(&crate::store::CallTokenMetric {
+                                    session_id: sid.clone(),
+                                    model: empty_model.to_string(),
+                                    est_system_tokens: breakdown.system_tokens,
+                                    est_tools_tokens: breakdown.tools_tokens,
+                                    est_history_tokens: breakdown.conversation_tokens,
+                                    est_tool_results_tokens: breakdown.tool_results_tokens,
+                                    actual_input_tokens: act_in,
+                                    actual_output_tokens: act_out,
+                                    active_tools_count: breakdown.active_tools,
+                                    pruned_count: pruned_now,
+                                    deduped_count: last_step_deduped,
+                                });
+                                let _ = store.record_assistant_attempt(
+                                    &crate::store::AssistantAttemptRecord {
+                                        id: 0,
+                                        session_id: sid.clone(),
+                                        step_idx: step + 1,
+                                        attempt_idx: empty_reply_retries,
+                                        model: empty_model.to_string(),
+                                        finish_reason: fr_str.clone(),
+                                        input_tokens: act_in,
+                                        output_tokens: act_out,
+                                        outcome: "empty_retry".to_string(),
+                                        backoff_ms,
+                                        detail: detail_str.clone(),
+                                        created_at: String::new(),
+                                    },
+                                );
+                            }
+                            if let Some(u) = r.usage {
+                                turn_usage.input_tokens += u.input_tokens;
+                                turn_usage.output_tokens += u.output_tokens;
+                                turn_usage.cache_read_tokens += u.cache_read_tokens;
+                                turn_usage.cache_write_tokens += u.cache_write_tokens;
+                                have_usage = true;
+                            }
+                            ctx.sandbox.record_audit(
+                                "empty_reply_retry",
+                                &format!("session={sid_for_archive} step={}", step + 1),
+                                true,
+                                &detail_str,
+                            );
+                            let note = format!(
+                                "{EMPTY_REPLY_RETRY_NOTE_PREFIX} (langkah {}) — mencoba ulang otomatis ({empty_reply_retries}/{empty_retry_limit})…",
+                                step + 1
+                            );
+                            match &ui {
+                                Some(tx) => {
+                                    let _ = tx.send(UiEvent::Info(note)).await;
+                                }
+                                None => eprintln!("[selen] {note}"),
+                            }
+                            if backoff_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
+                                    .await;
+                            }
+                            continue;
+                        }
+                    } else if empty_reply_retries > 0 {
+                        // Pemulihan berhasil setelah 1+ percobaan kosong — catat bukti `empty_recovered`!
                         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
                             let (act_in, act_out) = r
                                 .usage
                                 .map(|u| (u.input_tokens, u.output_tokens))
                                 .unwrap_or((0, 0));
-                            let _ = store.record_call_token_metric(&crate::store::CallTokenMetric {
-                                session_id: sid.clone(),
-                                model: empty_model.to_string(),
-                                est_system_tokens: breakdown.system_tokens,
-                                est_tools_tokens: breakdown.tools_tokens,
-                                est_history_tokens: breakdown.conversation_tokens,
-                                est_tool_results_tokens: breakdown.tool_results_tokens,
-                                actual_input_tokens: act_in,
-                                actual_output_tokens: act_out,
-                                active_tools_count: breakdown.active_tools,
-                                pruned_count: pruned_now,
-                                deduped_count: last_step_deduped,
-                            });
+                            let _ = store.record_assistant_attempt(
+                                &crate::store::AssistantAttemptRecord {
+                                    id: 0,
+                                    session_id: sid.clone(),
+                                    step_idx: step + 1,
+                                    attempt_idx: empty_reply_retries + 1,
+                                    model: provider.model_name().to_string(),
+                                    finish_reason: r.finish_reason.clone().unwrap_or_default(),
+                                    input_tokens: act_in,
+                                    output_tokens: act_out,
+                                    outcome: "empty_recovered".to_string(),
+                                    backoff_ms: 0,
+                                    detail: format!(
+                                        "pulih sesudah {empty_reply_retries} retry (nudge={empty_retry_nudge})"
+                                    ),
+                                    created_at: String::new(),
+                                },
+                            );
                         }
-                        if let Some(u) = r.usage {
-                            turn_usage.input_tokens += u.input_tokens;
-                            turn_usage.output_tokens += u.output_tokens;
-                            turn_usage.cache_read_tokens += u.cache_read_tokens;
-                            turn_usage.cache_write_tokens += u.cache_write_tokens;
-                            have_usage = true;
-                        }
-                        ctx.sandbox.record_audit(
-                            "empty_reply_retry",
-                            &format!("session={sid_for_archive} step={}", step + 1),
-                            true,
-                            &format!(
-                                "attempt={empty_reply_retries}/{MAX_EMPTY_REPLY_RETRIES} model={empty_model}"
-                            ),
-                        );
-                        let note = format!(
-                            "{EMPTY_REPLY_RETRY_NOTE_PREFIX} (langkah {}) — mencoba ulang otomatis ({empty_reply_retries}/{MAX_EMPTY_REPLY_RETRIES})…",
-                            step + 1
-                        );
-                        match &ui {
-                            Some(tx) => {
-                                let _ = tx.send(UiEvent::Info(note)).await;
-                            }
-                            None => eprintln!("[selen] {note}"),
-                        }
-                        continue;
                     }
                     break (r, breakdown);
                 }
@@ -1858,6 +2368,37 @@ async fn run_turn_inner(
                     &reply.text,
                 )
             } else {
+                let total_attempts = empty_reply_retries + 1;
+                let fr_str = reply.finish_reason.clone().unwrap_or_default();
+                let (act_in, act_out) = reply
+                    .usage
+                    .map(|u| (u.input_tokens, u.output_tokens))
+                    .unwrap_or((0, 0));
+                let term_detail = format!(
+                    "terminal setelah {total_attempts} percobaan ({empty_reply_retries} retry, model={actual_model}, finish={fr_str})"
+                );
+                if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                    let _ = store.record_assistant_attempt(&crate::store::AssistantAttemptRecord {
+                        id: 0,
+                        session_id: sid.clone(),
+                        step_idx: step + 1,
+                        attempt_idx: total_attempts,
+                        model: actual_model.to_string(),
+                        finish_reason: fr_str.clone(),
+                        input_tokens: act_in,
+                        output_tokens: act_out,
+                        outcome: "empty_terminal".to_string(),
+                        backoff_ms: 0,
+                        detail: term_detail.clone(),
+                        created_at: String::new(),
+                    });
+                }
+                ctx.sandbox.record_audit(
+                    "empty_reply_terminal",
+                    &format!("session={sid_for_archive} step={}", step + 1),
+                    false,
+                    &term_detail,
+                );
                 let applied = if corrector.edited_files.is_empty() {
                     "belum ada perubahan berkas".to_string()
                 } else {
@@ -1865,7 +2406,9 @@ async fn run_turn_inner(
                 };
                 format!(
                     "[Respons model kosong] Model tidak menghasilkan teks maupun aksi tool pada langkah ini.\n\
-                     - Sudah diterapkan di giliran ini: {applied}"
+                     - Jejak percobaan: {total_attempts} percobaan pada `{actual_model}` (finish_reason=`{}`)\n\
+                     - Sudah diterapkan di giliran ini: {applied}",
+                    if fr_str.is_empty() { "-" } else { fr_str.as_str() }
                 )
             };
             let delta_to_emit = if !reply.text.trim().is_empty()
@@ -2087,6 +2630,13 @@ async fn run_turn_inner(
             // sesudah sesi berakhir atau setiap 15 giliran tuntas oleh runner (CLI/TUI/Telegram)
             // memakai model aux (`[aux] review_model` / `compression_model`), tidak lagi
             // memblokir giliran aktif ataupun memakai model utama secara diam-diam.
+            // Tandai checkpoint giliran sebelumnya sudah dilanjutkan (Masalah 1 v0.5.37)
+            // hanya bila giliran ini bukan sekadar pertanyaan status dan selesai secara normal.
+            if !status_only_turn {
+                if let (Some(store), Some(cp)) = (&ctx.store, &pending_checkpoint) {
+                    let _ = store.mark_checkpoint_consumed(cp.id);
+                }
+            }
             let _ = (tool_calls_executed, skill_touched_in_turn);
             if let Some(tx) = &ui {
                 let reported = reply
@@ -2126,6 +2676,7 @@ async fn run_turn_inner(
         let mut step_had_progress = false;
         let mut step_asked_user = false;
         let parallel_batch_ok = ctx.hooks.is_empty()
+            && !status_only_turn
             && (mode != TurnMode::Plan
                 || reply.tool_calls.iter().all(|c| is_read_only(&c.name)))
             && can_run_tool_batch_in_parallel(&reply.tool_calls, ctx.approver.auto_yes());
@@ -2147,7 +2698,16 @@ async fn run_turn_inner(
                     None
                 };
                 if ctx.guard.enabled {
-                    if let Some(dedup_stub) = dedup.check_hit(&call.name, &call.args, &ctx.cwd) {
+                    if let Some(doomed_msg) = ctx
+                        .env_facts
+                        .lock()
+                        .ok()
+                        .and_then(|ef| ef.check_doomed_call(&call.name, &call.args, &ctx.cwd))
+                    {
+                        last_step_deduped += 1;
+                        precomputed_parallel[idx] = Some((doomed_msg, false, true));
+                        continue;
+                    } else if let Some(dedup_stub) = dedup.check_hit(&call.name, &call.args, &ctx.cwd) {
                         last_step_deduped += 1;
                         precomputed_parallel[idx] = Some((dedup_stub, false, true));
                         continue;
@@ -2285,6 +2845,18 @@ async fn run_turn_inner(
                         ),
                         false,
                     )
+                } else if status_only_turn && is_status_query_blocked_tool(&call.name) {
+                    // Masalah 3b (v0.5.37): disiplin melapor-dulu — pertanyaan status tidak boleh
+                    // langsung memicu edit/shell/delegasi pekerjaan baru.
+                    (
+                        format!(
+                            "ERROR: giliran ini adalah pertanyaan status (disiplin melapor-dulu) — \
+                             tool '{}' ditahan. Laporkan keadaan saat ini terlebih dahulu secara ringkas \
+                             (selesai, sedang berjalan, tersisa); pekerjaan lanjutan hanya atas perintah berikutnya.",
+                            call.name
+                        ),
+                        true,
+                    )
                 } else if mode == TurnMode::Plan
                     && !is_read_only(&call.name)
                     && call.name != "ask_user"
@@ -2383,7 +2955,15 @@ async fn run_turn_inner(
                     } else {
                         None
                     };
-                    if let Some(dedup_stub) = dedup.check_hit(&call.name, &call.args, &ctx.cwd) {
+                    if let Some(doomed_msg) = ctx
+                        .env_facts
+                        .lock()
+                        .ok()
+                        .and_then(|ef| ef.check_doomed_call(&call.name, &call.args, &ctx.cwd))
+                    {
+                        last_step_deduped += 1;
+                        (doomed_msg, false)
+                    } else if let Some(dedup_stub) = dedup.check_hit(&call.name, &call.args, &ctx.cwd) {
                         last_step_deduped += 1;
                         (dedup_stub, false)
                     } else if let Some(vpath) = vendor_read_rel.filter(|_| vendor_reads_in_turn >= 1)
@@ -2589,6 +3169,28 @@ async fn run_turn_inner(
                 is_error,
                 step + 1,
             );
+            // Masalah 9 (v0.5.37): rekam fakta lingkungan terverifikasi per sesi (mis. folder bukan
+            // repo git exit 128, biner tidak terpasang exit 127) & persist ke SQLite.
+            if matches!(
+                call.name.as_str(),
+                "run_shell" | "git_status" | "git_diff" | "git_commit" | "delegate"
+            ) {
+                let (upserts, removals) = ctx
+                    .env_facts
+                    .lock()
+                    .map(|mut ef| {
+                        ef.observe_tool_result(&call.name, &call.args, corrector_input, &ctx.cwd)
+                    })
+                    .unwrap_or_default();
+                if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                    for (k, v) in upserts {
+                        let _ = store.upsert_session_env_fact(sid, &k, &v);
+                    }
+                    for k in removals {
+                        let _ = store.delete_session_env_fact(sid, &k);
+                    }
+                }
+            }
             // Masalah 1 (v0.5.33): begitu berkas yang ditandai berubah selesai dibaca ulang segar
             // pada giliran ini, perbarui statusnya menjadi `Unchanged` agar langkah berikutnya
             // di giliran yang sama tidak lagi menandainya sebagai basi.
@@ -2704,8 +3306,12 @@ async fn run_turn_inner(
             }
             if call.name == "read_file" && !is_error && read_file_images.len() < 4 {
                 if let Some(rel) = call.args.get("path").and_then(|v| v.as_str()) {
-                    if let Some(pair) = crate::tools::file::load_read_file_image_block(&ctx.cwd, rel)
-                    {
+                    let extras = ctx.extra_workspaces_snapshot();
+                    if let Some(pair) = crate::tools::file::load_read_file_image_block_in_workspaces(
+                        &ctx.cwd,
+                        &extras,
+                        rel,
+                    ) {
                         read_file_images.push(pair);
                     }
                 }
@@ -2884,6 +3490,40 @@ async fn run_turn_inner(
                         let _ = tx.send(UiEvent::Info(log_line)).await;
                     }
                     None => eprintln!("{log_line}"),
+                }
+            }
+        }
+        // Masalah 2 (v0.5.37): eskalasi otomatis tengah giliran untuk pekerjaan panjang tanpa todo —
+        // bila giliran tulis sudah menumpuk >= 8 panggilan tool namun `plan_state` masih kosong,
+        // aktifkan `plan` (`update_plan`) & wajibkan pemecahan bertahap yang terlihat pengguna.
+        if !large_plan_reminded
+            && !status_only_turn
+            && mode == TurnMode::Execute
+            && turn_requests_edit
+            && tool_calls_executed >= 8
+            && registry.get("update_plan").is_some()
+        {
+            let plan_empty = ctx
+                .plan_state
+                .lock()
+                .map(|st| st.is_empty())
+                .unwrap_or(true);
+            if plan_empty {
+                large_plan_reminded = true;
+                if active_toolsets.insert("plan".to_string()) {
+                    tools = crate::tools::toolsets::active_tool_specs_for_turn(
+                        registry,
+                        &active_toolsets,
+                        &loaded_mcp_tools,
+                        mode,
+                        lean_resume,
+                    );
+                }
+                if let Some(Block::ToolResult { content, .. }) = results.last_mut() {
+                    content.push_str(
+                        "\n\n[DISIPLIN TUGAS BERTAHAP] Giliran ini sudah menjalankan banyak aksi tanpa daftar tahap terlihat. \
+                         Panggil `update_plan` sekarang untuk memecah sisa pekerjaan menjadi tahap-tahap jelas dan tutup progres per tahap.",
+                    );
                 }
             }
         }
@@ -3113,14 +3753,34 @@ async fn run_turn_inner(
         }
     }
 
-    // Perbaikan 2 (v0.5.8) + Perbaikan 1 #3 (v0.5.14) + Perbaikan 2/3/4 (v0.5.15):
-    // Giliran terpotong memakai struktur wajib opencode `MAX_STEPS_PROMPT` + pelabelan jujur SelenCode.
-    // Kalimat kegagalan nol-edit ditegakkan PASCA-GENERASI secara programatis — tidak bergantung kepatuhan model!
+    // Perbaikan 2 (v0.5.8) + Perbaikan 1 #3 (v0.5.14) + Perbaikan 2/3/4 (v0.5.15) + Masalah 1 (v0.5.37):
+    // Penutupan aman untuk giliran mendekati batas waktu jam-dinding (checkpoint persisten + ringkasan parsial)
+    // maupun batas langkah eksplisit / stagnasi.
     if let Some(stop_reason) = forced_stop_reason {
-        let zero_edit_failure = turn_requests_edit && corrector.edited_files.is_empty();
+        let zero_edit_failure =
+            !is_time_budget_checkpoint && turn_requests_edit && corrector.edited_files.is_empty();
+        let plan_snapshot: Vec<crate::tools::plan::PlanStep> = ctx
+            .plan_state
+            .lock()
+            .map(|st| st.clone())
+            .unwrap_or_default();
         let mut summary_msgs = messages.clone();
-        summary_msgs.push(Message::text(
-            Role::User,
+        let closing_prompt = if is_time_budget_checkpoint {
+            let plan_txt = format_active_plan_for_injection(&plan_snapshot)
+                .unwrap_or_else(|| "(belum ada checklist update_plan)".to_string());
+            let files_txt = if corrector.edited_files.is_empty() {
+                "(belum ada berkas diubah)".to_string()
+            } else {
+                corrector.edited_files.join(", ")
+            };
+            format!(
+                "{TURN_CHECKPOINT_HEADER} — {stop_reason}. Tool dimatikan agar giliran ditutup aman sebelum timeout gateway. \
+                 Jawab dengan teks saja (DILARANG memanggil tool). Awali dengan `{TURN_CHECKPOINT_HEADER}` dan WAJIB memuat:\n\
+                 1. **Yang sudah selesai** (sebutkan hasil & berkas nyata: {files_txt})\n\
+                 2. **Yang belum selesai** (berdasarkan progres rencana:\n{plan_txt})\n\
+                 3. **Langkah berikutnya** yang spesifik agar giliran sambungan (\"Lanjutkan\") langsung meneruskan tanpa mengulang."
+            )
+        } else {
             format!(
                 "[BATAS LANGKAH TERCAPAI — {stop_reason}] Tool dimatikan hingga input pengguna berikutnya. \
                  Jawab dengan teks saja (DILARANG memanggil tool). Jawaban WAJIB memuat: \
@@ -3128,12 +3788,25 @@ async fn run_turn_inner(
                  (2) ringkasan yang sudah dikerjakan, \
                  (3) daftar yang belum selesai, \
                  (4) rekomendasi langkah berikutnya."
-            ),
-        ));
+            )
+        };
+        summary_msgs.push(Message::text(Role::User, closing_prompt));
         let (stx, _srx) = mpsc::channel::<StreamEvent>(64);
         let p_close = provider.clone();
+        let close_timeout_secs = if is_time_budget_checkpoint {
+            ctx.turn_deadline
+                .map(|dl| {
+                    dl.saturating_duration_since(std::time::Instant::now())
+                        .as_secs()
+                        .saturating_sub(3)
+                        .clamp(3, 25)
+                })
+                .unwrap_or(20)
+        } else {
+            25
+        };
         let closing_res = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
+            std::time::Duration::from_secs(close_timeout_secs),
             p_close.stream_chat(&summary_msgs, &[], stx),
         )
         .await;
@@ -3147,8 +3820,19 @@ async fn run_turn_inner(
                     turn_usage.cache_write_tokens += u.cache_write_tokens;
                     have_usage = true;
                 }
-                rep.text.trim().to_string()
+                let txt = rep.text.trim().to_string();
+                if is_time_budget_checkpoint && !txt.starts_with(TURN_CHECKPOINT_HEADER) {
+                    format!("{TURN_CHECKPOINT_HEADER}\n\n{txt}")
+                } else {
+                    txt
+                }
             }
+            _ if is_time_budget_checkpoint => build_time_budget_checkpoint_summary(
+                &stop_reason,
+                &plan_snapshot,
+                &corrector.edited_files,
+                &turn_actions,
+            ),
             _ => build_template_closing_summary_with_status(
                 &turn_actions,
                 &stop_reason,
@@ -3167,6 +3851,27 @@ async fn run_turn_inner(
                 closing_text.push_str("\n");
                 closing_text.push_str(&test_line);
             }
+        }
+        if is_time_budget_checkpoint {
+            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                let plan_json =
+                    serde_json::to_string(&plan_snapshot).unwrap_or_else(|_| "[]".to_string());
+                let edited_json = serde_json::to_string(&corrector.edited_files)
+                    .unwrap_or_else(|_| "[]".to_string());
+                let _ = store.save_session_checkpoint(
+                    sid,
+                    &stop_reason,
+                    &closing_text,
+                    &plan_json,
+                    &edited_json,
+                );
+            }
+            ctx.sandbox.record_audit(
+                "turn_checkpoint",
+                &format!("session={sid_for_archive}"),
+                true,
+                &format!("checkpoint tersimpan aman: {stop_reason}"),
+            );
         }
         let closing_msg = Message::text(Role::Assistant, closing_text.clone());
         persist_message(ctx, &closing_msg);

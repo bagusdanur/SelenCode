@@ -1,6 +1,6 @@
 use super::{schema, str_arg, Ctx, Tool};
 use crate::providers::ToolSpec;
-use crate::security::{is_secret_file, resolve_in_sandbox};
+use crate::security::is_secret_file;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -51,7 +51,7 @@ impl Tool for SearchText {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_text".into(),
-            description: "Cari teks/regex di workspace (maks 100; dukung glob, case_insensitive, fixed_strings, context_lines, files_only).".into(),
+            description: "Cari teks/regex di workspace (maks 100; opsi glob/case/fixed/context/files_only).".into(),
             parameters: schema(
                 json!({
                     "query": {"type": "string"},
@@ -100,8 +100,7 @@ impl Tool for SearchText {
             .map_err(|e| anyhow!("regex tidak valid: {e}"))?;
 
         let sub = str_arg(&args, "path").unwrap_or(".");
-        let cwd_norm = crate::security::normalize_sandbox_path(&ctx.cwd);
-        let root = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(sub))?;
+        let root = ctx.resolve_path(std::path::Path::new(sub))?;
         let glob_filter = compile_path_glob(str_arg(&args, "glob"))?;
 
         let mut out: Vec<String> = Vec::new();
@@ -115,11 +114,8 @@ impl Tool for SearchText {
             if is_secret_file(p) {
                 continue;
             }
-            let ep = crate::security::strip_windows_verbatim(p);
-            let rel = ep
-                .strip_prefix(&cwd_norm)
-                .or_else(|_| ep.strip_prefix(&ctx.cwd))
-                .unwrap_or(ep.as_path());
+            let rel_buf = crate::security::display_path_in_workspaces(p, &ctx.cwd);
+            let rel = rel_buf.as_path();
             if !path_matches_glob(rel, &glob_filter) {
                 continue;
             }

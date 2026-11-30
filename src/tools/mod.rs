@@ -2,6 +2,8 @@ pub mod ask;
 pub mod bg;
 pub mod cron;
 pub mod delegate;
+pub mod delegation_log;
+pub mod env_facts;
 pub mod file;
 pub mod git;
 pub mod lsp;
@@ -106,6 +108,18 @@ pub struct Ctx {
     pub web_cfg: crate::config::WebCfg,
     /// Pelacak deduplikasi pembacaan berkas per sesi berbasis sidik SHA-256 (v0.5.32).
     pub read_tracker: Arc<std::sync::Mutex<read_tracker::ReadFileTracker>>,
+    /// Folder proyek/workspace tambahan yang dideklarasikan eksplisit oleh pemilik (v0.5.37 — Masalah 4).
+    pub extra_workspaces: Arc<std::sync::RwLock<Vec<PathBuf>>>,
+    /// Daftar nama env var yang diizinkan pemilik untuk diteruskan ke perintah anak tertentu (v0.5.37 — Masalah 5).
+    pub env_passthrough_allowlist: Arc<std::sync::RwLock<Vec<String>>>,
+    /// Pelacak fakta lingkungan terverifikasi per sesi (v0.5.37 — Masalah 9).
+    pub env_facts: Arc<std::sync::Mutex<env_facts::EnvFactTracker>>,
+    /// Batas waktu jam-dinding giliran opsional untuk penutupan checkpoint aman sebelum timeout gateway (v0.5.37 — Masalah 1; BUKAN max_steps).
+    pub turn_deadline: Option<std::time::Instant>,
+    /// Jendela penutupan aman sebelum `turn_deadline` dalam detik (default: 90, v0.5.37 — Masalah 1).
+    pub turn_wrapup_window_secs: u64,
+    /// Kanal `UiEvent` induk opsional agar tool paralel seperti `delegate` dapat meneruskan progres live (v0.5.37 — Masalah 3 & 6).
+    pub ui_tx: Option<tokio::sync::mpsc::Sender<crate::agent::ui::UiEvent>>,
 }
 
 impl Ctx {
@@ -146,7 +160,174 @@ impl Ctx {
             api_retry_base_delay_ms: 2_000,
             web_cfg: crate::config::WebCfg::default(),
             read_tracker: Arc::new(std::sync::Mutex::new(read_tracker::ReadFileTracker::new())),
+            extra_workspaces: Arc::new(std::sync::RwLock::new(Vec::new())),
+            env_passthrough_allowlist: Arc::new(std::sync::RwLock::new(Vec::new())),
+            env_facts: Arc::new(std::sync::Mutex::new(env_facts::EnvFactTracker::new())),
+            turn_deadline: None,
+            turn_wrapup_window_secs: 90,
+            ui_tx: None,
         }
+    }
+    pub fn with_turn_deadline(
+        mut self,
+        deadline: std::time::Instant,
+        wrapup_window_secs: u64,
+    ) -> Self {
+        self.turn_deadline = Some(deadline);
+        self.turn_wrapup_window_secs = wrapup_window_secs.max(1);
+        self
+    }
+    pub fn with_ui_tx(
+        mut self,
+        tx: Option<tokio::sync::mpsc::Sender<crate::agent::ui::UiEvent>>,
+    ) -> Self {
+        self.ui_tx = tx;
+        self
+    }
+    pub fn with_extra_workspaces(mut self, dirs: Vec<PathBuf>) -> Self {
+        let mut clean = Vec::new();
+        for d in dirs {
+            if !d.as_os_str().is_empty() {
+                let norm = crate::security::normalize_sandbox_path(&d);
+                if !clean.contains(&norm) {
+                    clean.push(norm);
+                }
+            }
+        }
+        self.extra_workspaces = Arc::new(std::sync::RwLock::new(clean));
+        self
+    }
+    pub fn with_env_passthrough_allowlist(mut self, names: Vec<String>) -> Self {
+        let mut clean = Vec::new();
+        for n in names {
+            let t = n.trim().to_string();
+            if crate::sandbox::is_valid_env_var_name(&t)
+                && !crate::sandbox::is_hard_blocked_passthrough_env(&t)
+                && !clean.iter().any(|x: &String| x.eq_ignore_ascii_case(&t))
+            {
+                clean.push(t);
+            }
+        }
+        self.env_passthrough_allowlist = Arc::new(std::sync::RwLock::new(clean));
+        self
+    }
+    /// Snapshot daftar workspace tambahan yang dideklarasikan sesi ini.
+    pub fn extra_workspaces_snapshot(&self) -> Vec<PathBuf> {
+        self.extra_workspaces
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+    /// Tambahkan folder proyek/workspace tambahan yang sah untuk seluruh tool berkas + catat audit.
+    pub fn add_extra_workspace(&self, dir: PathBuf) -> Result<PathBuf> {
+        let resolved = if dir.is_absolute() {
+            dir
+        } else {
+            self.cwd.join(dir)
+        };
+        if !resolved.is_dir() {
+            anyhow::bail!(
+                "folder workspace tambahan tidak ditemukan atau bukan direktori: {}",
+                resolved.display()
+            );
+        }
+        let norm = crate::security::normalize_sandbox_path(&resolved);
+        let mut guard = self
+            .extra_workspaces
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.contains(&norm) {
+            guard.push(norm.clone());
+        }
+        self.sandbox.record_audit(
+            "workspace_add",
+            &norm.display().to_string(),
+            true,
+            "workspace tambahan dideklarasikan untuk tool berkas",
+        );
+        Ok(norm)
+    }
+    /// Hapus folder workspace tambahan dari daftar izin sesi + catat audit.
+    pub fn remove_extra_workspace(&self, dir: &std::path::Path) -> bool {
+        let norm = crate::security::normalize_sandbox_path(dir);
+        let mut guard = self
+            .extra_workspaces
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|p| p != &norm && p != dir);
+        let removed = guard.len() < before;
+        if removed {
+            self.sandbox.record_audit(
+                "workspace_remove",
+                &norm.display().to_string(),
+                true,
+                "workspace tambahan dicabut dari sesi",
+            );
+        }
+        removed
+    }
+    /// Selesaikan path terhadap `cwd` atau workspace tambahan yang dideklarasikan (Masalah 4).
+    pub fn resolve_path(&self, path: &std::path::Path) -> Result<PathBuf> {
+        let extras = self.extra_workspaces_snapshot();
+        crate::security::resolve_in_workspaces(&self.cwd, &extras, path)
+    }
+    /// Snapshot daftar nama env var yang diizinkan pemilik untuk passthrough (Masalah 5).
+    pub fn env_passthrough_snapshot(&self) -> Vec<String> {
+        self.env_passthrough_allowlist
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+    /// Izinkan 1 nama env var di sesi ini + catat audit (nilai TIDAK PERNAH dicatat).
+    pub fn allow_env_passthrough(&self, name: &str) -> Result<String> {
+        let clean = name.trim().to_string();
+        if !crate::sandbox::is_valid_env_var_name(&clean) {
+            anyhow::bail!("nama env var tidak valid: '{clean}'");
+        }
+        if crate::sandbox::is_hard_blocked_passthrough_env(&clean) {
+            self.sandbox.record_audit(
+                "env_allow",
+                &clean,
+                false,
+                "variabel kendali sistem dilarang masuk allowlist",
+            );
+            anyhow::bail!("variabel '{clean}' tidak pernah boleh masuk daftar boleh-teruskan");
+        }
+        let mut guard = self
+            .env_passthrough_allowlist
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+            guard.push(clean.clone());
+        }
+        self.sandbox.record_audit(
+            "env_allow",
+            &clean,
+            true,
+            "nama env ditambahkan ke daftar boleh-teruskan sesi (nilai tidak dicatat)",
+        );
+        Ok(clean)
+    }
+    /// Cabut 1 nama env var dari daftar passthrough sesi + catat audit.
+    pub fn revoke_env_passthrough(&self, name: &str) -> bool {
+        let clean = name.trim();
+        let mut guard = self
+            .env_passthrough_allowlist
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|x| !x.eq_ignore_ascii_case(clean));
+        let removed = guard.len() < before;
+        if removed {
+            self.sandbox.record_audit(
+                "env_revoke",
+                clean,
+                true,
+                "nama env dicabut dari daftar boleh-teruskan sesi",
+            );
+        }
+        removed
     }
     pub fn with_web_cfg(mut self, cfg: crate::config::WebCfg) -> Self {
         self.web_cfg = cfg;

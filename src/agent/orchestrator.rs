@@ -239,6 +239,12 @@ fn child_ctx_for_role(parent_ctx: &Ctx) -> Ctx {
         api_retry_base_delay_ms: parent_ctx.api_retry_base_delay_ms,
         web_cfg: parent_ctx.web_cfg.clone(),
         read_tracker: Arc::new(Mutex::new(crate::tools::read_tracker::ReadFileTracker::new())),
+        extra_workspaces: parent_ctx.extra_workspaces.clone(),
+        env_passthrough_allowlist: parent_ctx.env_passthrough_allowlist.clone(),
+        env_facts: parent_ctx.env_facts.clone(),
+        turn_deadline: parent_ctx.turn_deadline,
+        turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
+        ui_tx: None,
     }
 }
 

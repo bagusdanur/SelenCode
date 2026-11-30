@@ -6,14 +6,16 @@
 //! Hasil digabung dengan urutan SESUAI urutan input, bukan urutan selesai;
 //! kegagalan satu anak tidak menggagalkan yang lain.
 
+use super::delegation_log::DelegationLiveLog;
 use super::{schema, Ctx, Registry, Tool};
-use crate::agent::subagent::{run_subagent, run_worktree_subagent};
+use crate::agent::subagent::{run_subagent_with_log, run_worktree_subagent_with_log};
 use crate::config::ShellCfg;
 use crate::providers::{Provider, ToolSpec};
 use crate::worktree::{apply_worktree_to_main, discard_worktree, is_git_repo};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Semaphore;
 
@@ -83,7 +85,11 @@ impl Tool for Delegate {
                     },
                     "tasks": {"type": "array", "minItems": 1, "maxItems": 5, "items": {
                         "type": "object",
-                        "properties": {"prompt": {"type": "string"}},
+                        "properties": {
+                            "prompt": {"type": "string"},
+                            "context": {"type": "string"},
+                            "dir": {"type": "string"}
+                        },
                         "required": ["prompt"]
                     }}
                 }),
@@ -118,64 +124,124 @@ impl Tool for Delegate {
                 arr.len()
             ));
         }
-        let mut prompts: Vec<String> = Vec::new();
+        struct TaskSpec {
+            prompt: String,
+            cwd_override: Option<PathBuf>,
+        }
+        let mut specs: Vec<TaskSpec> = Vec::with_capacity(arr.len());
         for (i, t) in arr.iter().enumerate() {
-            let p = t
+            let mut p = t
                 .get("prompt")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("tasks[{i}].prompt wajib string non-kosong"))?;
-            prompts.push(p);
+            if let Some(extra_ctx) = t
+                .get("context")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                p = format!("{p}\n\nKonteks tambahan:\n{extra_ctx}");
+            }
+            let cwd_override = match t
+                .get("dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(d) => {
+                    let resolved = ctx.resolve_path(std::path::Path::new(d))?;
+                    if !resolved.is_dir() {
+                        return Err(anyhow!(
+                            "tasks[{i}].dir '{}' bukan direktori valid",
+                            resolved.display()
+                        ));
+                    }
+                    Some(resolved)
+                }
+                None => None,
+            };
+            specs.push(TaskSpec {
+                prompt: p,
+                cwd_override,
+            });
         }
 
+        let delegation_id = format!("dlg-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let total_tasks = specs.len();
         let active_provider = self
             .provider
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
+        if let Some(tx) = &ctx.ui_tx {
+            let _ = tx.try_send(crate::agent::ui::UiEvent::Info(format!(
+                "✦ [subagent] menjalankan {total_tasks} tugas paralel (mode={mode}, maks konkuren={})",
+                self.max_parallel
+            )));
+        }
+
         if mode == "work" {
             ctx.sandbox.check_write_allowed("delegate_work", "worktree")?;
             if !is_git_repo(&ctx.cwd) {
                 return Err(anyhow!(
-                    "delegate mode='work' ditolak: folder '{}' bukan repositori Git — pekerja terisolasi membutuhkan Git worktree.",
+                    "delegate mode='work' ditolak: folder '{}' bukan repositori Git — pekerja terisolasi membutuhkan Git worktree. Gunakan mode='read' untuk penjelajahan paralel di folder non-Git.",
                     ctx.cwd.display()
                 ));
             }
             let semaphore = Arc::new(Semaphore::new(self.max_parallel));
             let mut futs = Vec::new();
-            for prompt in prompts.iter() {
+            let mut log_paths: Vec<PathBuf> = Vec::with_capacity(total_tasks);
+            for (idx, spec) in specs.iter().enumerate() {
                 let provider = active_provider.clone();
                 let ctx_c = ctx.clone();
                 let shell_c = self.shell_cfg.clone();
                 let sem = semaphore.clone();
-                let prompt = prompt.clone();
+                let prompt = spec.prompt.clone();
+                let live_log =
+                    DelegationLiveLog::open(&delegation_id, idx + 1, total_tasks, "work", &prompt);
+                log_paths.push(live_log.path().to_path_buf());
                 futs.push(async move {
                     let _permit = sem.acquire_owned().await.expect("semaphore delegate work");
-                    run_worktree_subagent(&provider, &ctx_c, &shell_c, &prompt).await
+                    run_worktree_subagent_with_log(
+                        &provider,
+                        &ctx_c,
+                        &shell_c,
+                        &prompt,
+                        Some(live_log),
+                    )
+                    .await
                 });
             }
             let results = futures::future::join_all(futs).await;
 
             let mut out = String::new();
-            for (i, (prompt, res)) in prompts.iter().zip(results).enumerate() {
+            for (i, ((spec, log_path), res)) in specs
+                .iter()
+                .zip(log_paths.iter())
+                .zip(results)
+                .enumerate()
+            {
                 if i > 0 {
                     out.push_str("\n\n");
                 }
                 match res {
                     Ok(worker) => {
-                        if let (Some(store), Some(sid), Some(u)) =
-                            (&ctx.store, &ctx.session_id, worker.usage)
-                        {
-                            let _ = store.record_usage_with_kind(
-                                sid,
-                                active_provider.model_name(),
-                                u.input_tokens,
-                                u.output_tokens,
-                                "delegate_work",
-                            );
-                        }
+                        let usage_note = if let Some(u) = worker.usage {
+                            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                let _ = store.record_usage_full(
+                                    sid,
+                                    active_provider.model_name(),
+                                    u,
+                                    "delegate_work",
+                                );
+                            }
+                            format!(" (token: in={}, out={})", u.input_tokens, u.output_tokens)
+                        } else {
+                            String::new()
+                        };
                         let has_changes = !worker.preview.changed_files.is_empty()
                             || !worker.preview.deleted_files.is_empty();
                         let diff_block = if worker.preview.diff_text.trim().is_empty() {
@@ -226,10 +292,11 @@ impl Tool for Delegate {
                             }
                         };
                         out.push_str(&format!(
-                            "### Pekerja {} [worktree {}]: {}\nRingkasan:\n{}\n\nStatus penerapan: {}\n\nDiff:\n```diff\n{}\n```",
+                            "### Pekerja {} [worktree {}]{usage_note}: {}\nLog live: {}\nRingkasan:\n{}\n\nStatus penerapan: {}\n\nDiff:\n```diff\n{}\n```",
                             i + 1,
                             worker.worktree_id,
-                            short_prompt(prompt),
+                            short_prompt(&spec.prompt),
+                            log_path.display(),
                             if worker.summary.trim().is_empty() {
                                 "(selesai tanpa ringkasan teks)"
                             } else {
@@ -241,9 +308,10 @@ impl Tool for Delegate {
                     }
                     Err(e) => {
                         out.push_str(&format!(
-                            "### Pekerja {}: {}\nERROR: subagent pekerja gagal: {e}",
+                            "### Pekerja {}: {}\nLog live: {}\nERROR: subagent pekerja gagal: {e}",
                             i + 1,
-                            short_prompt(prompt)
+                            short_prompt(&spec.prompt),
+                            log_path.display()
                         ));
                     }
                 }
@@ -253,50 +321,77 @@ impl Tool for Delegate {
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let mut futs = Vec::new();
-        for prompt in prompts.iter() {
+        let mut log_paths: Vec<PathBuf> = Vec::with_capacity(total_tasks);
+        for (idx, spec) in specs.iter().enumerate() {
             let provider = active_provider.clone();
             let registry = self.child_registry.clone();
             let ctx = ctx.clone();
             let sem = semaphore.clone();
-            let prompt = prompt.clone();
+            let prompt = spec.prompt.clone();
+            let cwd_override = spec.cwd_override.clone();
+            let live_log =
+                DelegationLiveLog::open(&delegation_id, idx + 1, total_tasks, "read", &prompt);
+            log_paths.push(live_log.path().to_path_buf());
             futs.push(async move {
                 // Permit ditahan selama anak berjalan; join_all tetap
                 // menjadwalkan semua, semaphore yang membatasi paralelnya.
                 let _permit = sem.acquire_owned().await.expect("semaphore delegate");
-                run_subagent(&provider, &registry, &ctx, &prompt).await
+                run_subagent_with_log(
+                    &provider,
+                    &registry,
+                    &ctx,
+                    &prompt,
+                    cwd_override,
+                    Some(live_log),
+                )
+                .await
             });
         }
         // join_all mempertahankan urutan input pada hasil.
         let results = futures::future::join_all(futs).await;
 
         let mut out = String::new();
-        for (i, (prompt, res)) in prompts.iter().zip(results).enumerate() {
+        for (i, ((spec, log_path), res)) in specs
+            .iter()
+            .zip(log_paths.iter())
+            .zip(results)
+            .enumerate()
+        {
             if i > 0 {
                 out.push_str("\n\n");
             }
-            let body = match res {
+            let (usage_note, body) = match res {
                 Ok((text, usage)) => {
-                    // Agregasi usage anak ke sesi induk (Fase 3 store):
-                    // dicatat atas nama sesi aktif agar total sesi &
-                    // ringkasan per giliran induk ikut menghitung anak.
-                    if let (Some(store), Some(sid), Some(u)) = (&ctx.store, &ctx.session_id, usage)
-                    {
-                        let _ = store.record_usage(
-                            sid,
-                            active_provider.model_name(),
-                            u.input_tokens,
-                            u.output_tokens,
-                        );
-                    }
-                    if text.trim().is_empty() {
+                    // Agregasi usage anak ke sesi induk (SQLite `usage`, kind='delegate' agar terukur per anak!).
+                    let u_note = if let Some(u) = usage {
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let _ = store.record_usage_full(
+                                sid,
+                                active_provider.model_name(),
+                                u,
+                                "delegate",
+                            );
+                        }
+                        format!(" (token: in={}, out={})", u.input_tokens, u.output_tokens)
+                    } else {
+                        String::new()
+                    };
+                    let body_txt = if text.trim().is_empty() {
                         "(subagent selesai tanpa teks jawaban)".to_string()
                     } else {
                         text
-                    }
+                    };
+                    (u_note, body_txt)
                 }
-                Err(e) => format!("ERROR: subagent gagal: {e}"),
+                Err(e) => (String::new(), format!("ERROR: subagent gagal: {e}")),
             };
-            out.push_str(&format!("### Tugas {}: {}\n{}", i + 1, short_prompt(prompt), body));
+            out.push_str(&format!(
+                "### Tugas {}{usage_note}: {}\nLog live: {}\n{}",
+                i + 1,
+                short_prompt(&spec.prompt),
+                log_path.display(),
+                body
+            ));
         }
         Ok(out)
     }

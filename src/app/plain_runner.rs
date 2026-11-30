@@ -361,6 +361,14 @@ pub(crate) async fn interactive_plain(
                 Ok(card) => println!("{}", strip_menu_markup(&card)),
                 Err(e) => eprintln!("[error] {e}"),
             },
+            SlashCommand::Workspace(arg) => match s.handle_workspace(arg.as_deref()) {
+                Ok(card) => println!("{}", strip_menu_markup(&card)),
+                Err(e) => eprintln!("[error] {e}"),
+            },
+            SlashCommand::Env(arg) => match s.handle_env(arg.as_deref()) {
+                Ok(card) => println!("{}", strip_menu_markup(&card)),
+                Err(e) => eprintln!("[error] {e}"),
+            },
             SlashCommand::Details => {
                 println!("Perintah /details hanya berlaku pada mode TUI.");
             }

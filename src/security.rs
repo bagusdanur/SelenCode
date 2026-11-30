@@ -99,18 +99,56 @@ fn normalize(p: &Path) -> PathBuf {
 /// Menolak `..` keluar, path absolut di luar cwd, dangling symlink keluar, dan
 /// mengembalikan path kanonis agar symlink ke `.env` selalu tertangkap `is_secret_file`.
 pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
+    resolve_in_workspaces(cwd, &[], path)
+}
+
+/// Selesaikan path terhadap `cwd` ATAU daftar workspace tambahan yang dideklarasikan eksplisit
+/// (v0.5.37 — Masalah 4, pola DeepSeek Harness `2026-06-17-filesystem-capability-seam.md`:
+/// memisahkan `cwd` dasar dari daftar root containment yang sah).
+/// Path di luar `cwd` maupun seluruh `extra_workspaces` — termasuk via `..` atau symlink/dangling
+/// symlink keluar — TETAP ditolak keras (`ditolak: di luar folder project`).
+pub fn resolve_in_workspaces(
+    cwd: &Path,
+    extra_workspaces: &[PathBuf],
+    path: &Path,
+) -> Result<PathBuf> {
     let cwd_abs = normalize_sandbox_path(cwd);
+    let mut allowed_roots: Vec<PathBuf> = Vec::with_capacity(1 + extra_workspaces.len());
+    allowed_roots.push(cwd_abs.clone());
+    for extra in extra_workspaces {
+        if !extra.as_os_str().is_empty() {
+            let norm = normalize_sandbox_path(extra);
+            if !allowed_roots.contains(&norm) {
+                allowed_roots.push(norm);
+            }
+        }
+    }
+    let is_inside_any = |candidate: &Path| -> bool {
+        allowed_roots.iter().any(|root| candidate.starts_with(root))
+    };
+    let roots_label = || -> String {
+        if allowed_roots.len() == 1 {
+            cwd_abs.display().to_string()
+        } else {
+            allowed_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+
     let clean_req = strip_windows_verbatim(path);
     let joined = if clean_req.is_absolute() {
         normalize(&clean_req)
     } else {
         normalize(&cwd_abs.join(&clean_req))
     };
-    if !joined.starts_with(&cwd_abs) {
+    if !is_inside_any(&joined) {
         return Err(anyhow!(
             "path '{}' ditolak: di luar folder project ({})",
             path.display(),
-            cwd_abs.display()
+            roots_label()
         ));
     }
     // Cek semua komponen yang ada di FS (termasuk dangling symlink via `symlink_metadata`)
@@ -121,7 +159,7 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
         match std::fs::symlink_metadata(&probe) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    // Symlink yang ada (termasuk dangling!): wajib terkanonisasi DAN tetap dalam cwd_abs.
+                    // Symlink yang ada (termasuk dangling!): wajib terkanonisasi DAN tetap dalam allowed_roots.
                     let real = match probe.canonicalize() {
                         Ok(r) => normalize(&strip_windows_verbatim(&r)),
                         Err(_) => {
@@ -142,7 +180,7 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
                                     .unwrap_or_else(|_| parent.to_path_buf());
                                 normalize(&parent_real.join(&target))
                             };
-                            if !resolved_link.starts_with(&cwd_abs) {
+                            if !is_inside_any(&resolved_link) {
                                 return Err(anyhow!(
                                     "path '{}' ditolak: symlink mengarah keluar folder project",
                                     path.display()
@@ -151,7 +189,7 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
                             resolved_link
                         }
                     };
-                    if !real.starts_with(&cwd_abs) {
+                    if !is_inside_any(&real) {
                         return Err(anyhow!(
                             "path '{}' ditolak: symlink mengarah keluar folder project",
                             path.display()
@@ -162,7 +200,7 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
                         final_path.push(seg);
                     }
                     let final_norm = normalize(&final_path);
-                    if !final_norm.starts_with(&cwd_abs) {
+                    if !is_inside_any(&final_norm) {
                         return Err(anyhow!(
                             "path '{}' ditolak: symlink mengarah keluar folder project",
                             path.display()
@@ -177,7 +215,7 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
                         )
                     })?;
                     let real_norm = normalize(&strip_windows_verbatim(&real));
-                    if !real_norm.starts_with(&cwd_abs) {
+                    if !is_inside_any(&real_norm) {
                         return Err(anyhow!(
                             "path '{}' ditolak: symlink mengarah keluar folder project",
                             path.display()
@@ -188,11 +226,11 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
                         final_path.push(seg);
                     }
                     let final_norm = normalize(&final_path);
-                    if !final_norm.starts_with(&cwd_abs) {
+                    if !is_inside_any(&final_norm) {
                         return Err(anyhow!(
                             "path '{}' ditolak: di luar folder project ({})",
                             path.display(),
-                            cwd_abs.display()
+                            roots_label()
                         ));
                     }
                     return Ok(final_norm);
@@ -209,6 +247,20 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(joined)
+}
+
+/// Format path tampilan untuk hasil `list_files`/`search_text`: relatif terhadap `cwd`
+/// jika berada di dalam `cwd`, atau path kanonis bersih jika berasal dari workspace tambahan.
+pub fn display_path_in_workspaces(path: &Path, cwd: &Path) -> PathBuf {
+    let cwd_norm = normalize_sandbox_path(cwd);
+    let ep = strip_windows_verbatim(path);
+    if let Ok(rel) = ep.strip_prefix(&cwd_norm) {
+        return rel.to_path_buf();
+    }
+    if let Ok(rel) = ep.strip_prefix(cwd) {
+        return rel.to_path_buf();
+    }
+    ep
 }
 
 /// Mode persetujuan tool pada sesi aktif.

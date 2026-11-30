@@ -73,6 +73,10 @@ pub enum SlashCommand {
     Sandbox(Option<String>),
     /// /cd [folder] — lihat atau pindah folder kerja aktif tanpa restart.
     Cd(Option<String>),
+    /// /workspace [list | add <folder> | rm <folder>] — deklarasikan folder proyek tambahan yang sah untuk tool berkas (v0.5.37).
+    Workspace(Option<String>),
+    /// /env [list | allow <NAMA> | rm <NAMA>] — kelola daftar nama env boleh-teruskan ke proses anak (teraudit, nilai tak dicetak, v0.5.37).
+    Env(Option<String>),
     /// /details — toggle tampilan ringkas vs detail pada baris tool di TUI.
     Details,
     /// /sessions
@@ -345,6 +349,18 @@ pub const COMMANDS: &[CommandDef] = &[
         takes_args: true,
     },
     CommandDef {
+        cmd: "/workspace",
+        args: "[list / add <folder> / rm <folder>]",
+        desc: "deklarasikan folder proyek tambahan yang sah untuk tool berkas",
+        takes_args: true,
+    },
+    CommandDef {
+        cmd: "/env",
+        args: "[list / allow <NAMA> / rm <NAMA>]",
+        desc: "kelola daftar nama env boleh-teruskan ke proses anak (teraudit)",
+        takes_args: true,
+    },
+    CommandDef {
         cmd: "/exit",
         args: "",
         desc: "keluar dari SelenCode",
@@ -418,6 +434,8 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
         "/approve" => SlashCommand::Approve(rest),
         "/sandbox" => SlashCommand::Sandbox(rest),
         "/cd" | "/cwd" => SlashCommand::Cd(rest),
+        "/workspace" | "/ws" => SlashCommand::Workspace(rest),
+        "/env" => SlashCommand::Env(rest),
         "/details" => SlashCommand::Details,
         "/sessions" => SlashCommand::Sessions,
         "/resume" => SlashCommand::Resume(rest),

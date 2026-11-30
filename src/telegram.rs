@@ -2559,6 +2559,114 @@ pub struct TgUpdate {
     pub callback_query: Option<TgCallbackQuery>,
 }
 
+/// Ekstrak ringkasan tahap aktif dari keluaran `update_plan` (v0.5.37 — Masalah 2 & 3a).
+pub fn extract_active_plan_stage(rendered_plan: &str) -> Option<String> {
+    let mut total = 0usize;
+    let mut done = 0usize;
+    let mut active_line: Option<String> = None;
+    let mut first_pending: Option<String> = None;
+    for raw in rendered_plan.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("[x] ").or_else(|| line.strip_prefix("✓ ")) {
+            total += 1;
+            done += 1;
+            let _ = rest;
+        } else if let Some(rest) = line
+            .strip_prefix("[>] ")
+            .or_else(|| line.strip_prefix("▸ "))
+            .or_else(|| line.strip_prefix("[~] "))
+        {
+            total += 1;
+            if active_line.is_none() {
+                active_line = Some(rest.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("[ ] ").or_else(|| line.strip_prefix("• ")) {
+            total += 1;
+            if first_pending.is_none() {
+                first_pending = Some(rest.trim().to_string());
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let stage = active_line.or(first_pending);
+    match stage {
+        Some(st) => {
+            let short: String = st.chars().take(72).collect();
+            Some(format!("Tahap {}/{total}: {short}", (done + 1).min(total)))
+        }
+        None => Some(format!("Rencana {done}/{total} selesai")),
+    }
+}
+
+/// Format durasi elapsed ringkas untuk tampilan progres Telegram (`45 dtk`, `3m 12d`).
+pub fn format_elapsed_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} dtk")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem:02}d")
+    }
+}
+
+/// Format status progres giliran panjang di Telegram (v0.5.37 — Masalah 3a, terinspirasi bentuk
+/// live log delegasi Hermes `delegation_live_log.py` + aturan HTML ketat Selen tanpa markdown mentah).
+#[allow(clippy::too_many_arguments)]
+pub fn format_telegram_long_progress_html(
+    step: usize,
+    active_stage: Option<&str>,
+    active_tool: Option<&str>,
+    active_subagent: Option<&str>,
+    tools_done: usize,
+    elapsed_secs: u64,
+    preview_text: &str,
+) -> String {
+    let elapsed_tag = format_elapsed_short(elapsed_secs);
+    let trimmed = preview_text.trim();
+    if !trimmed.is_empty() && active_tool.is_none() && active_subagent.is_none() {
+        let mut base = format_telegram_progress_html(step, 0, None, tools_done, trimmed);
+        if elapsed_secs >= 15 {
+            base.push_str(&format!("\n<i>Berjalan {elapsed_tag}</i>"));
+        }
+        return base;
+    }
+    let mut header_parts: Vec<String> = Vec::new();
+    if step > 0 {
+        header_parts.push(format!("langkah {step}"));
+    }
+    if elapsed_secs > 0 {
+        header_parts.push(elapsed_tag);
+    }
+    let mut out = if header_parts.is_empty() {
+        "<b>Sedang bekerja...</b>".to_string()
+    } else {
+        format!("<b>Sedang bekerja</b> <i>({})</i>", header_parts.join(" · "))
+    };
+    if let Some(stage) = active_stage.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\n▸ <b>{}</b>", escape_telegram_html(stage)));
+    }
+    if let Some(sub) = active_subagent.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\n• <code>{}</code>", escape_telegram_html(sub)));
+    }
+    if let Some(tool) = active_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((tname, tprev)) = tool.split_once(" — ") {
+            out.push_str(&format!(
+                "\n• <code>{}</code> — <code>{}</code>",
+                escape_telegram_html(tname),
+                escape_telegram_html(tprev)
+            ));
+        } else {
+            out.push_str(&format!("\n• <code>{}</code>", escape_telegram_html(tool)));
+        }
+    }
+    if tools_done > 0 {
+        out.push_str(&format!("\n<i>{tools_done} aksi tool selesai</i>"));
+    }
+    out
+}
+
 /// Format status progres live (diedit in-place pada gelembung sementara di Telegram).
 /// Rapi, teks polos terstruktur tanpa emoji dekoratif (v0.5.0).
 pub fn format_telegram_progress_html(

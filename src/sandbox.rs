@@ -137,6 +137,31 @@ pub fn detect_os_backend() -> SandboxBackend {
     }
 }
 
+/// Validasi nama environment variable untuk daftar passthrough (`^[A-Za-z_][A-Za-z0-9_]*$`).
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Daftar nama env yang TIDAK PERNAH boleh diteruskan ke proses anak (kredensial kendali bot/gateway).
+pub fn is_hard_blocked_passthrough_env(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "SELENCODE_TELEGRAM_TOKEN" | "TELEGRAM_BOT_TOKEN" | "SELENCODE_TRUST_LOCAL_CONFIG"
+    )
+}
+
 /// Apakah nama environment variable termasuk sensitif (API key, token, secret, password,
 /// kredensial cloud/DB) sehingga HARUS dibuang sebelum menjalankan subprocess agent?
 pub fn is_sensitive_env_key(key: &str) -> bool {
@@ -455,6 +480,71 @@ impl SandboxController {
         command: &str,
         cwd: &Path,
     ) -> Result<tokio::process::Command> {
+        self.prepare_shell_command_with_passthrough(action, command, cwd, &[], &[], &[])
+    }
+
+    /// Varian Sandbox v2 dengan dukungan eksplisit workspace tambahan (Masalah 4) dan
+    /// warisan env sempit & teraudit (Masalah 5, acuan Hermes `tools/env_passthrough.py`).
+    /// - `requested_passthrough`: nama env yang diminta khusus oleh perintah anak ini.
+    /// - `owner_allowlist`: daftar nama env yang telah dideklarasikan pemilik via config/sesi.
+    /// - Semua env sensitif LAIN tetap disaring seperti audit v0.5.31; nilai env TIDAK PERNAH dicetak/dicatat!
+    pub fn prepare_shell_command_with_passthrough(
+        &self,
+        action: &str,
+        command: &str,
+        cwd: &Path,
+        extra_workspaces: &[PathBuf],
+        requested_passthrough: &[String],
+        owner_allowlist: &[String],
+    ) -> Result<tokio::process::Command> {
+        // Validasi daftar env passthrough SEBELUM membangun command (fail-closed!).
+        let mut approved_names: Vec<String> = Vec::new();
+        for raw_name in requested_passthrough {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if !is_valid_env_var_name(name) {
+                self.record_audit(
+                    "env_passthrough",
+                    action,
+                    false,
+                    &format!("nama env tidak valid ditolak: {name}"),
+                );
+                return Err(anyhow!(
+                    "env_passthrough ditolak: nama variabel '{name}' tidak valid"
+                ));
+            }
+            if is_hard_blocked_passthrough_env(name) {
+                self.record_audit(
+                    "env_passthrough",
+                    action,
+                    false,
+                    &format!("variabel kendali sistem terlarang diteruskan: {name}"),
+                );
+                return Err(anyhow!(
+                    "env_passthrough ditolak demi keamanan: variabel '{name}' tidak pernah boleh diteruskan ke proses anak"
+                ));
+            }
+            let allowed_by_owner = owner_allowlist
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(name));
+            if !allowed_by_owner {
+                self.record_audit(
+                    "env_passthrough",
+                    action,
+                    false,
+                    &format!("variabel '{name}' belum dideklarasikan di daftar boleh-teruskan pemilik"),
+                );
+                return Err(anyhow!(
+                    "env_passthrough '{name}' ditolak: belum dideklarasikan pemilik di `[shell] env_passthrough` atau `/env allow {name}`"
+                ));
+            }
+            if !approved_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                approved_names.push(name.to_string());
+            }
+        }
+
         let cmd_clean = command.trim();
         if cmd_clean.is_empty() {
             return Err(anyhow!("perintah kosong"));
@@ -529,8 +619,16 @@ impl SandboxController {
                 .args(["--tmpfs", "/tmp"])
                 .arg("--bind")
                 .arg(&cwd_can)
-                .arg(&cwd_can)
-                .arg("--chdir")
+                .arg(&cwd_can);
+            for extra in extra_workspaces {
+                if extra.is_dir() {
+                    let ex_can = extra.canonicalize().unwrap_or_else(|_| extra.to_path_buf());
+                    if ex_can != cwd_can {
+                        c.arg("--bind").arg(&ex_can).arg(&ex_can);
+                    }
+                }
+            }
+            c.arg("--chdir")
                 .arg(&cwd_can)
                 .arg("--die-with-parent")
                 .arg("--new-session");
@@ -577,6 +675,31 @@ impl SandboxController {
             }
         }
 
+        // Teruskan HANYA env var yang sudah lolos daftar boleh-teruskan pemilik & diminta perintah ini.
+        // Nilai dibaca dari proses induk dan dipasang langsung ke child — TIDAK PERNAH dicetak/masuk audit!
+        if !approved_names.is_empty() {
+            let mut forwarded_names: Vec<String> = Vec::new();
+            let mut missing_names: Vec<String> = Vec::new();
+            for name in &approved_names {
+                if let Some(val) = std::env::var_os(name) {
+                    cmd.env(name, val);
+                    forwarded_names.push(name.clone());
+                } else {
+                    missing_names.push(name.clone());
+                }
+            }
+            let detail = if missing_names.is_empty() {
+                format!("forwarded=[{}] (nilai tidak dicatat)", forwarded_names.join(","))
+            } else {
+                format!(
+                    "forwarded=[{}] missing=[{}] (nilai tidak dicatat)",
+                    forwarded_names.join(","),
+                    missing_names.join(",")
+                )
+            };
+            self.record_audit("env_passthrough", action, true, &detail);
+        }
+
         // Perbaikan 2 (v0.5.0): pastikan PATH proses anak mencakup ~/.local/bin, ~/bin, & $PREFIX/bin
         // agar utilitas user (mis. di service systemd/gateway) langsung ditemukan tanpa path penuh.
         let merged_path = enriched_shell_path(
@@ -593,9 +716,10 @@ impl SandboxController {
             cmd_clean,
             true,
             &format!(
-                "siap dijalankan (scrub_env={}, isolate={})",
+                "siap dijalankan (scrub_env={}, isolate={}, passthrough={})",
                 st.scrub_env,
-                st.os_isolation.as_str()
+                st.os_isolation.as_str(),
+                approved_names.len()
             ),
         );
         Ok(cmd)

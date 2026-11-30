@@ -39,13 +39,23 @@ pub fn validate_send_file_target(
     data_root: Option<&Path>,
     max_bytes: u64,
 ) -> Result<(PathBuf, u64, bool)> {
+    validate_send_file_target_in_workspaces(raw_path, cwd, &[], data_root, max_bytes)
+}
+
+pub fn validate_send_file_target_in_workspaces(
+    raw_path: &str,
+    cwd: &Path,
+    extra_workspaces: &[PathBuf],
+    data_root: Option<&Path>,
+    max_bytes: u64,
+) -> Result<(PathBuf, u64, bool)> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("argumen 'path' wajib diisi"));
     }
     let req = Path::new(trimmed);
-    // 1. Coba resolve di sandbox `cwd` terlebih dahulu.
-    let resolved = match resolve_in_sandbox(cwd, req) {
+    // 1. Coba resolve di sandbox `cwd` + `extra_workspaces` terlebih dahulu.
+    let resolved = match crate::security::resolve_in_workspaces(cwd, extra_workspaces, req) {
         Ok(p) => p,
         Err(cwd_err) => {
             // 2. Izinkan juga berkas yang berada di dalam direktori data SelenCode.
@@ -182,8 +192,14 @@ impl Tool for SendFile {
         let caption = str_arg(&args, "caption").map(|s| s.trim()).filter(|s| !s.is_empty());
 
         let data_root = selen_data_root();
-        let (canonical, size, is_image) =
-            validate_send_file_target(raw_path, &ctx.cwd, data_root.as_deref(), TELEGRAM_MAX_FILE_BYTES)?;
+        let extras = ctx.extra_workspaces_snapshot();
+        let (canonical, size, is_image) = validate_send_file_target_in_workspaces(
+            raw_path,
+            &ctx.cwd,
+            &extras,
+            data_root.as_deref(),
+            TELEGRAM_MAX_FILE_BYTES,
+        )?;
 
         let Some(sender) = &ctx.tg_file_sender else {
             return Ok(format!(

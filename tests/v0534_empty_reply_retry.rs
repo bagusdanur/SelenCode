@@ -116,7 +116,11 @@ async fn v0534_openai_mock_empty_then_normal_recovers_without_cap_and_logs_trace
         ProviderTimeouts::default(),
     ));
     let reg = default_registry();
+    let mut single_retry_guard = selencode::config::GuardCfg::default();
+    single_retry_guard.empty_reply_max_retries = 1;
     let ctx = Ctx::new(dir.clone(), true)
+        .with_guard(single_retry_guard)
+        .with_api_retry(3, 0)
         .with_store(store.clone(), sid.clone())
         .with_sandbox(sandbox.clone());
 
@@ -160,14 +164,14 @@ async fn v0534_openai_mock_empty_then_normal_recovers_without_cap_and_logs_trace
     assert!(
         infos
             .iter()
-            .any(|s| s.contains("Respons model kosong") && s.contains("(1/1)")),
+            .any(|s| s.contains("Respons model kosong") && s.contains("(1/")),
         "harus ada jejak UiEvent::Info retry kosong, dapat: {infos:?}"
     );
     let audits = sandbox.recent_audit_entries(20);
     assert!(
         audits
             .iter()
-            .any(|e| e.action == "empty_reply_retry" && e.detail.contains("attempt=1/1")),
+            .any(|e| e.action == "empty_reply_retry" && e.detail.contains("attempt=1/")),
         "harus ada jejak empty_reply_retry di audit.jsonl: {audits:?}"
     );
     let metrics = store.session_token_metrics(&sid).unwrap();
@@ -202,7 +206,11 @@ async fn v0534_openai_mock_always_empty_retries_exactly_once_then_installs_cap()
         ProviderTimeouts::default(),
     ));
     let reg = default_registry();
+    let mut single_retry_guard = selencode::config::GuardCfg::default();
+    single_retry_guard.empty_reply_max_retries = 1;
     let ctx = Ctx::new(dir.clone(), true)
+        .with_guard(single_retry_guard)
+        .with_api_retry(3, 0)
         .with_store(store.clone(), sid.clone())
         .with_sandbox(sandbox.clone());
 

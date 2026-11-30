@@ -116,6 +116,10 @@ pub enum TuiCommand {
     Sandbox(Option<String>),
     /// /cd [folder]: lihat atau pindah folder kerja aktif tanpa restart.
     Cd(Option<String>),
+    /// /workspace [list | add <folder> | rm <folder>]: deklarasikan workspace tambahan (v0.5.37).
+    Workspace(Option<String>),
+    /// /env [list | allow <NAMA> | rm <NAMA>]: kelola daftar nama env boleh-teruskan (v0.5.37).
+    Env(Option<String>),
     /// /new: mulai sesi baru yang bersih.
     NewSession,
     /// /compact: ringkas riwayat konteks secara manual (LLM summary + fallback aman).
@@ -2076,6 +2080,12 @@ fn submit(
         }
         SlashCommand::Cd(arg) => {
             send_cmd(app, cmd_tx, TuiCommand::Cd(arg));
+        }
+        SlashCommand::Workspace(arg) => {
+            send_cmd(app, cmd_tx, TuiCommand::Workspace(arg));
+        }
+        SlashCommand::Env(arg) => {
+            send_cmd(app, cmd_tx, TuiCommand::Env(arg));
         }
         SlashCommand::Details => {
             app.show_tool_details = !app.show_tool_details;

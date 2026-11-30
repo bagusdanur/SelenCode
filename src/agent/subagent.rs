@@ -71,8 +71,22 @@ pub async fn run_subagent(
     parent_ctx: &Ctx,
     task: &str,
 ) -> Result<(String, Option<Usage>)> {
+    run_subagent_with_log(provider, registry, parent_ctx, task, None, None).await
+}
+
+/// Varian subagent baca-saja dengan `cwd` opsional (harus sah dalam workspace induk) dan
+/// pencatat live log teredaksi + penerus progres ke induk (v0.5.37 — Masalah 6 & 3).
+pub async fn run_subagent_with_log(
+    provider: &Arc<dyn Provider>,
+    registry: &Registry,
+    parent_ctx: &Ctx,
+    task: &str,
+    cwd_override: Option<std::path::PathBuf>,
+    live_log: Option<crate::tools::delegation_log::DelegationLiveLog>,
+) -> Result<(String, Option<Usage>)> {
+    let effective_cwd = cwd_override.unwrap_or_else(|| parent_ctx.cwd.clone());
     let child_ctx = Ctx {
-        cwd: parent_ctx.cwd.clone(),
+        cwd: effective_cwd,
         // Warisi approver induk agar tool baca-saja yang butuh izin (fetch_url)
         // tetap menghormati persetujuan user (tidak pernah diam-diam auto_yes).
         approver: parent_ctx.approver.clone(),
@@ -108,20 +122,53 @@ pub async fn run_subagent(
         api_retry_base_delay_ms: parent_ctx.api_retry_base_delay_ms,
         web_cfg: parent_ctx.web_cfg.clone(),
         read_tracker: Arc::new(Mutex::new(crate::tools::read_tracker::ReadFileTracker::new())),
+        extra_workspaces: parent_ctx.extra_workspaces.clone(),
+        env_passthrough_allowlist: parent_ctx.env_passthrough_allowlist.clone(),
+        env_facts: parent_ctx.env_facts.clone(),
+        turn_deadline: parent_ctx.turn_deadline,
+        turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
+        ui_tx: None,
     };
     let mut messages = vec![Message::text(
         Role::System,
         child_system_prompt(&child_ctx, registry),
     )];
-    super::run::run_turn_counted(
-        provider.clone(),
-        registry,
-        &child_ctx,
-        &mut messages,
-        task,
-        CHILD_MAX_STEPS,
-    )
-    .await
+    if let Some(log) = live_log {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<super::ui::UiEvent>(128);
+        let log_obs = log.clone();
+        let parent_ui = parent_ctx.ui_tx.clone();
+        let obs_handle = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                log_obs.observe_event(&ev, parent_ui.as_ref()).await;
+            }
+        });
+        let res = super::run::run_turn_counted_with_ui(
+            provider.clone(),
+            registry,
+            &child_ctx,
+            &mut messages,
+            task,
+            CHILD_MAX_STEPS,
+            tx,
+        )
+        .await;
+        let _ = obs_handle.await;
+        match &res {
+            Ok((_, u)) => log.finish("ok", *u),
+            Err(e) => log.finish(&format!("err:{e}"), None),
+        }
+        res
+    } else {
+        super::run::run_turn_counted(
+            provider.clone(),
+            registry,
+            &child_ctx,
+            &mut messages,
+            task,
+            CHILD_MAX_STEPS,
+        )
+        .await
+    }
 }
 
 /// Jalankan 1 subagent PEKERJA di dalam Git worktree terisolasi (Perbaikan 6 v0.5.7).
@@ -132,6 +179,16 @@ pub async fn run_worktree_subagent(
     parent_ctx: &Ctx,
     shell_cfg: &ShellCfg,
     task: &str,
+) -> Result<WorktreeWorkerResult> {
+    run_worktree_subagent_with_log(provider, parent_ctx, shell_cfg, task, None).await
+}
+
+pub async fn run_worktree_subagent_with_log(
+    provider: &Arc<dyn Provider>,
+    parent_ctx: &Ctx,
+    shell_cfg: &ShellCfg,
+    task: &str,
+    live_log: Option<crate::tools::delegation_log::DelegationLiveLog>,
 ) -> Result<WorktreeWorkerResult> {
     let label: String = task
         .lines()
@@ -197,21 +254,54 @@ pub async fn run_worktree_subagent(
         api_retry_base_delay_ms: parent_ctx.api_retry_base_delay_ms,
         web_cfg: parent_ctx.web_cfg.clone(),
         read_tracker: Arc::new(Mutex::new(crate::tools::read_tracker::ReadFileTracker::new())),
+        extra_workspaces: parent_ctx.extra_workspaces.clone(),
+        env_passthrough_allowlist: parent_ctx.env_passthrough_allowlist.clone(),
+        env_facts: parent_ctx.env_facts.clone(),
+        turn_deadline: parent_ctx.turn_deadline,
+        turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
+        ui_tx: None,
     };
 
     let mut messages = vec![Message::text(
         Role::System,
         worker_system_prompt(&wt_ctx, &reg),
     )];
-    let run_res = super::run::run_turn_counted(
-        provider.clone(),
-        &reg,
-        &wt_ctx,
-        &mut messages,
-        task,
-        WORKER_MAX_STEPS,
-    )
-    .await;
+    let run_res = if let Some(log) = live_log {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<super::ui::UiEvent>(128);
+        let log_obs = log.clone();
+        let parent_ui = parent_ctx.ui_tx.clone();
+        let obs_handle = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                log_obs.observe_event(&ev, parent_ui.as_ref()).await;
+            }
+        });
+        let r = super::run::run_turn_counted_with_ui(
+            provider.clone(),
+            &reg,
+            &wt_ctx,
+            &mut messages,
+            task,
+            WORKER_MAX_STEPS,
+            tx,
+        )
+        .await;
+        let _ = obs_handle.await;
+        match &r {
+            Ok((_, u)) => log.finish("ok", *u),
+            Err(e) => log.finish(&format!("err:{e}"), None),
+        }
+        r
+    } else {
+        super::run::run_turn_counted(
+            provider.clone(),
+            &reg,
+            &wt_ctx,
+            &mut messages,
+            task,
+            WORKER_MAX_STEPS,
+        )
+        .await
+    };
 
     let (summary, usage) = match run_res {
         Ok(pair) => pair,

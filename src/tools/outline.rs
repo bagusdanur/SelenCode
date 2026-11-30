@@ -6,7 +6,7 @@ use super::file::MAX_READ_BYTES;
 use super::{schema, str_arg, Ctx, Tool};
 use crate::outline::outline_source;
 use crate::providers::ToolSpec;
-use crate::security::{is_secret_file, resolve_in_sandbox};
+use crate::security::is_secret_file;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -24,7 +24,7 @@ impl Tool for Outline {
     }
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
         let rel = str_arg(&args, "path").ok_or_else(|| anyhow!("argumen 'path' wajib"))?;
-        let p = resolve_in_sandbox(&ctx.cwd, std::path::Path::new(rel))?;
+        let p = ctx.resolve_path(std::path::Path::new(rel))?;
         if is_secret_file(&p) {
             return Err(anyhow!(
                 "file '{rel}' ditolak: termasuk file rahasia (.env/*.key/*.pem/id_rsa)"

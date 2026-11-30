@@ -505,6 +505,50 @@ CREATE TABLE IF NOT EXISTS session_read_files (
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (session_id, dedup_key));
 CREATE INDEX IF NOT EXISTS idx_session_read_files_session ON session_read_files(session_id);
+CREATE TABLE IF NOT EXISTS session_checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL,
+                    plan_json TEXT NOT NULL DEFAULT '[]',
+                    edited_files_json TEXT NOT NULL DEFAULT '[]',
+                    consumed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_session_checkpoints_session ON session_checkpoints(session_id, consumed, id);
+CREATE TABLE IF NOT EXISTS session_env_facts (
+                    session_id TEXT NOT NULL,
+                    fact_key TEXT NOT NULL,
+                    fact_text TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, fact_key));
+CREATE INDEX IF NOT EXISTS idx_session_env_facts_session ON session_env_facts(session_id);
+CREATE TABLE IF NOT EXISTS assistant_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    step_idx INTEGER NOT NULL,
+                    attempt_idx INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    finish_reason TEXT NOT NULL DEFAULT '',
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    outcome TEXT NOT NULL,
+                    backoff_ms INTEGER NOT NULL DEFAULT 0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_assistant_attempts_session ON assistant_attempts(session_id, id);
+CREATE TABLE IF NOT EXISTS gateway_ingress_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    update_id INTEGER NOT NULL DEFAULT 0,
+                    message_id INTEGER NOT NULL DEFAULT 0,
+                    text_preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_gateway_ingress_chat ON gateway_ingress_log(chat_id, id);
 ";
 
 fn now() -> String {
@@ -702,6 +746,18 @@ impl Store {
             );
             let _ = conn.execute(
                 "DELETE FROM session_read_files WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM session_checkpoints WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM session_env_facts WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM assistant_attempts WHERE session_id = ?1",
                 rusqlite::params![session_id],
             );
             let n = conn.execute(
@@ -3255,6 +3311,308 @@ impl Store {
             today_rows,
         })
     }
+
+    // ---------- Checkpoint Giliran Persisten (v0.5.37 — Masalah 1) ----------
+
+    pub fn save_session_checkpoint(
+        &self,
+        session_id: &str,
+        reason: &str,
+        summary: &str,
+        plan_json: &str,
+        edited_files_json: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        self.materialize_if_pending(&conn, session_id)?;
+        conn.execute(
+            "INSERT INTO session_checkpoints (session_id, reason, summary, plan_json, edited_files_json, consumed, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            rusqlite::params![session_id, reason, summary, plan_json, edited_files_json, now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn latest_unconsumed_checkpoint(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionCheckpointRecord>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, reason, summary, plan_json, edited_files_json, consumed, created_at \
+             FROM session_checkpoints \
+             WHERE session_id = ?1 AND consumed = 0 \
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(rusqlite::params![session_id], |r| {
+            Ok(SessionCheckpointRecord {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                reason: r.get(2)?,
+                summary: r.get(3)?,
+                plan_json: r.get(4)?,
+                edited_files_json: r.get(5)?,
+                consumed: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                created_at: r.get(7)?,
+            })
+        })?;
+        match rows.next() {
+            Some(Ok(rec)) => Ok(Some(rec)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn mark_checkpoint_consumed(&self, checkpoint_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        conn.execute(
+            "UPDATE session_checkpoints SET consumed = 1 WHERE id = ?1",
+            rusqlite::params![checkpoint_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------- Fakta Lingkungan Sesi Persisten (v0.5.37 — Masalah 9) ----------
+
+    pub fn upsert_session_env_fact(
+        &self,
+        session_id: &str,
+        fact_key: &str,
+        fact_text: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        self.materialize_if_pending(&conn, session_id)?;
+        conn.execute(
+            "INSERT INTO session_env_facts (session_id, fact_key, fact_text, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(session_id, fact_key) DO UPDATE SET fact_text = excluded.fact_text, updated_at = excluded.updated_at",
+            rusqlite::params![session_id, fact_key, fact_text, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session_env_fact(&self, session_id: &str, fact_key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        conn.execute(
+            "DELETE FROM session_env_facts WHERE session_id = ?1 AND fact_key = ?2",
+            rusqlite::params![session_id, fact_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session_env_facts(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT fact_key, fact_text FROM session_env_facts WHERE session_id = ?1 ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- Jejak Audit Percobaan Model (`assistant/attempt`, v0.5.37 — Masalah 7) ----------
+
+    pub fn record_assistant_attempt(&self, rec: &AssistantAttemptRecord) -> Result<i64> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        self.materialize_if_pending(&conn, &rec.session_id)?;
+        let ts = if rec.created_at.is_empty() {
+            now()
+        } else {
+            rec.created_at.clone()
+        };
+        conn.execute(
+            "INSERT INTO assistant_attempts \
+             (session_id, step_idx, attempt_idx, model, finish_reason, input_tokens, output_tokens, outcome, backoff_ms, detail, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                rec.session_id,
+                rec.step_idx as i64,
+                rec.attempt_idx as i64,
+                rec.model,
+                rec.finish_reason,
+                rec.input_tokens as i64,
+                rec.output_tokens as i64,
+                rec.outcome,
+                rec.backoff_ms as i64,
+                crate::security::redact_secrets(&rec.detail),
+                ts,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_assistant_attempts(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AssistantAttemptRecord>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, step_idx, attempt_idx, model, finish_reason, input_tokens, output_tokens, outcome, backoff_ms, detail, created_at \
+             FROM assistant_attempts WHERE session_id = ?1 ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, limit as i64], |r| {
+            Ok(AssistantAttemptRecord {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                step_idx: r.get::<_, i64>(2).unwrap_or(0).max(0) as usize,
+                attempt_idx: r.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+                model: r.get(4)?,
+                finish_reason: r.get(5)?,
+                input_tokens: r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                output_tokens: r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                outcome: r.get(8)?,
+                backoff_ms: r.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
+                detail: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- Jejak Penerimaan Pesan Gateway (`gateway_ingress_log`, v0.5.37 — Masalah 8) ----------
+
+    pub fn record_gateway_ingress(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        update_id: i64,
+        message_id: i64,
+        text_preview: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let ts = now();
+        let safe_preview: String = crate::security::redact_secrets(text_preview)
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(160)
+            .collect();
+        conn.execute(
+            "INSERT INTO gateway_ingress_log \
+             (chat_id, user_id, update_id, message_id, text_preview, status, reason, session_id, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'received', '', '', ?6, ?6)",
+            rusqlite::params![chat_id, user_id, update_id, message_id, safe_preview, ts],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_gateway_ingress(
+        &self,
+        ingress_id: i64,
+        status: &str,
+        reason: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let safe_reason: String = crate::security::redact_secrets(reason)
+            .chars()
+            .take(240)
+            .collect();
+        conn.execute(
+            "UPDATE gateway_ingress_log SET status = ?2, reason = ?3, session_id = ?4, updated_at = ?5 WHERE id = ?1",
+            rusqlite::params![ingress_id, status, safe_reason, session_id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_gateway_ingress(
+        &self,
+        chat_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<GatewayIngressRecord>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut out = Vec::new();
+        if let Some(cid) = chat_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, chat_id, user_id, update_id, message_id, text_preview, status, reason, session_id, created_at, updated_at \
+                 FROM gateway_ingress_log WHERE chat_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![cid, limit as i64], row_to_gateway_ingress)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, chat_id, user_id, update_id, message_id, text_preview, status, reason, session_id, created_at, updated_at \
+                 FROM gateway_ingress_log ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![limit as i64], row_to_gateway_ingress)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_gateway_ingress(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayIngressRecord> {
+    Ok(GatewayIngressRecord {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        user_id: r.get(2)?,
+        update_id: r.get(3)?,
+        message_id: r.get(4)?,
+        text_preview: r.get(5)?,
+        status: r.get(6)?,
+        reason: r.get(7)?,
+        session_id: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+/// Rekaman checkpoint penutup giliran persisten (v0.5.37 — Masalah 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCheckpointRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub reason: String,
+    pub summary: String,
+    pub plan_json: String,
+    pub edited_files_json: String,
+    pub consumed: bool,
+    pub created_at: String,
+}
+
+/// Rekaman percobaan panggilan model per-attempt (`assistant/attempt`, v0.5.37 — Masalah 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantAttemptRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub step_idx: usize,
+    pub attempt_idx: usize,
+    pub model: String,
+    pub finish_reason: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub outcome: String,
+    pub backoff_ms: u64,
+    pub detail: String,
+    pub created_at: String,
+}
+
+/// Rekaman jejak penerimaan pesan gateway Telegram (v0.5.37 — Masalah 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayIngressRecord {
+    pub id: i64,
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub update_id: i64,
+    pub message_id: i64,
+    pub text_preview: String,
+    pub status: String,
+    pub reason: String,
+    pub session_id: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// Rincian 1 kelompok baris `usage` berdasarkan `(model, kind)` untuk `/usage` (Perbaikan 7 v0.5.7 + cache v0.5.19).

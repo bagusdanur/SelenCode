@@ -80,6 +80,9 @@ pub struct Config {
     /// Konfigurasi riset web opsional (`[web]` untuk `fetch_url` & `web_search`, v0.5.28).
     #[serde(default, skip_serializing_if = "WebCfg::is_default")]
     pub web: WebCfg,
+    /// Konfigurasi delegasi subagent paralel (`[delegation]`, v0.5.37 — acuan Hermes `delegation.max_concurrent_children`).
+    #[serde(default, skip_serializing_if = "DelegationCfg::is_default")]
+    pub delegation: DelegationCfg,
     /// Sumber nilai efektif `agent.max_steps` (tidak diserialisasi ke TOML, v0.5.17).
     #[serde(skip)]
     pub max_steps_source: MaxStepsSource,
@@ -139,6 +142,44 @@ impl Default for WebCfg {
 impl WebCfg {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Konfigurasi delegasi subagent paralel (`[delegation]`, v0.5.37 — acuan Hermes `delegation.max_concurrent_children`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationCfg {
+    /// Pagu maksimum subagent anak yang berjalan bersamaan pada satu batch `delegate` (default: 3).
+    #[serde(default = "default_delegation_max_concurrent")]
+    pub max_concurrent_children: usize,
+}
+
+fn default_delegation_max_concurrent() -> usize {
+    3
+}
+
+impl Default for DelegationCfg {
+    fn default() -> Self {
+        Self {
+            max_concurrent_children: default_delegation_max_concurrent(),
+        }
+    }
+}
+
+impl DelegationCfg {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Nilai konkurensi efektif (menghormati `delegation.max_concurrent_children` jika diubah dari default,
+    /// atau mundur ke `agent.max_parallel_subagents`).
+    pub fn effective_max_concurrent(&self, agent_fallback: usize) -> usize {
+        if self.max_concurrent_children != default_delegation_max_concurrent()
+            && self.max_concurrent_children > 0
+        {
+            self.max_concurrent_children
+        } else {
+            agent_fallback.max(1)
+        }
     }
 }
 
@@ -383,6 +424,9 @@ pub struct GuardCfg {
     /// menyuntikkan satu notice konvergensi keras (default: 20 langkah, v0.5.15).
     #[serde(default = "default_no_edit_convergence_steps")]
     pub no_edit_convergence_steps: usize,
+    /// Pagu retry berjenjang untuk respons model kosong nol-konten (default: 3, v0.5.37 — acuan Hermes `DEFAULT_EMPTY_RETRY_BUDGET`).
+    #[serde(default = "default_empty_reply_max_retries")]
+    pub empty_reply_max_retries: usize,
 }
 
 fn default_budget_warning_ratio() -> f64 {
@@ -393,6 +437,10 @@ fn default_no_edit_convergence_steps() -> usize {
     20
 }
 
+fn default_empty_reply_max_retries() -> usize {
+    3
+}
+
 impl Default for GuardCfg {
     fn default() -> Self {
         Self {
@@ -400,6 +448,7 @@ impl Default for GuardCfg {
             budget_warning_enabled: true,
             budget_warning_ratio: default_budget_warning_ratio(),
             no_edit_convergence_steps: default_no_edit_convergence_steps(),
+            empty_reply_max_retries: default_empty_reply_max_retries(),
         }
     }
 }
@@ -625,6 +674,10 @@ pub struct SandboxCfg {
     /// Catat aksi berisiko ke audit log JSONL teredaksi (default: true).
     #[serde(default = "default_true")]
     pub audit_log: bool,
+    /// Daftar folder proyek/workspace tambahan yang dideklarasikan eksplisit oleh pemilik (v0.5.37 — Masalah 4).
+    /// Path di luar `cwd` dan daftar ini TETAP ditolak keras oleh sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_workspaces: Vec<String>,
 }
 
 fn default_sandbox_mode() -> String {
@@ -647,6 +700,7 @@ impl Default for SandboxCfg {
             scrub_env: true,
             allow_network: true,
             audit_log: true,
+            extra_workspaces: Vec::new(),
         }
     }
 }
@@ -737,6 +791,9 @@ pub struct TelegramCfg {
     /// Aktifkan transkripsi otomatis pesan suara / audio Telegram (default: true, v0.5.30).
     #[serde(default = "default_tg_voice_transcription")]
     pub voice_transcription: bool,
+    /// Interval pembaruan progres berkala di Telegram pada giliran panjang dalam detik (default: 45; 0 = nonaktif, v0.5.37).
+    #[serde(default = "default_tg_progress_update_secs")]
+    pub progress_update_secs: u64,
 }
 
 fn default_tg_approval_timeout_mins() -> u64 {
@@ -754,6 +811,9 @@ fn default_tg_poll_watchdog_secs() -> u64 {
 fn default_tg_voice_transcription() -> bool {
     true
 }
+fn default_tg_progress_update_secs() -> u64 {
+    45
+}
 
 impl Default for TelegramCfg {
     fn default() -> Self {
@@ -767,6 +827,7 @@ impl Default for TelegramCfg {
             stall_notice_secs: default_tg_stall_notice_secs(),
             poll_watchdog_secs: default_tg_poll_watchdog_secs(),
             voice_transcription: default_tg_voice_transcription(),
+            progress_update_secs: default_tg_progress_update_secs(),
         }
     }
 }
@@ -782,6 +843,7 @@ impl TelegramCfg {
             && self.stall_notice_secs == default_tg_stall_notice_secs()
             && self.poll_watchdog_secs == default_tg_poll_watchdog_secs()
             && self.voice_transcription == default_tg_voice_transcription()
+            && self.progress_update_secs == default_tg_progress_update_secs()
     }
 
     /// Ambil token bot Telegram (prioritas: env var `bot_token_env` -> `SELENCODE_TELEGRAM_TOKEN` -> `bot_token`).
@@ -979,6 +1041,10 @@ pub struct ShellCfg {
     pub allowlist: Vec<String>,
     #[serde(default = "default_shell_timeout")]
     pub timeout_secs: u64,
+    /// Daftar nama env var yang diizinkan pemilik untuk diteruskan secara eksplisit & teraudit
+    /// ke perintah anak `run_shell`/`bg_start` yang memintanya (v0.5.37 — Masalah 5, acuan Hermes `tools/env_passthrough.py`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
 }
 
 impl Default for ShellCfg {
@@ -986,6 +1052,7 @@ impl Default for ShellCfg {
         Self {
             allowlist: Vec::new(),
             timeout_secs: default_shell_timeout(),
+            env_passthrough: Vec::new(),
         }
     }
 }
@@ -1039,6 +1106,9 @@ pub fn sanitize_untrusted_local_toml(
     if let Some(toml::Value::Table(shell_tbl)) = tbl.get_mut("shell") {
         if shell_tbl.remove("allowlist").is_some() {
             blocked.push("shell.allowlist".to_string());
+        }
+        if shell_tbl.remove("env_passthrough").is_some() {
+            blocked.push("shell.env_passthrough".to_string());
         }
     }
     if let Some(toml::Value::Table(web_tbl)) = tbl.get_mut("web") {
@@ -1221,6 +1291,7 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
         "display",
         "timeouts",
         "web",
+        "delegation",
     ];
     check_allowed_keys("", root, TOP_KEYS, &mut warnings);
 
@@ -1261,6 +1332,7 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
                 "stall_notice_secs",
                 "poll_watchdog_secs",
                 "voice_transcription",
+                "progress_update_secs",
             ],
         ),
         (
@@ -1275,14 +1347,21 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
                 "self_correct",
             ],
         ),
-        ("shell", &["allowlist", "timeout_secs"]),
+        ("shell", &["allowlist", "timeout_secs", "env_passthrough"]),
         (
             "routing",
             &["auto", "fallbacks", "max_retries", "task_routes", "max_cost_usd"],
         ),
         (
             "sandbox",
-            &["mode", "os_isolate", "scrub_env", "allow_network", "audit_log"],
+            &[
+                "mode",
+                "os_isolate",
+                "scrub_env",
+                "allow_network",
+                "audit_log",
+                "extra_workspaces",
+            ],
         ),
         (
             "guard",
@@ -1291,8 +1370,10 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
                 "budget_warning_enabled",
                 "budget_warning_ratio",
                 "no_edit_convergence_steps",
+                "empty_reply_max_retries",
             ],
         ),
+        ("delegation", &["max_concurrent_children"]),
         ("aux", &["compression_model", "review_model"]),
         (
             "review",
@@ -1736,6 +1817,7 @@ impl Config {
             display: DisplayCfg::default(),
             timeouts: ProviderTimeoutsCfg::default(),
             web: WebCfg::default(),
+            delegation: DelegationCfg::default(),
             max_steps_source: MaxStepsSource::DefaultUnbounded,
             startup_notices: Vec::new(),
         }
