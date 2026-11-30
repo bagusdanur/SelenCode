@@ -16,6 +16,7 @@ use app::plain_runner::interactive_plain;
 use app::session::Session;
 use app::telegram_runner::run_telegram_gateway;
 use app::tui_runner::interactive_tui;
+use app::web_runner::run_web_server_cli;
 use clap::Parser;
 use selencode::agent::plan::TurnMode;
 use selencode::agent::{run_turn, run_turn_mode};
@@ -89,6 +90,13 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Resume { target }) => interactive(cli, true, true, target).await,
         Some(Commands::Telegram) => run_telegram_gateway(cli).await,
+        Some(Commands::Web {
+            host,
+            port,
+            token,
+            ui_dir,
+            workspace,
+        }) => run_web_server_cli(host, port, token, ui_dir, workspace).await,
         Some(Commands::Bench {
             suite,
             filter,

@@ -24,4 +24,5 @@ pub mod tui;
 pub mod update;
 pub mod user_memory;
 pub mod watch;
+pub mod web;
 pub mod worktree;

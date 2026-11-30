@@ -1,0 +1,288 @@
+//! Parser HTTP/1.1 & penulis respons/SSE murni berbasis Tokio (nol dependensi crate tambahan).
+
+use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub peer_addr: SocketAddr,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn ok_json(value: &serde_json::Value) -> Self {
+        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                ("Content-Type".into(), "application/json; charset=utf-8".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body,
+        }
+    }
+
+    pub fn json_status(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
+        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            reason,
+            headers: vec![
+                ("Content-Type".into(), "application/json; charset=utf-8".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body,
+        }
+    }
+
+    pub fn ok_bytes(content_type: &str, body: Vec<u8>, cache_control: &str) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                ("Content-Type".into(), content_type.into()),
+                ("Cache-Control".into(), cache_control.into()),
+            ],
+            body,
+        }
+    }
+
+    pub fn ok_html(html: &str) -> Self {
+        Self::ok_bytes(
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+            "no-cache",
+        )
+    }
+
+    pub fn redirect(location: &str) -> Self {
+        Self {
+            status: 303,
+            reason: "See Other",
+            headers: vec![
+                ("Location".into(), location.into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body: Vec::new(),
+        }
+    }
+
+    pub fn forbidden_html(msg: &str) -> Self {
+        Self {
+            status: 403,
+            reason: "Forbidden",
+            headers: vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body: msg.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn not_found() -> Self {
+        Self::json_status(404, "Not Found", &serde_json::json!({"error": "Not found"}))
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub async fn write_to(self, stream: &mut TcpStream) -> Result<()> {
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+            self.status,
+            self.reason,
+            self.body.len()
+        );
+        for (k, v) in &self.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).await?;
+        if !self.body.is_empty() {
+            stream.write_all(&self.body).await?;
+        }
+        stream.flush().await?;
+        Ok(())
+    }
+}
+
+/// Penulis Server-Sent Events (SSE) real-time menggunakan `Transfer-Encoding: chunked`.
+pub struct SseWriter<'a> {
+    stream: &'a mut TcpStream,
+}
+
+impl<'a> SseWriter<'a> {
+    pub async fn start(stream: &'a mut TcpStream) -> Result<Self> {
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream; charset=utf-8\r\n",
+            "Cache-Control: no-cache, no-transform\r\n",
+            "Connection: close\r\n",
+            "X-Accel-Buffering: no\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n"
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
+        Ok(Self { stream })
+    }
+
+    pub async fn send_json(&mut self, value: &serde_json::Value) -> Result<()> {
+        let payload = format!("data: {}\n\n", serde_json::to_string(value)?);
+        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+        self.stream.write_all(chunk.as_bytes()).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    pub async fn finish(self) -> Result<()> {
+        self.stream.write_all(b"0\r\n\r\n").await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+}
+
+/// Decode persen URL sederhana (`%XX` + `+` -> spasi pada query string).
+pub fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Parse query string `?a=1&b=2` ke `HashMap`.
+pub fn parse_query(qs: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let mut it = pair.splitn(2, '=');
+        let k = url_decode(it.next().unwrap_or(""));
+        let v = url_decode(it.next().unwrap_or(""));
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+/// Baca 1 request HTTP/1.1 lengkap dari `TcpStream`.
+pub async fn read_http_request(
+    stream: &mut TcpStream,
+    peer_addr: SocketAddr,
+) -> Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(anyhow!("HTTP header terlalu besar"));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(anyhow!("EOF sebelum akhir header HTTP"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().ok_or_else(|| anyhow!("request line kosong"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| anyhow!("method kosong"))?
+        .to_ascii_uppercase();
+    let target = parts.next().ok_or_else(|| anyhow!("target kosong"))?;
+
+    let (raw_path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, parse_query(q)),
+        None => (target, HashMap::new()),
+    };
+    let path = url_decode(raw_path);
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err(anyhow!("HTTP body melebihi batas 2 MB"));
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        let need = content_len - body.len();
+        body.extend_from_slice(&tmp[..n.min(need)]);
+    }
+    body.truncate(content_len);
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+        peer_addr,
+    }))
+}

@@ -6,6 +6,7 @@ pub mod session;
 pub mod telegram_runner;
 pub mod telegram_ui;
 pub mod tui_runner;
+pub mod web_runner;
 
 use anyhow::Result;
 use selencode::config::{Config, ProviderCfg};

@@ -1237,6 +1237,60 @@ impl Store {
         }
     }
 
+    /// Daftar seluruh sesi lintas semua workspace (untuk `selen web` `/api/sessions?scope=all`),
+    /// disertai jumlah pesan dan timestamp aktivitas terakhir.
+    pub fn list_all_sessions_with_counts(&self, limit: usize) -> Result<Vec<(SessionInfo, usize, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.cwd, s.provider, s.model, s.created_at, s.title, \
+                    COUNT(m.id) AS msg_count, \
+                    COALESCE(MAX(m.created_at), s.created_at) AS last_ts \
+             FROM sessions s \
+             LEFT JOIN messages m ON m.session_id = s.id \
+             GROUP BY s.id \
+             ORDER BY last_ts DESC, s.rowid DESC \
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![limit as i64], |row| {
+            Ok((
+                SessionInfo {
+                    id: row.get(0)?,
+                    cwd: row.get(1)?,
+                    provider: row.get(2)?,
+                    model: row.get(3)?,
+                    created_at: row.get(4)?,
+                    title: row.get(5)?,
+                },
+                row.get::<_, i64>(6)?.max(0) as usize,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Ambil catatan `💾 Selena improvement: ...` non-kosong dari tabel `review_runs`
+    /// untuk satu sesi tertentu (dipakai `selen web` saat memuat detail sesi).
+    pub fn list_session_improvements(&self, session_id: &str) -> Result<Vec<(i64, String, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, report_text, created_at FROM review_runs \
+             WHERE session_id = ?1 AND trim(report_text) != '' \
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn record_usage(
         &self,
         session_id: &str,

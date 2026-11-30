@@ -37,6 +37,24 @@ pub enum Commands {
     },
     /// Jalankan Telegram Bot Gateway untuk chat & coding jarak jauh dari Telegram
     Telegram,
+    /// Jalankan Web UI + PWA native langsung dari binary selen (tanpa Node.js)
+    Web {
+        /// Alamat bind server (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port server Web UI (default: 4320)
+        #[arg(long, default_value_t = 4320)]
+        port: u16,
+        /// Token akses non-localhost (opsional; default membaca env SELEN_WEBUI_TOKEN)
+        #[arg(long)]
+        token: Option<String>,
+        /// Direktori aset statis UI kustom (opsional; default memakai Web UI + PWA bawaan di dalam binary)
+        #[arg(long = "ui-dir")]
+        ui_dir: Option<String>,
+        /// Direktori workspace default (opsional; default folder kerja saat ini)
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Jalankan Agent Benchmark Engine untuk mengukur & membandingkan kualitas model
     Bench {
         /// File JSON suite benchmark kustom (opsional; default memakai suite bawaan 5 kategori)
