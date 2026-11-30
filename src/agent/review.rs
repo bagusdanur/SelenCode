@@ -2303,22 +2303,24 @@ fn execute_review_fork_tool(
                         cfg.memory.max_memory_chars,
                         cfg.memory.max_profile_chars,
                     );
+                    let mem_txt = snap.memory_text();
+                    let prof_txt = snap.profile_text();
                     (
                         format!(
                             "memory ({}/{} char):\n{}\n\nprofile ({}/{} char):\n{}",
-                            snap.memory_text().chars().count(),
+                            mem_txt.chars().count(),
                             cfg.memory.max_memory_chars,
-                            if snap.memory_text().is_empty() {
+                            if mem_txt.is_empty() {
                                 "(kosong)"
                             } else {
-                                snap.memory_text()
+                                mem_txt.as_str()
                             },
-                            snap.profile_text().chars().count(),
+                            prof_txt.chars().count(),
                             cfg.memory.max_profile_chars,
-                            if snap.profile_text().is_empty() {
+                            if prof_txt.is_empty() {
                                 "(kosong)"
                             } else {
-                                snap.profile_text()
+                                prof_txt.as_str()
                             },
                         ),
                         false,
