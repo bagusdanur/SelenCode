@@ -120,6 +120,8 @@ pub enum TuiCommand {
     Workspace(Option<String>),
     /// /env [list | allow <NAMA> | rm <NAMA>]: kelola daftar nama env boleh-teruskan (v0.5.37).
     Env(Option<String>),
+    /// /think [auto | low | medium | high | off]: atur reasoning_effort (v0.5.50).
+    Think(Option<String>),
     /// /new: mulai sesi baru yang bersih.
     NewSession,
     /// /compact: ringkas riwayat konteks secara manual (LLM summary + fallback aman).
@@ -2086,6 +2088,9 @@ fn submit(
         }
         SlashCommand::Env(arg) => {
             send_cmd(app, cmd_tx, TuiCommand::Env(arg));
+        }
+        SlashCommand::Think(arg) => {
+            send_cmd(app, cmd_tx, TuiCommand::Think(arg));
         }
         SlashCommand::Details => {
             app.show_tool_details = !app.show_tool_details;

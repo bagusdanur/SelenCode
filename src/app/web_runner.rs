@@ -44,11 +44,19 @@ impl WebChatExecutor for NativeWebExecutor {
         events: mpsc::Sender<WebStreamEvent>,
         approvals: mpsc::Sender<ApprovalRequest>,
     ) {
-        let cfg_snap = self
+        let mut cfg_snap = self
             .cfg
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| Config::empty());
+        if let Some(raw_eff) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let low = raw_eff.to_ascii_lowercase();
+            if matches!(low.as_str(), "auto" | "off" | "none" | "default") {
+                cfg_snap.agent.reasoning_effort = None;
+            } else if let Some(norm) = selencode::config::normalize_reasoning_effort(raw_eff) {
+                cfg_snap.agent.reasoning_effort = Some(norm);
+            }
+        }
         let prov_override = req
             .provider
             .as_deref()
@@ -161,6 +169,7 @@ impl WebChatExecutor for NativeWebExecutor {
         let (file_tx, mut file_rx) = mpsc::channel::<WebDeliveredFile>(16);
         ctx.ui_tx = Some(ui_tx.clone());
         ctx.web_file_tx = Some(file_tx);
+        ctx.steer_rx = req.steer_rx;
         let forward_events = events.clone();
         let fwd_task = tokio::spawn(async move {
             let mut ui_done = false;

@@ -993,6 +993,21 @@ pub struct AgentCfg {
     /// Self-Correction Engine & Automatic Verification Gate setelah edit kode (Tahap 1).
     #[serde(default = "default_self_correct")]
     pub self_correct: bool,
+    /// Tingkat usaha penalaran model thinking (`low` | `medium` | `high` | `off`, v0.5.50).
+    /// `None` memakai bawaan provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Normalisasi nilai `reasoning_effort` (`low` | `medium` | `high` | `off`; `auto`/`default`/kosong -> `None`).
+pub fn normalize_reasoning_effort(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" | "l" | "rendah" => Some("low".into()),
+        "medium" | "med" | "m" | "sedang" => Some("medium".into()),
+        "high" | "h" | "tinggi" => Some("high".into()),
+        "off" | "none" | "mati" => Some("off".into()),
+        _ => None,
+    }
 }
 
 impl Default for AgentCfg {
@@ -1005,6 +1020,7 @@ impl Default for AgentCfg {
             max_parallel_subagents: default_max_parallel_subagents(),
             auto_skills: default_auto_skills(),
             self_correct: default_self_correct(),
+            reasoning_effort: None,
         }
     }
 }
@@ -1345,6 +1361,7 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
                 "max_parallel_subagents",
                 "auto_skills",
                 "self_correct",
+                "reasoning_effort",
             ],
         ),
         ("shell", &["allowlist", "timeout_secs", "env_passthrough"]),

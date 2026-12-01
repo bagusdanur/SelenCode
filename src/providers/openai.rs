@@ -19,6 +19,7 @@ pub struct OpenAiProvider {
     pub api_key: String,
     pub model: String,
     pub max_output_tokens: u32,
+    pub reasoning_effort: Option<String>,
     timeouts: ProviderTimeouts,
     client: reqwest::Client,
 }
@@ -52,9 +53,17 @@ impl OpenAiProvider {
             api_key,
             model,
             max_output_tokens,
+            reasoning_effort: None,
             timeouts,
             client,
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort
+            .as_deref()
+            .and_then(crate::config::normalize_reasoning_effort);
+        self
     }
 }
 
@@ -320,9 +329,18 @@ fn apply_openai_envelope_cache_control_budget(messages: &mut [Value], max_marker
     }
 }
 
-fn messages_to_openai(msgs: &[Message]) -> Vec<Value> {
+/// Konversi riwayat pesan internal ke wire JSON OpenAI-compatible (v0.5.50):
+/// - `Block::Reasoning` diputar ulang (`reasoning_content` & `thought_signature`) HANYA pada
+///   pesan `Role::Assistant` bertanda `tool_calls` di dalam giliran aktif (`idx > last_user_idx`),
+///   mengikuti spesifikasi DeepSeek R1/Harness & Hermes `anthropic_thinking_replay.py`.
+/// - Pada giliran lama (`idx < last_user_idx`), blok penalaran otomatis dibuang agar hemat token.
+pub fn messages_to_openai(msgs: &[Message]) -> Vec<Value> {
+    let last_user_idx = msgs
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
     let mut out = Vec::new();
-    for m in msgs {
+    for (idx, m) in msgs.iter().enumerate() {
         match m.role {
             Role::System => {
                 out.push(json!({"role": "system", "content": m.plain_text()}));
@@ -366,7 +384,24 @@ fn messages_to_openai(msgs: &[Message]) -> Vec<Value> {
                     "content".into(),
                     if text.is_empty() { Value::Null } else { json!(text) },
                 );
-                let calls: Vec<Value> = m
+                let in_active_turn = idx > last_user_idx;
+                let mut reasoning_txt = String::new();
+                let mut thought_sig: Option<String> = None;
+                if in_active_turn {
+                    for b in &m.content {
+                        if let Block::Reasoning { content, signature } = b {
+                            if !content.is_empty() {
+                                reasoning_txt.push_str(content);
+                            }
+                            if thought_sig.is_none() {
+                                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                                    thought_sig = Some(sig.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut calls: Vec<Value> = m
                     .content
                     .iter()
                     .filter_map(|b| match b {
@@ -378,6 +413,20 @@ fn messages_to_openai(msgs: &[Message]) -> Vec<Value> {
                     })
                     .collect();
                 if !calls.is_empty() {
+                    if in_active_turn && !reasoning_txt.is_empty() {
+                        obj.insert("reasoning_content".into(), json!(reasoning_txt));
+                    }
+                    if in_active_turn {
+                        if let Some(ref sig) = thought_sig {
+                            if let Some(first_tc) = calls.first_mut().and_then(|v| v.as_object_mut())
+                            {
+                                first_tc.insert(
+                                    "extra_content".into(),
+                                    json!({"google": {"thought_signature": sig}}),
+                                );
+                            }
+                        }
+                    }
                     obj.insert("tool_calls".into(), Value::Array(calls));
                 }
                 out.push(Value::Object(obj));
@@ -447,6 +496,11 @@ impl Provider for OpenAiProvider {
         if !wire_tools.is_empty() {
             body["tools"] = Value::Array(wire_tools);
         }
+        if let Some(ref eff) = self.reasoning_effort {
+            if matches!(eff.as_str(), "low" | "medium" | "high") {
+                body["reasoning_effort"] = json!(eff);
+            }
+        }
 
         let url = format!("{}/chat/completions", self.base_url);
         let est_tokens = crate::agent::context::estimate_tokens(msgs);
@@ -485,6 +539,8 @@ impl Provider for OpenAiProvider {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut text = String::new();
+        let mut reasoning_buf = String::new();
+        let mut thought_sig: Option<String> = None;
         let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
         let mut usage: Option<Usage> = None;
@@ -550,6 +606,23 @@ impl Provider for OpenAiProvider {
                     finish_reason = Some(fr.to_string());
                 }
                 let delta = &choice["delta"];
+                if let Some(rc) = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                {
+                    if !rc.is_empty() && reasoning_buf.len() < 65_536 {
+                        reasoning_buf.push_str(rc);
+                    }
+                }
+                if thought_sig.is_none() {
+                    if let Some(sig) = delta["thought_signature"]
+                        .as_str()
+                        .or_else(|| delta["extra_content"]["google"]["thought_signature"].as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        thought_sig = Some(sig.to_string());
+                    }
+                }
                 if let Some(tok) = delta["content"].as_str() {
                     if !tok.is_empty() {
                         text.push_str(tok);
@@ -558,6 +631,15 @@ impl Provider for OpenAiProvider {
                 }
                 if let Some(tcs) = delta["tool_calls"].as_array() {
                     for tc in tcs {
+                        if thought_sig.is_none() {
+                            if let Some(sig) = tc["extra_content"]["google"]["thought_signature"]
+                                .as_str()
+                                .or_else(|| tc["thought_signature"].as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                thought_sig = Some(sig.to_string());
+                            }
+                        }
                         let idx = tc["index"].as_u64().unwrap_or(0);
                         let e = calls.entry(idx).or_default();
                         if let Some(id) = tc["id"].as_str() {
@@ -620,6 +702,15 @@ impl Provider for OpenAiProvider {
                 }),
             })
             .collect();
+
+        if !reasoning_buf.is_empty() || thought_sig.is_some() {
+            let _ = tx
+                .send(StreamEvent::Reasoning {
+                    content: reasoning_buf,
+                    signature: thought_sig,
+                })
+                .await;
+        }
 
         Ok(AssistantReply {
             text,

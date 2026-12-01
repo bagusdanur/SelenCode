@@ -129,6 +129,7 @@ pub async fn run_subagent_with_log(
         turn_deadline: parent_ctx.turn_deadline,
         turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
         ui_tx: None,
+        steer_rx: None,
     };
     let mut messages = vec![Message::text(
         Role::System,
@@ -262,6 +263,7 @@ pub async fn run_worktree_subagent_with_log(
         turn_deadline: parent_ctx.turn_deadline,
         turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
         ui_tx: None,
+        steer_rx: None,
     };
 
     let mut messages = vec![Message::text(

@@ -65,28 +65,39 @@ impl AnthropicProvider {
 }
 
 /// Konversi 1 blok internal -> block JSON Anthropic (untuk pesan user/assistant).
-fn block_to_anthropic(b: &Block) -> Value {
+/// Blok `Block::Reasoning` tanpa tanda tangan kriptografis (`signature`) dilewati otomatis
+/// sesuai aturan API Anthropic & Hermes `anthropic_thinking_replay.py`.
+fn block_to_anthropic(b: &Block) -> Option<Value> {
     match b {
-        Block::Text(t) => json!({"type": "text", "text": t}),
+        Block::Text(t) => Some(json!({"type": "text", "text": t})),
         Block::Image {
             media_type,
             data_base64,
-        } => json!({
+        } => Some(json!({
             "type": "image",
             "source": {
                 "type": "base64",
                 "media_type": media_type,
                 "data": data_base64
             }
-        }),
+        })),
+        Block::Reasoning {
+            content,
+            signature: Some(sig),
+        } if !sig.trim().is_empty() => Some(json!({
+            "type": "thinking",
+            "thinking": content,
+            "signature": sig
+        })),
+        Block::Reasoning { .. } => None,
         Block::ToolUse { id, name, args } => {
-            json!({"type": "tool_use", "id": id, "name": name, "input": args})
+            Some(json!({"type": "tool_use", "id": id, "name": name, "input": args}))
         }
         Block::ToolResult {
             id,
             content,
             is_error,
-        } => json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error}),
+        } => Some(json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})),
     }
 }
 
@@ -109,7 +120,7 @@ pub fn build_request(msgs: &[Message], tools: &[ToolSpec], model: &str, max_toke
                 // ToolResult (role Tool, atau menempel di User) -> pesan user.
                 // Anthropic mensyaratkan role user/assistant bergantian ketat:
                 // bila pesan sebelumnya sudah role user, gabungkan block-nya.
-                let mut blocks: Vec<Value> = m.content.iter().map(block_to_anthropic).collect();
+                let mut blocks: Vec<Value> = m.content.iter().filter_map(block_to_anthropic).collect();
                 if !blocks.is_empty() {
                     if let Some(last) = out_msgs.last_mut() {
                         if last["role"] == "user" {
@@ -123,7 +134,7 @@ pub fn build_request(msgs: &[Message], tools: &[ToolSpec], model: &str, max_toke
                 }
             }
             Role::Assistant => {
-                let blocks: Vec<Value> = m.content.iter().map(block_to_anthropic).collect();
+                let blocks: Vec<Value> = m.content.iter().filter_map(block_to_anthropic).collect();
                 if !blocks.is_empty() {
                     out_msgs.push(json!({"role": "assistant", "content": blocks}));
                 }

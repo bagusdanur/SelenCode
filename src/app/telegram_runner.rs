@@ -1788,6 +1788,11 @@ async fn handle_telegram_chat_message(
             tg.send_menu_markup(chat_id, &reply).await?;
             return Ok(());
         }
+        SlashCommand::Think(arg) => {
+            let reply = s.handle_think(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
         SlashCommand::New => {
             if let Some(job) = s.prepare_bg_review_job(true) {
                 spawn_telegram_bg_review(

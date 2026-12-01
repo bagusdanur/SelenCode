@@ -720,6 +720,7 @@ pub fn analyze_token_breakdown(
                     }
                 }
                 Block::Image { .. } => conv_chars += 900,
+                Block::Reasoning { content, .. } => conv_chars += content.chars().count(),
                 Block::ToolUse { name, args, .. } => {
                     conv_chars += name.chars().count() + args.to_string().chars().count() + 36;
                 }
@@ -935,6 +936,7 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         .map(|b| match b {
             Block::Text(t) => t.chars().count(),
             Block::Image { .. } => 1200, // estimasi ~300 token per lampiran gambar
+            Block::Reasoning { content, .. } => content.chars().count(),
             Block::ToolUse { name, args, .. } => {
                 name.chars().count() + args.to_string().chars().count()
             }
@@ -1487,6 +1489,7 @@ fn is_synthetic_user_message(m: &Message) -> bool {
     trimmed.starts_with("[Lampiran gambar dari read_file:")
         || trimmed.starts_with(STRUCTURED_SUMMARY_MARKER)
         || trimmed.starts_with("[Skill auto_load:")
+        || trimmed.starts_with("[Koreksi Pengguna di Tengah Proses]")
 }
 
 /// Pangkas payload `Block::Image` base64 dari pesan lama di luar `keep_recent_msgs` pesan terbaru

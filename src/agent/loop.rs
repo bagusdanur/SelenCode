@@ -1884,6 +1884,7 @@ async fn run_turn_inner(
         let mut empty_retry_slow_drop = false;
         let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
         let empty_retry_limit = ctx.guard.empty_reply_max_retries;
+        let mut call_reasoning: Option<(String, Option<String>)> = None;
         let (reply, breakdown) = loop {
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
@@ -2061,6 +2062,7 @@ async fn run_turn_inner(
             let mut handle_guard = AbortOnDrop(Some(tokio::spawn(async move {
                 p.stream_chat(&snapshot, &tools_c, tx).await
             })));
+            call_reasoning = None;
             let mut printed = false;
             while let Some(ev) = rx.recv().await {
                 match ev {
@@ -2074,6 +2076,21 @@ async fn run_turn_inner(
                             printed = true;
                         }
                     },
+                    StreamEvent::Reasoning { content, signature } => {
+                        match &mut call_reasoning {
+                            Some((acc, sig)) => {
+                                acc.push_str(&content);
+                                if sig.is_none() && signature.is_some() {
+                                    *sig = signature;
+                                }
+                            }
+                            None => {
+                                if !content.is_empty() || signature.is_some() {
+                                    call_reasoning = Some((content, signature));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let call_res = handle_guard
@@ -2641,8 +2658,20 @@ async fn run_turn_inner(
             }
         }
 
-        // Rekonstruksi pesan assistant (teks + tool_use).
+        // Rekonstruksi pesan assistant (teks + reasoning aktif + tool_use).
+        // v0.5.50: simpan `Block::Reasoning` bila langkah ini memanggil tool (agar DeepSeek-R1/Kimi/Gemini
+        // mempertahankan reasoning_content & thought_signature di dalam giliran aktif).
         let mut blocks: Vec<Block> = Vec::new();
+        if !reply.tool_calls.is_empty() {
+            if let Some((rc, rsig)) = call_reasoning.take() {
+                if !rc.trim().is_empty() || rsig.is_some() {
+                    blocks.push(Block::Reasoning {
+                        content: rc,
+                        signature: rsig,
+                    });
+                }
+            }
+        }
         if !reply.text.is_empty() {
             blocks.push(Block::Text(reply.text.clone()));
         }
@@ -3641,6 +3670,41 @@ async fn run_turn_inner(
             };
             persist_message(ctx, &img_msg);
             messages.push(img_msg);
+        }
+
+        // Mid-Turn Steering (v0.5.50): jika pengguna mengirim koreksi/arahan saat Selena
+        // sedang mengeksekusi tool, suntikkan sebagai pesan `Role::User` sintetis sebelum
+        // langkah model berikutnya tanpa membatalkan giliran maupun memecah prompt cache.
+        if let Some(ref rx_arc) = ctx.steer_rx {
+            let mut queued_steers: Vec<String> = Vec::new();
+            if let Ok(mut rx_guard) = rx_arc.try_lock() {
+                while let Ok(s) = rx_guard.try_recv() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        queued_steers.push(trimmed.to_string());
+                    }
+                }
+            }
+            if !queued_steers.is_empty() {
+                let joined = queued_steers.join("\n---\n");
+                let steer_body = format!(
+                    "[Koreksi Pengguna di Tengah Proses]\n{joined}\n\n\
+                     [Instruksi] Terapkan koreksi pengguna di atas pada langkah berikutnya tanpa mengulang pekerjaan yang sudah benar."
+                );
+                let steer_msg = Message::text(Role::User, steer_body);
+                persist_message(ctx, &steer_msg);
+                messages.push(steer_msg);
+                let note = format!(
+                    "✦ Koreksi pengguna ({}) disuntikkan ke langkah berikutnya.",
+                    queued_steers.len()
+                );
+                match &ui {
+                    Some(tx) => {
+                        let _ = tx.send(UiEvent::Info(note)).await;
+                    }
+                    None => eprintln!("[selen] {note}"),
+                }
+            }
         }
 
         // Masalah 4 (v0.5.18 — terinspirasi gerbang post-tool SelenCode `agent/turn_preflight.py`:

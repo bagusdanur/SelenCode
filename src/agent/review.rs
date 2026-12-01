@@ -111,6 +111,7 @@ fn build_turn_digest(messages: &[Message]) -> String {
                 Block::Image { media_type, .. } => {
                     format!("[{role}] [image: {media_type}]\n")
                 }
+                Block::Reasoning { .. } => String::new(),
                 Block::ToolUse { name, args, .. } => {
                     let a: String = args.to_string().chars().take(200).collect();
                     format!("[CALL] {name} {a}\n")
@@ -705,6 +706,7 @@ pub fn estimate_review_request_tokens(messages: &[Message], tools: &[ToolSpec]) 
                 Block::Image { media_type, .. } => {
                     total = total.saturating_add(estimate_str_tokens(media_type).saturating_add(80))
                 }
+                Block::Reasoning { .. } => {}
                 Block::ToolUse { name, args, .. } => {
                     total = total
                         .saturating_add(estimate_str_tokens(name))
@@ -861,6 +863,7 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
                     (format!("[{role}] {s}\n"), false)
                 }
                 Block::Image { media_type, .. } => (format!("[{role}] [image:{media_type}]\n"), false),
+                Block::Reasoning { .. } => (String::new(), false),
                 Block::ToolUse { name, args, .. } => {
                     if name == "skill_view" || name == "skill_edit" || name == "manage_skill" {
                         if let Some(sname) = args.get("name").and_then(|v| v.as_str()) {
@@ -1587,6 +1590,7 @@ fn execute_review_fork_tool(
                         Block::Image { media_type, .. } => {
                             format!("#{} [{role}] [image:{media_type}]\n", start + idx)
                         }
+                        Block::Reasoning { .. } => String::new(),
                     };
                     if out.chars().count() + line.chars().count() > 2_200 {
                         out.push_str("… (terpotong pagu; geser offset bila perlu)\n");

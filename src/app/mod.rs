@@ -51,13 +51,16 @@ pub(crate) fn make_provider(
                 .base_url
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("base_url wajib untuk provider '{name}' kind=openai"))?;
-            Ok(Arc::new(OpenAiProvider::with_timeouts(
-                base_url,
-                api_key.to_string(),
-                pcfg.model.clone(),
-                max_tokens,
-                timeouts,
-            )))
+            Ok(Arc::new(
+                OpenAiProvider::with_timeouts(
+                    base_url,
+                    api_key.to_string(),
+                    pcfg.model.clone(),
+                    max_tokens,
+                    timeouts,
+                )
+                .with_reasoning_effort(cfg.agent.reasoning_effort.clone()),
+            ))
         }
         "anthropic" => {
             let base_url = pcfg

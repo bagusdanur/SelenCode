@@ -83,6 +83,14 @@ pub enum Block {
         media_type: String,
         data_base64: String,
     },
+    /// Jejak penalaran model thinking (`reasoning_content` DeepSeek/OpenAI-compat & `thought_signature`
+    /// Gemini/Anthropic — v0.5.50 pola DeepSeek Harness & Hermes `anthropic_thinking_replay.py`).
+    /// Hanya diputar ulang pada giliran aktif saat ada `tool_calls`; otomatis dibuang di giliran lama.
+    Reasoning {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -198,6 +206,12 @@ pub struct AssistantReply {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Token(String),
+    /// Potongan penalaran (`reasoning_content` / `thought_signature`) yang dikumpulkan provider
+    /// untuk diputar ulang pada rantai tool call di giliran aktif (v0.5.50).
+    Reasoning {
+        content: String,
+        signature: Option<String>,
+    },
 }
 
 /// Kontrak provider (Blueprint Bagian 5). Semua provider tunduk ke bentuk ini;

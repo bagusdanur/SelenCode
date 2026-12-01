@@ -1502,6 +1502,47 @@ impl Session {
         }
     }
 
+    /// Atur atau tampilkan tingkat penalaran (`reasoning_effort`) untuk model reasoning (`/think [auto|low|medium|high|off]`, v0.5.50).
+    pub(crate) fn handle_think(&mut self, arg: Option<&str>) -> Result<String> {
+        let raw = arg.map(str::trim).unwrap_or("");
+        if raw.is_empty() {
+            let cur = self
+                .cfg
+                .agent
+                .reasoning_effort
+                .as_deref()
+                .unwrap_or("auto (bawaan model)");
+            return Ok(format!(
+                "# Tingkat Penalaran (/think)\n\
+                 * reasoning_effort | {cur} | model aktif: {}\n\
+                 ---\n\
+                 ! Ubah: /think low  ·  /think medium  ·  /think high  ·  /think auto (reset)",
+                self.pcfg.model
+            ));
+        }
+        let lower = raw.to_ascii_lowercase();
+        let new_val: Option<String> = match lower.as_str() {
+            "auto" | "default" | "off" | "none" | "reset" => None,
+            "low" | "l" => Some("low".to_string()),
+            "medium" | "med" | "m" => Some("medium".to_string()),
+            "high" | "h" => Some("high".to_string()),
+            _ => anyhow::bail!(
+                "nilai '/think' tidak dikenal: '{raw}'. Gunakan: low, medium, high, atau auto/off."
+            ),
+        };
+        self.cfg.agent.reasoning_effort = new_val.clone();
+        let _ = config::save(&self.cfg);
+        let active_prov = self.provider_name.clone();
+        let _ = self.switch_provider(&active_prov);
+        let label = new_val.as_deref().unwrap_or("auto (bawaan model)");
+        Ok(format!(
+            "# Tingkat Penalaran Diperbarui\n\
+             * reasoning_effort | {label} | tersimpan di config & langsung aktif\n\
+             > model | {} ({})",
+            self.pcfg.model, self.provider_name
+        ))
+    }
+
     /// Kelola daftar sempit & teraudit nama env var yang boleh diteruskan ke perintah anak tertentu
     /// (`/env [list | allow <NAMA> | rm <NAMA>]`, v0.5.37 — Masalah 5; nilai TIDAK PERNAH dicetak!).
     pub(crate) fn handle_env(&mut self, arg: Option<&str>) -> Result<String> {

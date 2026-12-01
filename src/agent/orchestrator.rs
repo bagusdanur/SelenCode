@@ -246,6 +246,7 @@ fn child_ctx_for_role(parent_ctx: &Ctx) -> Ctx {
         turn_deadline: parent_ctx.turn_deadline,
         turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
         ui_tx: None,
+        steer_rx: None,
     }
 }
 

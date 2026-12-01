@@ -369,6 +369,10 @@ pub(crate) async fn interactive_plain(
                 Ok(card) => println!("{}", strip_menu_markup(&card)),
                 Err(e) => eprintln!("[error] {e}"),
             },
+            SlashCommand::Think(arg) => match s.handle_think(arg.as_deref()) {
+                Ok(card) => println!("{}", strip_menu_markup(&card)),
+                Err(e) => eprintln!("[error] {e}"),
+            },
             SlashCommand::Details => {
                 println!("Perintah /details hanya berlaku pada mode TUI.");
             }

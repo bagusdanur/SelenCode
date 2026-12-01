@@ -29,12 +29,12 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -53,8 +53,10 @@ pub struct WebChatRequest {
     pub cwd: PathBuf,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub plan_mode: bool,
     pub auto_approve: bool,
+    pub steer_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +211,7 @@ struct ActiveRun {
     abort_coord: Mutex<Option<tokio::task::AbortHandle>>,
     approve_all: Arc<AtomicBool>,
     resolved_tx: mpsc::UnboundedSender<(String, String)>,
+    steer_tx: mpsc::UnboundedSender<String>,
     tx: broadcast::Sender<BroadcastFrame>,
     snap: Mutex<RunSnapshot>,
 }
@@ -238,6 +241,134 @@ struct RegisteredDownload {
     mime_type: String,
 }
 
+/// Registry file siap-unduh dengan eviksi FIFO deterministik (entri tertua keluar lebih dulu, v0.5.50).
+#[derive(Default)]
+struct DownloadRegistry {
+    capacity: usize,
+    order: VecDeque<String>,
+    entries: HashMap<String, RegisteredDownload>,
+}
+
+impl DownloadRegistry {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, id: String, item: RegisteredDownload) {
+        if let Some(existing) = self.entries.get_mut(&id) {
+            *existing = item;
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id, item);
+    }
+
+    fn get(&self, id: &str) -> Option<&RegisteredDownload> {
+        self.entries.get(id)
+    }
+}
+
+const LOGIN_MAX_FAILURES: usize = 8;
+const LOGIN_WINDOW_SECS: u64 = 60;
+const LOGIN_TRACKER_MAX_IPS: usize = 1_000;
+
+/// Pembatas laju percobaan login gagal per IP untuk mencegah brute-force token (v0.5.50).
+#[derive(Default)]
+struct LoginRateLimiter {
+    entries: HashMap<String, VecDeque<Instant>>,
+    order: VecDeque<String>,
+}
+
+impl LoginRateLimiter {
+    fn prune_key(&mut self, key: &str, now: Instant) {
+        let window = Duration::from_secs(LOGIN_WINDOW_SECS);
+        if let Some(q) = self.entries.get_mut(key) {
+            while let Some(&front) = q.front() {
+                if now.saturating_duration_since(front) >= window {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if q.is_empty() {
+                self.entries.remove(key);
+            }
+        }
+    }
+
+    fn check_locked(&mut self, key: &str, now: Instant) -> Option<u64> {
+        self.prune_key(key, now);
+        let q = self.entries.get(key)?;
+        if q.len() >= LOGIN_MAX_FAILURES {
+            let oldest = *q.front()?;
+            let elapsed = now.saturating_duration_since(oldest).as_secs();
+            let retry = LOGIN_WINDOW_SECS.saturating_sub(elapsed).max(1);
+            Some(retry)
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(&mut self, key: &str, now: Instant) {
+        self.prune_key(key, now);
+        if !self.entries.contains_key(key) {
+            while self.entries.len() >= LOGIN_TRACKER_MAX_IPS {
+                if let Some(old_key) = self.order.pop_front() {
+                    self.entries.remove(&old_key);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.to_string());
+        }
+        self.entries
+            .entry(key.to_string())
+            .or_default()
+            .push_back(now);
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
+
+fn client_rate_limit_key(req: &HttpRequest) -> String {
+    let peer = req.peer_addr.ip();
+    // Hanya percaya header proxy bila koneksi masuk dari loopback (Cloudflare Tunnel / reverse proxy lokal),
+    // agar klien LAN/publik langsung tidak bisa memalsukan X-Forwarded-For untuk melewati rate limit.
+    if peer.is_loopback() {
+        if let Some(cf) = req
+            .headers
+            .get("cf-connecting-ip")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        {
+            return cf.to_string();
+        }
+        if let Some(xff) = req
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        {
+            return xff.to_string();
+        }
+    }
+    peer.to_string()
+}
+
 struct SharedState {
     cfg: WebServerConfig,
     app_config: Arc<Mutex<Config>>,
@@ -246,7 +377,8 @@ struct SharedState {
     store: Arc<Store>,
     executor: Arc<dyn WebChatExecutor>,
     runs: Mutex<HashMap<String, Arc<ActiveRun>>>,
-    downloads: Mutex<HashMap<String, RegisteredDownload>>,
+    downloads: Mutex<DownloadRegistry>,
+    login_limiter: Mutex<LoginRateLimiter>,
 }
 
 pub struct WebServerHandle {
@@ -318,7 +450,8 @@ pub async fn start_web_server_with_config(
         store,
         executor,
         runs: Mutex::new(HashMap::new()),
-        downloads: Mutex::new(HashMap::new()),
+        downloads: Mutex::new(DownloadRegistry::with_capacity(200)),
+        login_limiter: Mutex::new(LoginRateLimiter::default()),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -472,6 +605,12 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .trim_start_matches("/api/runs/")
                 .trim_end_matches("/approve");
             handle_approve(req, run_id, state)
+        }
+        ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/steer") => {
+            let run_id = p
+                .trim_start_matches("/api/runs/")
+                .trim_end_matches("/steer");
+            handle_steer(req, run_id, state)
         }
         ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/cancel") => {
             let run_id = p
@@ -1072,6 +1211,22 @@ fn handle_login(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             &json!({"error": "SELEN_WEBUI_TOKEN belum diatur di server."}),
         );
     };
+    let ip_key = client_rate_limit_key(req);
+    let now = Instant::now();
+    if let Ok(mut lim) = state.login_limiter.lock() {
+        if let Some(retry_secs) = lim.check_locked(&ip_key, now) {
+            return HttpResponse::json_status(
+                429,
+                "Too Many Requests",
+                &json!({
+                    "error": format!("Terlalu banyak percobaan login gagal. Coba lagi dalam {retry_secs} detik."),
+                    "code": "RATE_LIMITED",
+                    "retryAfterSecs": retry_secs
+                }),
+            )
+            .with_header("Retry-After", retry_secs.to_string());
+        }
+    }
     let parsed: LoginBody = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
         Err(_) => {
@@ -1083,11 +1238,17 @@ fn handle_login(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         }
     };
     if !constant_time_eq(parsed.token.trim(), expected) {
+        if let Ok(mut lim) = state.login_limiter.lock() {
+            lim.record_failure(&ip_key, now);
+        }
         return HttpResponse::json_status(
             401,
             "Unauthorized",
             &json!({"error": "Token tidak valid."}),
         );
+    }
+    if let Ok(mut lim) = state.login_limiter.lock() {
+        lim.clear(&ip_key);
     }
     let is_https = req
         .headers
@@ -1179,6 +1340,7 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         "auth": auth,
         "sqliteSessionCount": all_sessions.len(),
         "sandboxSessionCount": sandbox_count,
+        "reasoningEffort": app_cfg.agent.reasoning_effort.as_deref().unwrap_or("auto"),
         "capabilities": {
             "streaming": true,
             "multiSessionDb": true,
@@ -1190,7 +1352,9 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "nativeRust": true,
             "fileUpload": true,
             "fileDownload": true,
-            "runReattach": true
+            "runReattach": true,
+            "midTurnSteering": true,
+            "reasoningControl": true
         }
     }))
 }
@@ -1691,6 +1855,8 @@ struct ChatStreamBody {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     plan_mode: bool,
     #[serde(default)]
     approval_mode: Option<String>,
@@ -1789,6 +1955,7 @@ async fn handle_chat_stream(
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<WebStreamEvent>(128);
     let (app_tx, mut app_rx) = mpsc::channel::<ApprovalRequest>(16);
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
 
     let clean_sid = body
         .session_id
@@ -1801,8 +1968,10 @@ async fn handle_chat_stream(
         cwd: cwd.clone(),
         provider: body.provider.clone(),
         model: body.model.clone(),
+        reasoning_effort: body.reasoning_effort.clone(),
         plan_mode: body.plan_mode,
         auto_approve,
+        steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
     };
 
     let exec = Arc::clone(&state.executor);
@@ -1828,6 +1997,7 @@ async fn handle_chat_stream(
         abort_coord: Mutex::new(None),
         approve_all: Arc::clone(&approve_all_flag),
         resolved_tx,
+        steer_tx,
         tx,
         snap: Mutex::new(RunSnapshot {
             seq: 0,
@@ -1985,13 +2155,8 @@ async fn handle_chat_stream(
                             });
                         }
                         Some(WebStreamEvent::FileReady { file }) => {
-                            if let Ok(mut map) = coord_state.downloads.lock() {
-                                if map.len() >= 200 {
-                                    if let Some(evict) = map.keys().next().cloned() {
-                                        map.remove(&evict);
-                                    }
-                                }
-                                map.insert(
+                            if let Ok(mut reg) = coord_state.downloads.lock() {
+                                reg.insert(
                                     file.id.clone(),
                                     RegisteredDownload {
                                         path: file.canonical_path.clone(),
@@ -2549,6 +2714,94 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteerBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn handle_steer(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpResponse {
+    let body: SteerBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Body JSON koreksi tidak valid."}),
+            );
+        }
+    };
+    let msg = body
+        .message
+        .or(body.text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if msg.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Pesan koreksi tidak boleh kosong."}),
+        );
+    }
+    if msg.chars().count() > 4_000 {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Pesan koreksi terlalu panjang (maks 4.000 karakter)."}),
+        );
+    }
+    let run = state.runs.lock().ok().and_then(|runs| runs.get(run_id).cloned());
+    let Some(run) = run else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Run aktif tidak ditemukan atau sudah selesai."}),
+        );
+    };
+    let finished = run.snap.lock().map(|s| s.finished).unwrap_or(true);
+    if finished {
+        return HttpResponse::json_status(
+            409,
+            "Conflict",
+            &json!({"error": "Run sudah selesai; kirim sebagai pesan baru."}),
+        );
+    }
+    if run.steer_tx.send(msg.clone()).is_err() {
+        return HttpResponse::json_status(
+            409,
+            "Conflict",
+            &json!({"error": "Kanal koreksi untuk run ini sudah ditutup."}),
+        );
+    }
+    let payload = json!({
+        "type": "steer_queued",
+        "runId": run.run_id,
+        "message": msg,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    });
+    let seq = if let Ok(mut s) = run.snap.lock() {
+        s.seq += 1;
+        s.seq
+    } else {
+        0
+    };
+    let _ = run.tx.send(BroadcastFrame {
+        seq,
+        event: "steer_queued".into(),
+        payload,
+        terminal: false,
+    });
+    HttpResponse::ok_json(&json!({
+        "ok": true,
+        "runId": run.run_id,
+        "queued": true
+    }))
+}
+
 fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
     let removed = state
         .runs
@@ -2664,4 +2917,43 @@ fn percent_encode_simple(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_registry_evicts_oldest_fifo() {
+        let mut reg = DownloadRegistry::with_capacity(3);
+        for i in 1..=4 {
+            reg.insert(
+                format!("f{i}"),
+                RegisteredDownload {
+                    path: PathBuf::from(format!("/tmp/f{i}.txt")),
+                    name: format!("f{i}.txt"),
+                    mime_type: "text/plain".into(),
+                },
+            );
+        }
+        assert!(reg.get("f1").is_none(), "entri tertua f1 harus dieviksi FIFO");
+        assert!(reg.get("f2").is_some());
+        assert!(reg.get("f3").is_some());
+        assert!(reg.get("f4").is_some());
+    }
+
+    #[test]
+    fn login_rate_limiter_locks_after_8_failures_and_clears_on_success() {
+        let mut lim = LoginRateLimiter::default();
+        let now = Instant::now();
+        for _ in 0..8 {
+            assert!(lim.check_locked("203.0.113.10", now).is_none());
+            lim.record_failure("203.0.113.10", now);
+        }
+        assert!(lim.check_locked("203.0.113.10", now).is_some());
+        // IP lain tidak ikut terkunci
+        assert!(lim.check_locked("203.0.113.11", now).is_none());
+        lim.clear("203.0.113.10");
+        assert!(lim.check_locked("203.0.113.10", now).is_none());
+    }
 }

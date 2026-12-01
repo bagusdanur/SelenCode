@@ -122,6 +122,9 @@ pub struct Ctx {
     pub turn_wrapup_window_secs: u64,
     /// Kanal `UiEvent` induk opsional agar tool paralel seperti `delegate` dapat meneruskan progres live (v0.5.37 — Masalah 3 & 6).
     pub ui_tx: Option<tokio::sync::mpsc::Sender<crate::agent::ui::UiEvent>>,
+    /// Kanal antrean pesan koreksi pengguna di tengah giliran (Mid-Turn Steering, v0.5.50).
+    /// Disuntikkan di antara langkah tool sebagai pesan `Role::User` sintetis tanpa membatalkan giliran maupun memecah prompt cache.
+    pub steer_rx: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>>,
 }
 
 impl Ctx {
@@ -169,6 +172,7 @@ impl Ctx {
             turn_deadline: None,
             turn_wrapup_window_secs: 90,
             ui_tx: None,
+            steer_rx: None,
         }
     }
     pub fn with_turn_deadline(

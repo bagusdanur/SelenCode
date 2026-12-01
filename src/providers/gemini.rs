@@ -111,7 +111,7 @@ pub fn build_request(msgs: &[Message], tools: &[ToolSpec]) -> Value {
                             }
                             parts.push(json!({"functionResponse": {"name": fn_name, "response": resp}}));
                         }
-                        Block::ToolUse { .. } => {}
+                        Block::ToolUse { .. } | Block::Reasoning { .. } => {}
                     }
                 }
                 if !parts.is_empty() {
@@ -141,7 +141,7 @@ pub fn build_request(msgs: &[Message], tools: &[ToolSpec]) -> Value {
                         Block::ToolUse { name, args, .. } => {
                             parts.push(json!({"functionCall": {"name": name, "args": args}}));
                         }
-                        Block::ToolResult { .. } => {}
+                        Block::ToolResult { .. } | Block::Reasoning { .. } => {}
                     }
                 }
                 if !parts.is_empty() {

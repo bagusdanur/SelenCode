@@ -77,6 +77,8 @@ pub enum SlashCommand {
     Workspace(Option<String>),
     /// /env [list | allow <NAMA> | rm <NAMA>] — kelola daftar nama env boleh-teruskan ke proses anak (teraudit, nilai tak dicetak, v0.5.37).
     Env(Option<String>),
+    /// /think [auto | low | medium | high | off] — atur tingkat penalaran model reasoning (v0.5.50).
+    Think(Option<String>),
     /// /details — toggle tampilan ringkas vs detail pada baris tool di TUI.
     Details,
     /// /sessions
@@ -295,6 +297,12 @@ pub const COMMANDS: &[CommandDef] = &[
         takes_args: true,
     },
     CommandDef {
+        cmd: "/think",
+        args: "[auto / low / medium / high / off]",
+        desc: "atur tingkat penalaran (reasoning_effort) model aktif",
+        takes_args: true,
+    },
+    CommandDef {
         cmd: "/details",
         args: "",
         desc: "toggle tampilan ringkas / detail hasil tool",
@@ -436,6 +444,7 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
         "/cd" | "/cwd" => SlashCommand::Cd(rest),
         "/workspace" | "/ws" => SlashCommand::Workspace(rest),
         "/env" => SlashCommand::Env(rest),
+        "/think" | "/reasoning" => SlashCommand::Think(rest),
         "/details" => SlashCommand::Details,
         "/sessions" => SlashCommand::Sessions,
         "/resume" => SlashCommand::Resume(rest),
