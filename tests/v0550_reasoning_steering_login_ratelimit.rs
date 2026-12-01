@@ -155,9 +155,6 @@ struct ReasoningAndSteerMock {
 
 #[async_trait]
 impl Provider for ReasoningAndSteerMock {
-    fn name(&self) -> &str {
-        "mock-v0550"
-    }
     fn model_name(&self) -> &str {
         "mock-r1"
     }
@@ -237,6 +234,7 @@ async fn agent_loop_preserves_reasoning_block_and_injects_mid_turn_steering() {
         &ctx,
         &mut messages,
         "Buat catatan.txt lalu ringkas.",
+        10,
     )
     .await
     .expect("run_turn harus sukses");
@@ -535,23 +533,30 @@ reasoning_effort = "medium"
 kind = "openai"
 model = "deepseek-reasoner"
 "#;
-    let warnings = validate_config_str(toml_sample).expect("config valid");
+    let warnings = validate_config_str(toml_sample);
     assert!(
-        !warnings.iter().any(|w| w.contains("reasoning_effort")),
+        !warnings
+            .iter()
+            .any(|w| format!("{w:?}").contains("reasoning_effort")),
         "reasoning_effort harus dikenal validator config: {warnings:?}"
     );
 
     let ws = temp_dir("lean_cap");
     let reg = default_registry();
-    let ctx = Ctx::new(ws.clone(), true);
-    let ts = select_initial_toolsets("Halo Selena, cek versi saja.", TurnMode::Execute);
-    let specs = active_tool_specs(&reg, &ts);
-    let sys = build_system_prompt(&ctx, &specs, &ts);
+    let all_specs = reg.specs();
+    let ts = select_initial_toolsets(
+        "Halo Selena, cek versi saja.",
+        &ws,
+        false,
+        TurnMode::Execute,
+    );
+    let specs = active_tool_specs(&reg, &ts, TurnMode::Execute);
+    let sys = build_system_prompt(&ws, &specs);
     let msgs = vec![
         Message::text(Role::System, sys),
         Message::text(Role::User, "Halo Selena, cek versi saja."),
     ];
-    let bd = analyze_token_breakdown(&msgs, &specs, reg.names().len());
+    let bd = analyze_token_breakdown(&msgs, &specs, all_specs.len());
     assert!(
         bd.total_tokens() < 2_000,
         "pagu prompt awal ramping < 2.000 token wajib terjaga, aktual={}",
