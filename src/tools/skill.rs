@@ -79,6 +79,24 @@ impl Tool for SkillsList {
 pub const SKILL_WORKING_COPY_THRESHOLD: usize = 4_500;
 /// Batas karakter target untuk salinan kerja prosedural `skill_view` (~450 token; hemat >90% dari 14,6k char).
 pub const SKILL_WORKING_COPY_MAX_CHARS: usize = 1_500;
+/// Batas karakter untuk skill custom/domain pengguna & proyek yang dimuat UTUH (tanpa diringkas
+/// dan tanpa dipangkas di tengah giliran aktif — pola Antigravity v0.5.48) agar spesifikasi desain,
+/// palet warna, font, format, dan alur kerja tetap terbaca 100% utuh selama pengerjaan.
+pub const CUSTOM_SKILL_FULL_MAX_CHARS: usize = 12_000;
+
+/// True untuk skill metodologi panjang bawaan yang memang dirancang memakai salinan kerja ringkas
+/// dan arsip dini (v0.5.9–v0.5.13). Skill custom pengguna/proyek (mis. `ppt-master-builder`,
+/// design system, workflow khusus) mengembalikan `false` sehingga tetap utuh di giliran aktif.
+pub fn is_compact_methodology_skill(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "systematic-debugging"
+            | "test-driven-development"
+            | "requesting-code-review"
+            | "brainstorming"
+            | "writing-plans"
+    )
+}
 
 /// Bangun salinan kerja prosedural ringkas untuk `SKILL.md` berukuran besar (> 4.500 char):
 /// - Mempertahankan aturan inti (Iron Law, fase 1–4 prosedural, checklist kunci),
@@ -250,7 +268,9 @@ impl Tool for SkillView {
 
         let want_full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
         let (info, content, refs) = load_skill_with_refs(&ctx.cwd, name)?;
-        let body = if want_full {
+        let keep_full_custom = !is_compact_methodology_skill(&info.name)
+            && content.chars().count() <= CUSTOM_SKILL_FULL_MAX_CHARS;
+        let body = if want_full || keep_full_custom {
             content
         } else {
             build_skill_working_copy(&info.name, &content)

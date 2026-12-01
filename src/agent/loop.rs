@@ -11,7 +11,8 @@ use super::context::{
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cap_dynamic_injection, compact_messages_structured, estimate_tokens, expand_at_mentions,
     head_tail_truncate, needs_compaction, proactive_prune_context_with_archive,
-    proactive_prune_context_with_archive_protecting_turn, prune_old_skill_results_with_archive,
+    proactive_prune_context_with_archive_protecting_turn,
+    prune_old_skill_results_with_archive_protecting_turn,
     prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
     session_archive_dir, spillover_if_needed, spillover_with_preview,
@@ -1689,10 +1690,17 @@ async fn run_turn_inner(
                 }
             }
         }
-        // Perbaikan 1 (v0.5.9) — Prune lebih dini hasil `skill_view` lama (di luar 2 pesan terakhir =
-        // tepat sesudah model memakainya di 1 giliran berikutnya) ke stub ringkas + arsip byte-exact
-        // agar isi skill tidak terbawa penuh di sisa sesi.
-        let pruned_skills = prune_old_skill_results_with_archive(messages, &prune_dir, 2);
+        // v0.5.48 (pola retensi skill Antigravity): hitung batas giliran aktif dulu agar
+        // skill custom/domain pengguna & proyek yang dimuat di giliran ini (mis. `ppt-master-builder`)
+        // TIDAK dihapus di tengah pengerjaan (menjaga spesifikasi warna/font/layout & prompt cache utuh!),
+        // sementara skill metodologi panjang bawaan & skill dari giliran lama tetap diarsipkan dini.
+        let current_turn_start_idx = reanchor_current_turn_user_idx(messages);
+        let pruned_skills = prune_old_skill_results_with_archive_protecting_turn(
+            messages,
+            &prune_dir,
+            2,
+            Some(current_turn_start_idx),
+        );
         // Tahap 1 & Perbaikan 1 (v0.5.11) + Masalah 2 (v0.5.19):
         // - Pada giliran resume (`lean_resume && step >= 2`), tetap pangkas hasil tool besar di luar
         //   2 pesan terakhir agar resume E tetap ramping (<= 7.500 token).
@@ -1707,7 +1715,6 @@ async fn run_turn_inner(
         //   per-langkah yang dulu mematahkan prompt cache di setiap ronde >= 7 (cache hit jatuh ke ~32%!)
         //   dan serahkan sepenuhnya ke prune proaktif bergelombang di bawah yang memiliki landasan
         //   histeresis `proactive_prune_rearm_tokens` (menjaga prefiks 100% byte-identik -> cache hit ~85–95%!).
-        let current_turn_start_idx = reanchor_current_turn_user_idx(messages);
         let protect_resume_reads = turn_requests_edit || !corrector.edited_files.is_empty();
         let pruned_resume_readonly = if lean_resume && step >= 2 && !protect_resume_reads {
             prune_old_tool_results_with_archive_protecting_turn(
@@ -1863,6 +1870,7 @@ async fn run_turn_inner(
         let mut overflow_compactions: usize = 0;
         let mut empty_reply_retries: usize = 0;
         let mut empty_retry_nudge = false;
+        let mut empty_retry_slow_drop = false;
         let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
         let empty_retry_limit = ctx.guard.empty_reply_max_retries;
         let (reply, breakdown) = loop {
@@ -2008,12 +2016,16 @@ async fn run_turn_inner(
             // Request-only retry nudge (tidak pernah disimpan ke riwayat `messages`/DB — acuan Hermes
             // `turn_empty_response.py::add_empty_response_retry_hint`) saat terjadi kosong beruntun >= 2.
             if empty_retry_nudge {
-                snapshot.push(Message::text(
-                    Role::User,
+                let nudge_text = if empty_retry_slow_drop {
+                    "[Lanjutkan — Pecah Jadi Modul Kecil] Respons sebelumnya terputus/kosong setelah jeda panjang \
+                     (kemungkinan satu panggilan tool terlalu besar untuk batas idle stream/proxy). \
+                     JANGAN menulis seluruh skrip panjang dalam satu panggilan tool; pecah menjadi beberapa file modul kecil \
+                     (maks ~120–150 baris per panggilan tool) secara bertahap agar cepat, lengkap, dan tidak terputus."
+                } else {
                     "[Lanjutkan] Respons sebelumnya kosong tanpa teks atau panggilan tool. \
                      Berikan jawaban langsung yang ringkas atau panggil tool yang diperlukan untuk melangkah maju."
-                        .to_string(),
-                ));
+                };
+                snapshot.push(Message::text(Role::User, nudge_text.to_string()));
             }
             // Tahap 0 — Instrumentasi rincian estimasi token per komponen dari snapshot AKTUAL yang dikirim!
             let breakdown = analyze_token_breakdown(&snapshot, &tools, registry.names().len());
@@ -2036,6 +2048,7 @@ async fn run_turn_inner(
                         .await;
                 }
             }
+            let call_started = std::time::Instant::now();
             let (tx, mut rx) = mpsc::channel::<StreamEvent>(128);
             let p = provider.clone();
             let tools_c = tools.clone();
@@ -2117,7 +2130,14 @@ async fn run_turn_inner(
                                 };
                                 jittered_backoff_ms(1, tier_base, 5_000)
                             };
-                            let use_nudge_next = empty_reply_retries >= 2 || det_empty;
+                            let slow_drop = call_started.elapsed()
+                                >= std::time::Duration::from_secs(45)
+                                && fr_str.is_empty();
+                            if slow_drop {
+                                empty_retry_slow_drop = true;
+                            }
+                            let use_nudge_next =
+                                empty_reply_retries >= 2 || det_empty || slow_drop;
                             empty_retry_nudge = use_nudge_next;
                             let detail_str = format!(
                                 "attempt={empty_reply_retries}/{empty_retry_limit} model={empty_model} finish={fr_str} det_empty={det_empty} nudge_next={use_nudge_next} backoff_ms={backoff_ms}"
