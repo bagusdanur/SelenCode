@@ -14,6 +14,10 @@ use crate::web::auth::{
 };
 use crate::web::http::{read_http_request, HttpRequest, HttpResponse, SseWriter};
 use crate::web::ui_assets;
+use crate::web::uploads::{
+    decode_base64_std, format_web_attachments_prompt, save_web_upload_bytes,
+    validate_web_upload_rel_path, WebAttachmentRef, WEB_UPLOAD_MAX_BYTES,
+};
 use crate::web::workspace::{
     discover_allowed_workspaces, resolve_allowed_workspace, AllowedWorkspace,
 };
@@ -378,6 +382,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         ("POST", "/api/models") => handle_post_models(req, state),
         ("GET", "/api/providers") => handle_get_providers(state),
         ("POST", "/api/providers") => handle_post_providers(req, state),
+        ("POST", "/api/uploads") => handle_post_upload(req, state),
         ("GET", "/api/sessions") => handle_list_sessions(req, state),
         ("POST", "/api/sessions/new") => handle_new_session(req, state),
         ("GET", p) if p.starts_with("/api/sessions/") => {
@@ -1104,7 +1109,8 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "cancelRun": true,
             "externalExpose": true,
             "pwa": true,
-            "nativeRust": true
+            "nativeRust": true,
+            "fileUpload": true
         }
     }))
 }
@@ -1358,6 +1364,106 @@ fn project_messages_for_web(raw: &[Message], fallback_ts: &str) -> Vec<Value> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct UploadBody {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+    #[serde(default)]
+    content_text: Option<String>,
+}
+
+fn handle_post_upload(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let body: UploadBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Body JSON unggahan tidak valid."}),
+            );
+        }
+    };
+    let cwd = match body.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match resolve_allowed_workspace(raw, &state.allowed_workspaces) {
+            Ok(p) => p,
+            Err(msg) => {
+                return HttpResponse::json_status(
+                    403,
+                    "Forbidden",
+                    &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+                );
+            }
+        },
+        None => normalize_sandbox_path(&state.cfg.default_workspace),
+    };
+
+    let bytes = if let Some(b64) = body.content_base64.as_deref() {
+        match decode_base64_std(b64) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("melebihi batas") {
+                    413
+                } else {
+                    400
+                };
+                let reason = if status == 413 {
+                    "Payload Too Large"
+                } else {
+                    "Bad Request"
+                };
+                return HttpResponse::json_status(status, reason, &json!({"error": msg}));
+            }
+        }
+    } else if let Some(txt) = body.content_text.as_deref() {
+        txt.as_bytes().to_vec()
+    } else {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Isi berkas kosong (wajib contentBase64 atau contentText)."}),
+        );
+    };
+
+    if bytes.len() > WEB_UPLOAD_MAX_BYTES {
+        let mb = (bytes.len() as f64) / (1024.0 * 1024.0);
+        return HttpResponse::json_status(
+            413,
+            "Payload Too Large",
+            &json!({
+                "error": format!(
+                    "Berkas ({mb:.1} MB) melebihi batas unggahan Web UI {} MB.",
+                    WEB_UPLOAD_MAX_BYTES / (1024 * 1024)
+                )
+            }),
+        );
+    }
+
+    match save_web_upload_bytes(
+        &cwd,
+        body.file_name.as_deref(),
+        body.mime_type.as_deref(),
+        &bytes,
+    ) {
+        Ok(saved) => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "file": saved
+        })),
+        Err(e) => HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": format!("Gagal menyimpan berkas: {e}")}),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChatStreamBody {
     #[serde(default)]
     message: Option<String>,
@@ -1375,6 +1481,8 @@ struct ChatStreamBody {
     plan_mode: bool,
     #[serde(default)]
     approval_mode: Option<String>,
+    #[serde(default)]
+    attachments: Vec<WebAttachmentRef>,
 }
 
 async fn handle_chat_stream(
@@ -1401,7 +1509,7 @@ async fn handle_chat_stream(
         .unwrap_or_default()
         .trim()
         .to_string();
-    if text.is_empty() {
+    if text.is_empty() && body.attachments.is_empty() {
         let _ = HttpResponse::json_status(
             400,
             "Bad Request",
@@ -1428,6 +1536,20 @@ async fn handle_chat_stream(
         None => normalize_sandbox_path(&state.cfg.default_workspace),
     };
 
+    for att in &body.attachments {
+        if let Err(e) = validate_web_upload_rel_path(&cwd, &att.rel_path) {
+            let _ = HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": e.to_string()}),
+            )
+            .write_to(stream)
+            .await;
+            return;
+        }
+    }
+    let effective_prompt = format_web_attachments_prompt(&body.attachments, &text);
+
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
     let approval_mode_str = if body
         .approval_mode
@@ -1451,7 +1573,7 @@ async fn handle_chat_stream(
 
     let chat_req = WebChatRequest {
         run_id: run_id.clone(),
-        message: text.clone(),
+        message: effective_prompt,
         session_id: clean_sid.clone(),
         cwd: cwd.clone(),
         provider: body.provider.clone(),

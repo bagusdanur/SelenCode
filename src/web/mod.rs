@@ -8,4 +8,5 @@ pub mod http;
 pub mod launcher;
 pub mod server;
 pub mod ui_assets;
+pub mod uploads;
 pub mod workspace;
