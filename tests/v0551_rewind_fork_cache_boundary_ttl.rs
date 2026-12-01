@@ -191,9 +191,16 @@ async fn prompt_cache_boundary_keeps_static_system_prefix_byte_identical_across_
     let reg = Registry::new().register(Arc::new(FakeNonGitShell));
     let ctx = Ctx::new(ws.clone(), true);
     let mut msgs = Vec::new();
-    let _ = run_turn_counted(prov, &reg, &ctx, &mut msgs, "Cek status git folder ini", 5)
-        .await
-        .unwrap();
+    let _ = run_turn_counted(
+        prov,
+        &reg,
+        &ctx,
+        &mut msgs,
+        "Periksa kondisi repositori dan jalankan pemeriksaan berkas",
+        5,
+    )
+    .await
+    .unwrap();
 
     let snaps = captured_sys_msgs.lock().unwrap();
     assert_eq!(snaps.len(), 2);
