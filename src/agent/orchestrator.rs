@@ -217,6 +217,7 @@ fn child_ctx_for_role(parent_ctx: &Ctx) -> Ctx {
         undo_stack: parent_ctx.undo_stack.clone(),
         repo_index: parent_ctx.repo_index.clone(),
         bg_manager: parent_ctx.bg_manager.clone(),
+        shell_sessions: parent_ctx.shell_sessions.clone(),
         lsp_manager: parent_ctx.lsp_manager.clone(),
         sandbox: parent_ctx.sandbox.clone(),
         hooks: parent_ctx.hooks.clone(),

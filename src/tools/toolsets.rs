@@ -91,13 +91,28 @@ pub const EXTENDED_TOOLSETS: &[(&str, &str, &[&str])] = &[
     ("history", "cari riwayat sesi FTS5", &["session_search"]),
     ("watch", "pantau job asinkron hingga selesai", &["watch_job"]),
     ("tg_files", "kirim berkas lampiran ke Telegram", &["send_file"]),
+    (
+        "shell_session",
+        "sesi shell persisten (cwd/venv/env terjaga)",
+        &[
+            "shell_session_open",
+            "shell_session_exec",
+            "shell_session_list",
+            "shell_session_close",
+        ],
+    ),
+    (
+        "visual_preview",
+        "screenshot HTML/URL/slide PPTX/PDF ke PNG untuk QA visual",
+        &["visual_preview"],
+    ),
 ];
 
 /// Spesifikasi meta-tool `activate_toolset` yang sangat ramping.
 pub fn activate_toolset_spec() -> ToolSpec {
     ToolSpec {
         name: ACTIVATE_TOOLSET_NAME.to_string(),
-        description: "Aktifkan toolset opsional: fs_list, git_read, verify, git_write, code_nav, lsp, bg, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
+        description: "Aktifkan toolset opsional: fs_list, git_read, verify, git_write, code_nav, lsp, bg, shell_session, visual_preview, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
         parameters: schema(
             json!({
                 "toolsets": {
@@ -377,6 +392,42 @@ pub fn select_initial_toolsets(
     .any(|kw| lower.contains(kw))
     {
         set.insert("tg_files".to_string());
+    }
+
+    if [
+        "shell_session",
+        "persistent shell",
+        "sesi shell",
+        "venv",
+        "virtualenv",
+        "conda",
+        "aktifin env",
+        "aktifkan env",
+        "export ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        set.insert("shell_session".to_string());
+    }
+
+    if [
+        "visual_preview",
+        "screenshot",
+        "tangkap layar",
+        "pratinjau visual",
+        "cek visual",
+        "qa visual",
+        "qa slide",
+        "render slide",
+        "preview html",
+        "preview web",
+        "preview ppt",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        set.insert("visual_preview".to_string());
     }
 
     if [
