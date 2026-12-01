@@ -79,6 +79,10 @@ pub enum SlashCommand {
     Env(Option<String>),
     /// /think [auto | low | medium | high | off] — atur tingkat penalaran model reasoning (v0.5.50).
     Think(Option<String>),
+    /// /rewind [n] — mundurkan percakapan sebanyak `n` giliran terakhir (default 1, v0.5.51).
+    Rewind(Option<String>),
+    /// /fork [judul] — buat cabang sesi independen dari posisi percakapan saat ini (v0.5.51).
+    Fork(Option<String>),
     /// /details — toggle tampilan ringkas vs detail pada baris tool di TUI.
     Details,
     /// /sessions
@@ -303,6 +307,18 @@ pub const COMMANDS: &[CommandDef] = &[
         takes_args: true,
     },
     CommandDef {
+        cmd: "/rewind",
+        args: "[n]",
+        desc: "mundurkan riwayat percakapan sebanyak n giliran terakhir (default 1)",
+        takes_args: true,
+    },
+    CommandDef {
+        cmd: "/fork",
+        args: "[judul]",
+        desc: "cabangkan sesi aktif menjadi sesi baru independen",
+        takes_args: true,
+    },
+    CommandDef {
         cmd: "/details",
         args: "",
         desc: "toggle tampilan ringkas / detail hasil tool",
@@ -445,6 +461,8 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
         "/workspace" | "/ws" => SlashCommand::Workspace(rest),
         "/env" => SlashCommand::Env(rest),
         "/think" | "/reasoning" => SlashCommand::Think(rest),
+        "/rewind" => SlashCommand::Rewind(rest),
+        "/fork" => SlashCommand::Fork(rest),
         "/details" => SlashCommand::Details,
         "/sessions" => SlashCommand::Sessions,
         "/resume" => SlashCommand::Resume(rest),

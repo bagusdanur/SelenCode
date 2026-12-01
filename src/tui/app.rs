@@ -723,6 +723,10 @@ pub struct App {
     pub history_draft: String,
     /// Tampilkan argumen & ringkasan tool secara penuh (toggle via `/details`).
     pub show_tool_details: bool,
+    /// Stempel waktu terakhir prompt cache disentuh oleh respons provider (`v0.5.51`, TTL 300 dtk).
+    pub last_cache_touch: Option<std::time::Instant>,
+    /// Token `cache_read` pada giliran terakhir (`v0.5.51`).
+    pub last_cache_read_tokens: u64,
 }
 
 pub fn new_textarea() -> TextArea<'static> {
@@ -852,6 +856,20 @@ impl App {
             history_pos: None,
             history_draft: String::new(),
             show_tool_details: true,
+            last_cache_touch: None,
+            last_cache_read_tokens: 0,
+        }
+    }
+
+    /// Sisa detik jendela prompt cache ephemeral (300 dtk) bila masih hangat (`v0.5.51`).
+    pub fn cache_ttl_remaining_secs(&self) -> Option<u64> {
+        let t = self.last_cache_touch?;
+        let elapsed = t.elapsed().as_secs();
+        let ttl = crate::agent::context::PROMPT_CACHE_TTL_SECS;
+        if elapsed < ttl {
+            Some(ttl - elapsed)
+        } else {
+            None
         }
     }
 
@@ -1054,9 +1072,11 @@ impl App {
             UiEvent::TurnDone { usage } => {
                 self.streaming = false;
                 self.busy = false;
+                self.last_cache_touch = Some(std::time::Instant::now());
                 if let Some(u) = usage {
                     self.session_in += u.input_tokens;
                     self.session_out += u.output_tokens;
+                    self.last_cache_read_tokens = u.cache_read_tokens;
                 }
             }
             UiEvent::ModelChanged { provider, model } => {
@@ -1127,6 +1147,8 @@ impl App {
                 self.lines.clear();
                 self.welcome = None;
                 self.resumed = false;
+                self.last_cache_touch = None;
+                self.last_cache_read_tokens = 0;
                 self.session_id = session_id;
                 self.provider = provider;
                 self.model = model;

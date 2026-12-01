@@ -1793,6 +1793,16 @@ async fn handle_telegram_chat_message(
             tg.send_menu_markup(chat_id, &reply).await?;
             return Ok(());
         }
+        SlashCommand::Rewind(arg) => {
+            let reply = s.handle_rewind(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
+        SlashCommand::Fork(arg) => {
+            let reply = s.handle_fork(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
         SlashCommand::New => {
             if let Some(job) = s.prepare_bg_review_job(true) {
                 spawn_telegram_bg_review(

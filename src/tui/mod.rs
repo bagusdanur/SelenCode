@@ -122,6 +122,10 @@ pub enum TuiCommand {
     Env(Option<String>),
     /// /think [auto | low | medium | high | off]: atur reasoning_effort (v0.5.50).
     Think(Option<String>),
+    /// /rewind [n]: mundurkan n giliran terakhir pada sesi aktif (v0.5.51).
+    Rewind(Option<String>),
+    /// /fork [judul]: cabangkan sesi aktif menjadi sesi independen (v0.5.51).
+    Fork(Option<String>),
     /// /new: mulai sesi baru yang bersih.
     NewSession,
     /// /compact: ringkas riwayat konteks secara manual (LLM summary + fallback aman).
@@ -866,6 +870,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         input_block = input_block
             .title(busy_title)
             .title_style(Style::default().fg(moonlit::GOLD).add_modifier(Modifier::BOLD));
+    } else if let Some(rem) = app.cache_ttl_remaining_secs() {
+        let mins = rem / 60;
+        let secs = rem % 60;
+        let cache_title = if app.last_cache_read_tokens > 0 {
+            format!(" ● cache {mins}m {secs:02}s ({} tok) ", app.last_cache_read_tokens)
+        } else {
+            format!(" ● cache {mins}m {secs:02}s ")
+        };
+        input_block = input_block
+            .title(cache_title)
+            .title_style(Style::default().fg(moonlit::MINT));
     }
     let inner = input_block.inner(chunks[2]);
     frame.render_widget(input_block, chunks[2]);
@@ -2091,6 +2106,12 @@ fn submit(
         }
         SlashCommand::Think(arg) => {
             send_cmd(app, cmd_tx, TuiCommand::Think(arg));
+        }
+        SlashCommand::Rewind(arg) => {
+            send_cmd(app, cmd_tx, TuiCommand::Rewind(arg));
+        }
+        SlashCommand::Fork(arg) => {
+            send_cmd(app, cmd_tx, TuiCommand::Fork(arg));
         }
         SlashCommand::Details => {
             app.show_tool_details = !app.show_tool_details;

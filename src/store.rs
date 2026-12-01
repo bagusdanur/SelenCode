@@ -1145,6 +1145,102 @@ impl Store {
         Ok(msgs.len())
     }
 
+    /// Buat cabang (`/fork`) sesi baru secara atomik dari `source_session_id` (`v0.5.51`).
+    /// Menyalin metadata provider/model/cwd, riwayat pesan (opsional dipangkas hingga `keep_turns`
+    /// giliran user sejati), indeks FTS5, serta `session_env_facts` ke sesi baru tanpa mengubah sesi sumber.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        keep_turns: Option<usize>,
+        new_title: Option<&str>,
+    ) -> Result<(String, usize, String)> {
+        let src_info = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            self.materialize_if_pending(&conn, source_session_id)?;
+            conn.query_row(
+                "SELECT id, cwd, provider, model, created_at, title FROM sessions WHERE id = ?1",
+                rusqlite::params![source_session_id],
+                |row| {
+                    Ok(SessionInfo {
+                        id: row.get(0)?,
+                        cwd: row.get(1)?,
+                        provider: row.get(2)?,
+                        model: row.get(3)?,
+                        created_at: row.get(4)?,
+                        title: row.get(5)?,
+                    })
+                },
+            )
+            .with_context(|| format!("sesi sumber '{source_session_id}' tidak ditemukan"))?
+        };
+        let loaded = self.load_messages(source_session_id)?;
+        let selected = match keep_turns {
+            Some(k) => crate::agent::context::slice_messages_to_turns(&loaded, k),
+            None => loaded,
+        };
+        let title = new_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let base = src_info.title.trim();
+                if base.is_empty() {
+                    "Cabang Sesi (fork)".to_string()
+                } else if base.ends_with("(fork)") {
+                    base.to_string()
+                } else {
+                    format!("{base} (fork)")
+                }
+            });
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let ts = now();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sessions (id, cwd, provider, model, created_at, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![new_id, src_info.cwd, src_info.provider, src_info.model, ts, title],
+        )?;
+        for msg in &selected {
+            let content = blocks_to_json(&msg.content);
+            tx.execute(
+                "INSERT INTO messages (session_id, role, content, ts) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![new_id, role_str(msg.role), content, ts],
+            )?;
+            let msg_id = tx.last_insert_rowid();
+            if msg.role != Role::System {
+                let searchable = extract_searchable_text_from_blocks(&msg.content);
+                if !searchable.is_empty() {
+                    let _ = tx.execute(
+                        "INSERT INTO messages_fts (session_id, message_id, role, content_text) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![new_id, msg_id, role_str(msg.role), searchable],
+                    );
+                }
+            }
+        }
+        // Salin fakta lingkungan terverifikasi agar sesi cabang tidak mengulang investigasi lingkungan.
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO session_env_facts (session_id, fact_key, fact_text, updated_at) \
+             SELECT ?1, fact_key, fact_text, updated_at FROM session_env_facts WHERE session_id = ?2",
+            rusqlite::params![new_id, source_session_id],
+        );
+        tx.commit()?;
+        Ok((new_id, selected.len(), title))
+    }
+
+    /// Mundurkan sesi tersimpan di SQLite sebanyak `steps_back` giliran user sejati (`v0.5.51`).
+    pub fn rewind_session(
+        &self,
+        session_id: &str,
+        steps_back: usize,
+    ) -> Result<crate::agent::context::RewindOutcome> {
+        let mut msgs = self.load_messages(session_id)?;
+        let outcome = crate::agent::context::rewind_messages(&mut msgs, steps_back);
+        if outcome.removed_messages > 0 {
+            self.replace_session_messages(session_id, &msgs)?;
+        }
+        Ok(outcome)
+    }
+
     /// Muat ulang seluruh pesan sesi (urutan penyimpanan) untuk resume.
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>> {
         let conn = self.conn.lock().expect("mutex store poisoned");

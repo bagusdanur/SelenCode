@@ -596,6 +596,20 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         ("GET", "/api/runs/active") => handle_active_runs(req, state),
         ("GET", "/api/sessions") => handle_list_sessions(req, state),
         ("POST", "/api/sessions/new") => handle_new_session(req, state),
+        ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/fork") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/fork")
+                .trim();
+            handle_fork_session(req, id, state)
+        }
+        ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/rewind") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/rewind")
+                .trim();
+            handle_rewind_session(req, id, state)
+        }
         ("GET", p) if p.starts_with("/api/sessions/") => {
             let id = p.trim_start_matches("/api/sessions/").trim();
             handle_session_detail(id, state)
@@ -1341,6 +1355,7 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         "sqliteSessionCount": all_sessions.len(),
         "sandboxSessionCount": sandbox_count,
         "reasoningEffort": app_cfg.agent.reasoning_effort.as_deref().unwrap_or("auto"),
+        "promptCacheTtlSecs": crate::agent::context::PROMPT_CACHE_TTL_SECS,
         "capabilities": {
             "streaming": true,
             "multiSessionDb": true,
@@ -1354,7 +1369,10 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "fileDownload": true,
             "runReattach": true,
             "midTurnSteering": true,
-            "reasoningControl": true
+            "reasoningControl": true,
+            "sessionFork": true,
+            "sessionRewind": true,
+            "cacheTtlClock": true
         }
     }))
 }
@@ -1530,6 +1548,113 @@ fn handle_new_session(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "improvements": []
         }
     }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ForkSessionBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    keep_turns: Option<usize>,
+}
+
+fn handle_fork_session(req: &HttpRequest, session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "ID sesi sumber wajib diisi."}),
+        );
+    }
+    let body: ForkSessionBody = if req.body.is_empty() {
+        ForkSessionBody::default()
+    } else {
+        serde_json::from_slice(&req.body).unwrap_or_default()
+    };
+    let Ok(Some(info)) = state.store.session_by_id(session_id) else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Sesi sumber tidak ditemukan."}),
+        );
+    };
+    if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+        );
+    }
+    match state
+        .store
+        .fork_session(session_id, body.keep_turns, body.title.as_deref())
+    {
+        Ok((new_id, message_count, title)) => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "sessionId": new_id,
+            "sourceSessionId": session_id,
+            "title": title,
+            "messageCount": message_count
+        })),
+        Err(e) => HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal membuat cabang sesi: {e}")}),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RewindSessionBody {
+    #[serde(default)]
+    turns: Option<usize>,
+}
+
+fn handle_rewind_session(req: &HttpRequest, session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "ID sesi wajib diisi."}),
+        );
+    }
+    let body: RewindSessionBody = if req.body.is_empty() {
+        RewindSessionBody::default()
+    } else {
+        serde_json::from_slice(&req.body).unwrap_or_default()
+    };
+    let steps_back = body.turns.unwrap_or(1).max(1);
+    let Ok(Some(info)) = state.store.session_by_id(session_id) else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Sesi tidak ditemukan."}),
+        );
+    };
+    if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+        );
+    }
+    match state.store.rewind_session(session_id, steps_back) {
+        Ok(outcome) => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "sessionId": session_id,
+            "removedTurns": outcome.removed_turns,
+            "removedMessages": outcome.removed_messages,
+            "remainingTurns": outcome.remaining_turns,
+            "remainingMessages": outcome.remaining_messages
+        })),
+        Err(e) => HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal memundurkan sesi: {e}")}),
+        ),
+    }
 }
 
 fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse {
@@ -2216,7 +2341,9 @@ async fn handle_chat_stream(
                                 "text": final_text,
                                 "assistantMessage": asst_msg,
                                 "exitCode": 0,
-                                "durationMs": dur
+                                "durationMs": dur,
+                                "cacheTtlSecs": crate::agent::context::PROMPT_CACHE_TTL_SECS,
+                                "lastCacheTouchAt": chrono::Utc::now().to_rfc3339()
                             });
                             let frame = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;

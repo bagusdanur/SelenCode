@@ -148,9 +148,18 @@ pub fn build_request(msgs: &[Message], tools: &[ToolSpec], model: &str, max_toke
         "messages": out_msgs,
         "stream": true,
     });
-    let system = system_parts.join("\n\n");
-    if !system.is_empty() {
-        body["system"] = json!(system);
+    if system_parts.len() == 1 {
+        body["system"] = json!(system_parts[0]);
+    } else if system_parts.len() > 1 {
+        // v0.5.51 Prompt Cache Boundary: pisahkan prefiks statis (`system_parts[0]`) dari
+        // blok konteks dinamis (`system_parts[1..]`) agar `apply_prompt_caching` hanya menandai
+        // blok statis sebagai ephemeral breakpoint tanpa pecah saat env_facts / file berubah.
+        let static_prefix = &system_parts[0];
+        let dynamic_suffix = system_parts[1..].join("\n\n");
+        body["system"] = json!([
+            {"type": "text", "text": static_prefix},
+            {"type": "text", "text": dynamic_suffix}
+        ]);
     }
     if !tools.is_empty() {
         let ts: Vec<Value> = tools
@@ -322,6 +331,13 @@ pub fn apply_prompt_caching(body: &mut Value) {
                 "text": sys_str,
                 "cache_control": ephem
             }]);
+            used += 1;
+        }
+    } else if let Some(sys_arr) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
+        // Hanya tandai blok pertama (prefiks statis sebelum cache boundary) agar blok dinamis
+        // di indeks 1+ bebas berubah tanpa menghanguskan prompt cache!
+        if let Some(first_obj) = sys_arr.first_mut().and_then(|v| v.as_object_mut()) {
+            first_obj.insert("cache_control".into(), ephem);
             used += 1;
         }
     }

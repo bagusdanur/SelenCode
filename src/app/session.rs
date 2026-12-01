@@ -1543,6 +1543,65 @@ impl Session {
         ))
     }
 
+    /// Mundurkan riwayat sesi aktif sebanyak `n` giliran user sejati (`/rewind [n]`, v0.5.51).
+    pub(crate) fn handle_rewind(&mut self, arg: Option<&str>) -> Result<String> {
+        let steps_back: usize = match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None => 1,
+            Some(raw) => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "argumen `/rewind` harus bilangan bulat >= 1 (mis. `/rewind 1` atau `/rewind 2`)."
+                    )
+                })?,
+        };
+        let outcome = selencode::agent::context::rewind_messages(&mut self.messages, steps_back);
+        if outcome.removed_messages == 0 {
+            return Ok(
+                "# Mundur Percakapan (/rewind)\n\
+                 ! Belum ada giliran percakapan untuk dimundurkan pada sesi ini."
+                    .to_string(),
+            );
+        }
+        self.store
+            .replace_session_messages(&self.session_id, &self.messages)?;
+        Ok(format!(
+            "# Percakapan Dimundurkan (/rewind)\n\
+             * dihapus | {} giliran ({} pesan) | sisa {} giliran ({} pesan)\n\
+             > sesi | {} | riwayat SQLite & memori tersinkron\n\
+             ---\n\
+             ! Kirim prompt baru untuk mencoba arah pendekatan berbeda.",
+            outcome.removed_turns,
+            outcome.removed_messages,
+            outcome.remaining_turns,
+            outcome.remaining_messages,
+            self.session_id
+        ))
+    }
+
+    /// Buat cabang sesi independen dari sesi aktif (`/fork [judul]`, v0.5.51) dan langsung berpindah ke cabang baru.
+    pub(crate) fn handle_fork(&mut self, arg: Option<&str>) -> Result<String> {
+        let custom_title = arg.map(str::trim).filter(|s| !s.is_empty());
+        let old_id = self.session_id.clone();
+        // Pastikan pesan memori sesi tersinkron di SQLite sebelum di-fork.
+        let _ = self
+            .store
+            .replace_session_messages(&old_id, &self.messages);
+        let (new_id, copied_msgs, title) =
+            self.store.fork_session(&old_id, None, custom_title)?;
+        self.session_id = new_id.clone();
+        self.ctx.session_id = Some(new_id.clone());
+        Ok(format!(
+            "# Cabang Sesi Dibuat (/fork)\n\
+             * sesi baru | {new_id} | {title}\n\
+             > sumber | {old_id} | {copied_msgs} pesan disalin utuh (sumber tidak berubah)\n\
+             ---\n\
+             ! Percakapan selanjutnya berjalan di cabang baru; gunakan `/resume` untuk kembali ke sesi asal."
+        ))
+    }
+
     /// Kelola daftar sempit & teraudit nama env var yang boleh diteruskan ke perintah anak tertentu
     /// (`/env [list | allow <NAMA> | rm <NAMA>]`, v0.5.37 — Masalah 5; nilai TIDAK PERNAH dicetak!).
     pub(crate) fn handle_env(&mut self, arg: Option<&str>) -> Result<String> {

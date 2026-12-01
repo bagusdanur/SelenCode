@@ -1911,33 +1911,28 @@ async fn run_turn_inner(
             } else {
                 let mut snap = messages.clone();
                 annotate_stale_reads_in_snapshot(&mut snap, &turn_read_statuses);
-                if let Some(ref sec) = changed_files_sec {
-                    let pos = if snap.first().map(|m| m.role == Role::System).unwrap_or(false) {
-                        1
-                    } else {
-                        0
-                    };
-                    snap.insert(
-                        pos,
-                        Message::text(
-                            Role::System,
-                            format!("--- Perubahan Berkas Sejak Terakhir Dibaca ---\n{sec}"),
-                        ),
-                    );
-                }
                 snap
             };
             // v0.5.46: pangkas payload `Block::Image` base64 pada pesan lama di luar 4 pesan terbaru
             // pada salinan snapshot (melindungi TUI, Plain REPL, & `selen web` dari bloat gambar berulang).
             let _ = strip_old_image_blocks_in_snapshot(&mut snapshot, 4);
-            // Suntikan kondisional snapshot-only (v0.5.37 — 0 byte pada tugas ringan A+B & Resume E!):
-            // (a) Workspace tambahan terdeklarasi (Masalah 4)
-            // (b) Fakta lingkungan sesi terverifikasi (Masalah 9)
-            // (c) Rencana tahap aktif `update_plan` (Masalah 2)
-            // (d) Checkpoint giliran sebelumnya yang belum tuntas (Masalah 1)
-            // (e) Kewajiban pecah tahap untuk pekerjaan besar (Masalah 2)
-            // (f) Disiplin melapor-dulu untuk pertanyaan status murni (Masalah 3b)
+            // Suntikan kondisional snapshot-only (v0.5.37 + v0.5.51 Prompt Cache Boundary):
+            // - Bagian STABIL giliran (`extra_ws`, `turn_frozen_plan_block`, `pending_checkpoint`,
+            //   `turn_inject_multistage_directive`, `status_only_turn`) tetap di prefiks `snapshot[0]`
+            //   agar 100% byte-identik sepanjang giliran.
+            // - Bagian DINAMIS/VOLATILE per-langkah (`changed_files_sec`, `env_facts`) dipisahkan
+            //   ke pesan `Role::System` terpisah SETELAH batas cache (`snapshot[1]`), sehingga
+            //   penemuan fakta lingkungan / perubahan berkas di tengah giliran TIDAK PERNAH
+            //   memecahkan cache prefiks statis `snapshot[0]`!
             let mut cond_sections: Vec<String> = Vec::new();
+            let mut volatile_sections: Vec<String> = Vec::new();
+            if !lean_resume {
+                if let Some(ref sec) = changed_files_sec {
+                    volatile_sections.push(format!(
+                        "--- Perubahan Berkas Sejak Terakhir Dibaca ---\n{sec}"
+                    ));
+                }
+            }
             let extra_ws = ctx.extra_workspaces_snapshot();
             if !extra_ws.is_empty() {
                 let list: Vec<String> = extra_ws.iter().map(|p| p.display().to_string()).collect();
@@ -1952,7 +1947,7 @@ async fn run_turn_inner(
                 .ok()
                 .and_then(|ef| ef.format_for_snapshot())
             {
-                cond_sections.push(format!(
+                volatile_sections.push(format!(
                     "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
                 ));
             }
@@ -2008,6 +2003,16 @@ async fn run_turn_inner(
                 } else {
                     snapshot.insert(0, Message::text(Role::System, extra_block));
                 }
+            }
+            // Sisipkan konteks dinamis SETELAH batas prefiks statis (`snapshot[0]`, v0.5.51).
+            if !volatile_sections.is_empty() {
+                let dyn_block = volatile_sections.join("\n\n");
+                let pos = if snapshot.first().map(|m| m.role == Role::System).unwrap_or(false) {
+                    1
+                } else {
+                    0
+                };
+                snapshot.insert(pos, Message::text(Role::System, dyn_block));
             }
             // PLAN_NOTE hanya disisipkan sementara pada snapshot giliran Plan (tidak
             // disimpan ke riwayat/DB) agar giliran Execute berikutnya tidak ikut

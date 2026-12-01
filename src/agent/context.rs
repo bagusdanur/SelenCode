@@ -1523,6 +1523,68 @@ pub fn reanchor_current_turn_user_idx(messages: &[Message]) -> Option<usize> {
         .or_else(|| messages.iter().rposition(|m| m.role == Role::User))
 }
 
+/// Jendela umur prompt cache ephemeral standar provider (5 menit / 300 detik, v0.5.51).
+pub const PROMPT_CACHE_TTL_SECS: u64 = 300;
+
+/// Hasil operasi `/rewind` pada riwayat percakapan (v0.5.51).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindOutcome {
+    pub removed_turns: usize,
+    pub removed_messages: usize,
+    pub remaining_turns: usize,
+    pub remaining_messages: usize,
+}
+
+/// Kembalikan indeks awal setiap giliran user sejati (mengabaikan pesan `Role::User` sintetis).
+pub fn user_turn_start_indices(messages: &[Message]) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.role == Role::User && !is_synthetic_user_message(m) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Mundurkan riwayat percakapan sebanyak `steps_back` giliran user sejati (minimal 1),
+/// tanpa pernah menghapus pesan `Role::System` pembuka di indeks 0 (`v0.5.51`).
+pub fn rewind_messages(messages: &mut Vec<Message>, steps_back: usize) -> RewindOutcome {
+    let starts = user_turn_start_indices(messages);
+    let total_turns = starts.len();
+    if total_turns == 0 || steps_back == 0 {
+        return RewindOutcome {
+            removed_turns: 0,
+            removed_messages: 0,
+            remaining_turns: total_turns,
+            remaining_messages: messages.len(),
+        };
+    }
+    let remove_turns = steps_back.min(total_turns);
+    let cut_turn_idx = total_turns - remove_turns;
+    let cut_msg_idx = starts[cut_turn_idx];
+    let before = messages.len();
+    messages.truncate(cut_msg_idx);
+    RewindOutcome {
+        removed_turns: remove_turns,
+        removed_messages: before.saturating_sub(messages.len()),
+        remaining_turns: cut_turn_idx,
+        remaining_messages: messages.len(),
+    }
+}
+
+/// Ambil salinan riwayat hingga `keep_turns` giliran user sejati pertama (untuk `/fork` di titik tertentu).
+pub fn slice_messages_to_turns(messages: &[Message], keep_turns: usize) -> Vec<Message> {
+    let starts = user_turn_start_indices(messages);
+    if keep_turns >= starts.len() {
+        return messages.to_vec();
+    }
+    messages[..starts[keep_turns]].to_vec()
+}
+
 /// Validasi batas `active_turn_start` mengikuti kontrak fail-closed Hermes `_keep_running_turn`:
 /// - `None` => tidak ada perlindungan giliran aktif (situs lintas-giliran / pra-giliran).
 /// - `Some(ts)` dengan `messages[ts].role == Role::User` => `Ok(Some(ts))`.
