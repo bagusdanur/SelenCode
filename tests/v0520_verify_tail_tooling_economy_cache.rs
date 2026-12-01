@@ -724,6 +724,7 @@ async fn m4_large_context_preserves_cache_prefix_without_premature_prune_or_comp
                                 format!("R:{id}:{is_error}:{content}")
                             }
                             Block::Image { media_type, .. } => format!("I:{media_type}"),
+                            Block::Reasoning { content, .. } => format!("K:{content}"),
                         })
                         .collect();
                     format!("{:?}|{}", m.role, ps.join("|"))

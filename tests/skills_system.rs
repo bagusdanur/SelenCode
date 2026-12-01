@@ -46,6 +46,7 @@ fn flatten_all_blocks(messages: &[Message]) -> String {
                 Block::ToolUse { name, args, .. } => parts.push(format!("{name}({args})")),
                 Block::ToolResult { content, .. } => parts.push(content.clone()),
                 Block::Image { media_type, .. } => parts.push(format!("[image:{media_type}]")),
+                Block::Reasoning { content, .. } => parts.push(content.clone()),
             }
         }
     }
