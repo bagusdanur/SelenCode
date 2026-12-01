@@ -1314,7 +1314,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT s.id, s.cwd, s.provider, s.model, s.created_at, s.title, \
                     COUNT(m.id) AS msg_count, \
-                    COALESCE(MAX(m.created_at), s.created_at) AS last_ts \
+                    COALESCE(MAX(m.ts), s.created_at) AS last_ts \
              FROM sessions s \
              LEFT JOIN messages m ON m.session_id = s.id \
              GROUP BY s.id \

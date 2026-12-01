@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::net::TcpListener;
@@ -159,7 +160,27 @@ impl WebServerConfig {
 
 struct ActiveRun {
     abort: tokio::task::AbortHandle,
-    approvals: HashMap<String, oneshot::Sender<bool>>,
+    approvals: Vec<(String, oneshot::Sender<bool>)>,
+    approve_all: Arc<AtomicBool>,
+    resolved_tx: mpsc::UnboundedSender<(String, String)>,
+}
+
+/// Cocokkan path `cwd` yang tersimpan di SQLite dengan path workspace kanonis
+/// (tahan terhadap trailing slash maupun symlink Termux seperti `/sdcard` vs `/storage/emulated/0`).
+fn paths_match_workspace(stored_cwd: &str, target_canon: &str) -> bool {
+    let a = stored_cwd.trim().trim_end_matches(['/', '\\']);
+    let b = target_canon.trim().trim_end_matches(['/', '\\']);
+    if a == b {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let norm_a = normalize_sandbox_path(Path::new(a));
+    norm_a
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        == b
 }
 
 struct SharedState {
@@ -1009,7 +1030,7 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         .to_string();
     let sandbox_count = all_sessions
         .iter()
-        .filter(|(s, _, _)| s.cwd == default_ws)
+        .filter(|(s, _, _)| paths_match_workspace(&s.cwd, &default_ws))
         .count();
 
     let app_cfg = state
@@ -1095,11 +1116,24 @@ fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse 
         .map(|s| s.as_str())
         .unwrap_or("sandbox");
     let is_all = raw_scope == "all";
-    let workspace_filter = if is_all {
-        None
+    let default_ws_canon = normalize_sandbox_path(&state.cfg.default_workspace)
+        .to_string_lossy()
+        .to_string();
+    let (workspace_filter, ws_ref) = if is_all {
+        let count_ref = req
+            .query
+            .get("workspace")
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw_ws| resolve_allowed_workspace(raw_ws, &state.allowed_workspaces).ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| default_ws_canon.clone());
+        (None, count_ref)
     } else if let Some(raw_ws) = req.query.get("workspace").filter(|s| !s.trim().is_empty()) {
         match resolve_allowed_workspace(raw_ws, &state.allowed_workspaces) {
-            Ok(canon) => Some(canon.to_string_lossy().to_string()),
+            Ok(canon) => {
+                let s = canon.to_string_lossy().to_string();
+                (Some(s.clone()), s)
+            }
             Err(msg) => {
                 return HttpResponse::json_status(
                     403,
@@ -1109,11 +1143,7 @@ fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse 
             }
         }
     } else {
-        Some(
-            normalize_sandbox_path(&state.cfg.default_workspace)
-                .to_string_lossy()
-                .to_string(),
-        )
+        (Some(default_ws_canon.clone()), default_ws_canon.clone())
     };
     let q = req
         .query
@@ -1132,17 +1162,15 @@ fn handle_list_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse 
         .list_all_sessions_with_counts(500)
         .unwrap_or_default();
     let total_count = all.len();
-    let ws_ref = workspace_filter.clone().unwrap_or_else(|| {
-        normalize_sandbox_path(&state.cfg.default_workspace)
-            .to_string_lossy()
-            .to_string()
-    });
-    let ws_count = all.iter().filter(|(s, _, _)| s.cwd == ws_ref).count();
+    let ws_count = all
+        .iter()
+        .filter(|(s, _, _)| paths_match_workspace(&s.cwd, &ws_ref))
+        .count();
 
     let sessions: Vec<Value> = all
         .into_iter()
         .filter(|(s, _, _)| match &workspace_filter {
-            Some(ws) => s.cwd == *ws,
+            Some(ws) => paths_match_workspace(&s.cwd, ws),
             None => true,
         })
         .filter(|(s, _, _)| {
@@ -1437,12 +1465,16 @@ async fn handle_chat_stream(
         exec.run_chat(chat_req, ev_tx, app_tx).await;
     });
     let abort = join.abort_handle();
+    let approve_all_flag = Arc::new(AtomicBool::new(auto_approve));
+    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     if let Ok(mut runs) = state.runs.lock() {
         runs.insert(
             run_id.clone(),
             ActiveRun {
                 abort,
-                approvals: HashMap::new(),
+                approvals: Vec::new(),
+                approve_all: Arc::clone(&approve_all_flag),
+                resolved_tx,
             },
         );
     }
@@ -1555,12 +1587,16 @@ async fn handle_chat_stream(
             app = app_rx.recv(), if !app_closed => {
                 match app {
                     Some(req) => {
+                        if approve_all_flag.load(Ordering::SeqCst) {
+                            let _ = req.reply.send(true);
+                            continue;
+                        }
                         let aid = format!("appr-{}", uuid::Uuid::new_v4().simple());
                         let title = req.title.clone();
                         let detail = req.detail.clone();
                         if let Ok(mut runs) = state.runs.lock() {
                             if let Some(ar) = runs.get_mut(&run_id) {
-                                ar.approvals.insert(aid.clone(), req.reply);
+                                ar.approvals.push((aid.clone(), req.reply));
                             }
                         }
                         let payload = json!({
@@ -1572,8 +1608,8 @@ async fn handle_chat_stream(
                                 "title": title,
                                 "toolName": title,
                                 "command": detail,
-                                "description": detail,
-                                "promptText": detail,
+                                "description": "",
+                                "promptText": "",
                                 "detail": detail,
                                 "risk": "medium",
                                 "createdAt": chrono::Utc::now().to_rfc3339(),
@@ -1589,6 +1625,17 @@ async fn handle_chat_stream(
                     }
                 }
             }
+            Some((aid, dec)) = resolved_rx.recv() => {
+                let payload = json!({
+                    "type": "approval_resolved",
+                    "runId": run_id,
+                    "approvalId": aid,
+                    "decision": dec
+                });
+                if sse.send_event("approval_resolved", &payload).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -1601,7 +1648,8 @@ async fn handle_chat_stream(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApproveBody {
-    approval_id: String,
+    #[serde(default)]
+    approval_id: Option<String>,
     decision: String,
 }
 
@@ -1616,19 +1664,46 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
             );
         }
     };
-    let approved = matches!(
-        body.decision.trim().to_ascii_lowercase().as_str(),
-        "approve" | "approve_all" | "allow" | "yes"
-    );
-    let tx = state
-        .runs
-        .lock()
-        .ok()
-        .and_then(|mut runs| runs.get_mut(run_id).and_then(|r| r.approvals.remove(&body.approval_id)));
-    match tx {
-        Some(reply) => {
+    let raw_dec = body.decision.trim().to_ascii_lowercase();
+    let (norm_dec, approved, is_approve_all) = match raw_dec.as_str() {
+        "approve_all" => ("approve_all", true, true),
+        "approve" | "allow" | "yes" => ("approve", true, false),
+        _ => ("deny", false, false),
+    };
+    let req_aid = body
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let popped = state.runs.lock().ok().and_then(|mut runs| {
+        let r = runs.get_mut(run_id)?;
+        if is_approve_all {
+            r.approve_all.store(true, Ordering::SeqCst);
+        }
+        let idx = match req_aid {
+            Some(wanted) => r.approvals.iter().position(|(id, _)| id == wanted)?,
+            None => {
+                if r.approvals.is_empty() {
+                    return None;
+                }
+                0
+            }
+        };
+        let (aid, reply) = r.approvals.remove(idx);
+        let resolved_tx = r.resolved_tx.clone();
+        Some((aid, reply, resolved_tx))
+    });
+    match popped {
+        Some((aid, reply, resolved_tx)) => {
             let _ = reply.send(approved);
-            HttpResponse::ok_json(&json!({"ok": true, "approved": approved}))
+            let _ = resolved_tx.send((aid.clone(), norm_dec.to_string()));
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "approved": approved,
+                "approvalId": aid,
+                "decision": norm_dec
+            }))
         }
         None => HttpResponse::json_status(
             404,
