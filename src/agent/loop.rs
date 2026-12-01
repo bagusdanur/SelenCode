@@ -1699,7 +1699,7 @@ async fn run_turn_inner(
             messages,
             &prune_dir,
             2,
-            Some(current_turn_start_idx),
+            current_turn_start_idx,
         );
         // Tahap 1 & Perbaikan 1 (v0.5.11) + Masalah 2 (v0.5.19):
         // - Pada giliran resume (`lean_resume && step >= 2`), tetap pangkas hasil tool besar di luar
