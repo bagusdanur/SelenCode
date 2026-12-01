@@ -327,7 +327,7 @@ impl WebChatExecutor for SteerWebExecutor {
 async fn web_mid_turn_steer_endpoint_queues_and_broadcasts_without_cancel() {
     let ws = temp_dir("web_steer");
     let db_path = ws.join("selen.db");
-    let store = Arc::new(Store::open(&db_path).unwrap());
+    let store = Arc::new(Store::open_at(&db_path).unwrap());
     let captured_effort = Arc::new(Mutex::new(None));
     let captured_steer = Arc::new(Mutex::new(None));
 
@@ -447,7 +447,7 @@ async fn web_mid_turn_steer_endpoint_queues_and_broadcasts_without_cancel() {
 async fn web_login_rate_limiter_blocks_after_8_failures_and_resets_on_valid_login() {
     let ws = temp_dir("web_ratelimit");
     let db_path = ws.join("selen.db");
-    let store = Arc::new(Store::open(&db_path).unwrap());
+    let store = Arc::new(Store::open_at(&db_path).unwrap());
 
     let cfg = WebServerConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

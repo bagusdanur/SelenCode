@@ -543,6 +543,7 @@ async fn m2_prefix_stability_across_long_session_and_rearm_hysteresis() {
                                 is_error,
                             } => format!("R:{id}:{is_error}:{content}"),
                             Block::Image { media_type, .. } => format!("I:{media_type}"),
+                            Block::Reasoning { content, .. } => format!("K:{content}"),
                         })
                         .collect();
                     format!("{:?}|{}", m.role, parts.join("|"))
