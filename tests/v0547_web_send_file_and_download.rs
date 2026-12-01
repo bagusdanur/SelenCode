@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use selencode::agent::context::{analyze_token_breakdown, build_system_prompt};
 use selencode::agent::plan::TurnMode;
-use selencode::security::{ApprovalRequest, Approver};
+use selencode::security::ApprovalRequest;
 use selencode::store::Store;
 use selencode::tools::send_file::{SendFile, WebDeliveredFile};
 use selencode::tools::toolsets::{active_tool_specs, select_initial_toolsets};
@@ -76,7 +76,7 @@ impl WebChatExecutor for SendFileExecutor {
             .await;
 
         let (file_tx, mut file_rx) = mpsc::channel::<WebDeliveredFile>(8);
-        let mut ctx = Ctx::new(req.cwd.clone(), Approver::auto_approve());
+        let mut ctx = Ctx::new(req.cwd.clone(), true);
         ctx.web_file_tx = Some(file_tx);
 
         let tool = SendFile;

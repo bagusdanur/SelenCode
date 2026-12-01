@@ -113,6 +113,7 @@ pub async fn run_subagent_with_log(
         is_resumed_session: false,
         telegram_chat_id: None,
         tg_file_sender: None,
+        web_file_tx: None,
         context_cfg: crate::config::ContextCfg {
             folder_map: false,
             ..parent_ctx.context_cfg.clone()
@@ -245,6 +246,7 @@ pub async fn run_worktree_subagent_with_log(
         is_resumed_session: false,
         telegram_chat_id: None,
         tg_file_sender: None,
+        web_file_tx: None,
         context_cfg: crate::config::ContextCfg {
             folder_map: false,
             ..parent_ctx.context_cfg.clone()
