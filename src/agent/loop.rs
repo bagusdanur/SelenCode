@@ -1660,6 +1660,17 @@ async fn run_turn_inner(
     let mut budget_checkpoint_injected = false;
     let mut convergence_notice_injected = false;
     let turn_requests_edit = mode == TurnMode::Execute && prompt_requests_file_change(user_prompt);
+    // v0.5.49: bekukan blok rencana & direktif multi-tahap di awal giliran agar panggilan
+    // `update_plan` di tengah giliran TIDAK memutasi `Role::System` (pesan #0) yang selama ini
+    // menghanguskan 30–37K token prompt cache di setiap perubahan status tahap!
+    // Blok ini hanya disegarkan ulang apabila terjadi kompresi/overflow riwayat.
+    let mut turn_frozen_plan_block: Option<String> = ctx
+        .plan_state
+        .lock()
+        .ok()
+        .and_then(|st| format_active_plan_for_injection(&st));
+    let turn_inject_multistage_directive =
+        large_multistage_turn && turn_frozen_plan_block.is_none();
 
     for step in 0usize.. {
         if has_step_cap && step >= max_steps {
@@ -1944,12 +1955,14 @@ async fn run_turn_inner(
                     "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
                 ));
             }
-            if let Some(plan_block) = ctx
-                .plan_state
-                .lock()
-                .ok()
-                .and_then(|st| format_active_plan_for_injection(&st))
-            {
+            if overflow_compactions > 0 {
+                turn_frozen_plan_block = ctx
+                    .plan_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| format_active_plan_for_injection(&st));
+            }
+            if let Some(ref plan_block) = turn_frozen_plan_block {
                 cond_sections.push(format!("--- Rencana Tahap Aktif ---\n{plan_block}"));
             }
             if let Some(ref cp) = pending_checkpoint {
@@ -1958,21 +1971,14 @@ async fn run_turn_inner(
                     "--- Checkpoint Giliran Sebelumnya (Sambung Dari Sini) ---\n{cp_clip}"
                 ));
             }
-            if large_multistage_turn {
-                let has_plan_now = ctx
-                    .plan_state
-                    .lock()
-                    .map(|st| !st.is_empty())
-                    .unwrap_or(false);
-                if !has_plan_now {
-                    cond_sections.push(
-                        "[DISIPLIN TUGAS BERTAHAP (WAJIB)] Pekerjaan ini terdeteksi besar/multi-tahap. \
-                         WAJIB pecah dulu menjadi daftar tahap terlihat memakai `update_plan` (\"ini dulu, ini dulu\") \
-                         sebelum eksekusi panjang, perbarui status tiap tahap (`in_progress` -> `done`), dan tutup \
-                         setiap tahap dengan ringkasan singkat hasil tahap sebelum lanjut ke tahap berikut."
-                            .to_string(),
-                    );
-                }
+            if turn_inject_multistage_directive {
+                cond_sections.push(
+                    "[DISIPLIN TUGAS BERTAHAP (WAJIB)] Pekerjaan ini terdeteksi besar/multi-tahap. \
+                     WAJIB pecah dulu menjadi daftar tahap terlihat memakai `update_plan` (\"ini dulu, ini dulu\") \
+                     sebelum eksekusi panjang, perbarui status tiap tahap (`in_progress` -> `done`), dan tutup \
+                     setiap tahap dengan ringkasan singkat hasil tahap sebelum lanjut ke tahap berikut."
+                        .to_string(),
+                );
             }
             if status_only_turn {
                 let bg_running = ctx.bg_manager.running_count();
@@ -3584,14 +3590,15 @@ async fn run_turn_inner(
                 }
             }
         }
-        // Masalah 2 (v0.5.37): eskalasi otomatis tengah giliran untuk pekerjaan panjang tanpa todo —
-        // bila giliran tulis sudah menumpuk >= 8 panggilan tool namun `plan_state` masih kosong,
-        // aktifkan `plan` (`update_plan`) & wajibkan pemecahan bertahap yang terlihat pengguna.
+        // Masalah 2 (v0.5.37) + v0.5.49 anti-cache-bust:
+        // Hanya ingatkan `update_plan` bila toolset `plan` SUDAH aktif di awal giliran; JANGAN
+        // memutasi array `tools` di tengah giliran (yang menghanguskan 25K+ token prompt cache!).
         if !large_plan_reminded
             && !status_only_turn
             && mode == TurnMode::Execute
             && turn_requests_edit
             && tool_calls_executed >= 8
+            && active_toolsets.contains("plan")
             && registry.get("update_plan").is_some()
         {
             let plan_empty = ctx
@@ -3601,15 +3608,6 @@ async fn run_turn_inner(
                 .unwrap_or(true);
             if plan_empty {
                 large_plan_reminded = true;
-                if active_toolsets.insert("plan".to_string()) {
-                    tools = crate::tools::toolsets::active_tool_specs_for_turn(
-                        registry,
-                        &active_toolsets,
-                        &loaded_mcp_tools,
-                        mode,
-                        lean_resume,
-                    );
-                }
                 if let Some(Block::ToolResult { content, .. }) = results.last_mut() {
                     content.push_str(
                         "\n\n[DISIPLIN TUGAS BERTAHAP] Giliran ini sudah menjalankan banyak aksi tanpa daftar tahap terlihat. \
