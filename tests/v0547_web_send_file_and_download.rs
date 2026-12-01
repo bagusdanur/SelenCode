@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use selencode::agent::context::{analyze_token_breakdown, build_system_prompt};
 use selencode::agent::plan::TurnMode;
+use selencode::providers::{Message, Role};
 use selencode::security::ApprovalRequest;
 use selencode::store::Store;
 use selencode::tools::send_file::{SendFile, WebDeliveredFile};
@@ -436,26 +437,38 @@ async fn refresh_disconnect_preserves_active_run_and_pending_approval_on_reattac
 
 #[test]
 fn tg_files_keywords_activate_for_ppt_and_skill_delivery() {
-    let s1 = select_initial_toolsets("tolong kirim ppt ini ke sini", TurnMode::Build);
+    let dir = temp_dir("kw");
+    let s1 = select_initial_toolsets("tolong kirim ppt ini ke sini", &dir, false, TurnMode::Execute);
     assert!(s1.contains("tg_files"));
-    let s2 = select_initial_toolsets("kirim skill ppt-master-builder", TurnMode::Build);
+    let s2 = select_initial_toolsets("kirim skill ppt-master-builder", &dir, false, TurnMode::Execute);
     assert!(s2.contains("tg_files"));
-    let s3 = select_initial_toolsets("unduh file hasil presentasi", TurnMode::Build);
+    let s3 = select_initial_toolsets("unduh file hasil presentasi", &dir, false, TurnMode::Execute);
     assert!(s3.contains("tg_files"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn main_agent_lean_prompt_cap_unchanged_v0547() {
     let dir = temp_dir("prompt_cap");
     let reg = default_registry();
-    let simple_sets = select_initial_toolsets("halo selen", TurnMode::Build);
-    let simple_specs = active_tool_specs(&reg, &simple_sets);
-    let prompt = build_system_prompt(&dir, &simple_specs);
-    let bd = analyze_token_breakdown(&prompt, &simple_specs, &[]);
+    let all_specs = reg.specs();
+    let simple_ts = select_initial_toolsets(
+        "buat file hello.txt berisi Halo Dunia",
+        &dir,
+        false,
+        TurnMode::Execute,
+    );
+    let simple_specs = active_tool_specs(&reg, &simple_ts, TurnMode::Execute);
+    let sys = build_system_prompt(&dir, &simple_specs);
+    let msgs = vec![
+        Message::text(Role::System, sys),
+        Message::text(Role::User, "buat file hello.txt berisi Halo Dunia"),
+    ];
+    let bd = analyze_token_breakdown(&msgs, &simple_specs, all_specs.len());
     assert!(
-        bd.total_initial < 2_000,
+        bd.total_tokens() < 2_000,
         "Prompt awal ramping harus tetap < 2.000 token, dapat {}",
-        bd.total_initial
+        bd.total_tokens()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
