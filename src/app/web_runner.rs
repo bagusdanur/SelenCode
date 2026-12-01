@@ -6,14 +6,13 @@
 use super::{make_review_provider, make_routed_provider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use selencode::agent::context::{build_system_prompt, infer_model_context_limit};
+use selencode::agent::context::{infer_model_context_limit, sanitize_interrupted_messages};
 use selencode::agent::plan::TurnMode;
 use selencode::agent::ui::UiEvent;
 use selencode::agent::{run_background_review, run_turn_ui_mode};
 use selencode::config::{self, Config};
 use selencode::providers::openai::fetch_models_with_context;
 use selencode::providers::router::RouterTelemetry;
-use selencode::providers::{Message, Role};
 use selencode::security::{ApprovalRequest, Approver};
 use selencode::store::Store;
 use selencode::tools::{default_registry_with_shell, Ctx};
@@ -95,7 +94,10 @@ impl WebChatExecutor for NativeWebExecutor {
             .filter(|s| !s.is_empty())
         {
             Some(existing) => {
-                let loaded = self.store.load_messages(existing).unwrap_or_default();
+                let mut loaded = self.store.load_messages(existing).unwrap_or_default();
+                if let Some(syn) = sanitize_interrupted_messages(&mut loaded) {
+                    let _ = self.store.save_message(existing, &syn);
+                }
                 (existing.to_string(), loaded, true)
             }
             None => {
@@ -124,11 +126,9 @@ impl WebChatExecutor for NativeWebExecutor {
             })
             .await;
 
+        // Biarkan `run_turn_ui_mode` menginisialisasi & menyimpan System Prompt progressive
+        // yang ramping (identik dengan TUI/Plain/Telegram, < 2.000 token & cache-friendly).
         let registry = default_registry_with_shell(&cfg_snap.shell);
-        if messages.is_empty() {
-            let sys = build_system_prompt(&req.cwd, &registry.specs());
-            messages.push(Message::text(Role::System, sys));
-        }
 
         let mut ctx = Ctx::new(req.cwd.clone(), req.auto_approve);
         ctx.approver = Arc::new(Approver::channel(req.auto_approve, approvals));

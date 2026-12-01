@@ -18,7 +18,7 @@ use crate::security::{normalize_sandbox_path, resolve_in_sandbox};
 use crate::store::{PersistedReadFile, Store};
 use crate::update::sha256_hex;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -297,7 +297,7 @@ pub fn format_changed_files_snapshot_section(statuses: &[ResumeReadStatus]) -> O
 
 #[derive(Debug, Default)]
 pub struct ReadFileTracker {
-    entries: HashMap<String, TrackedReadEntry>,
+    entries: BTreeMap<String, TrackedReadEntry>,
     hydrated_session_id: Option<String>,
     seq: u64,
 }

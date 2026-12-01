@@ -46,12 +46,16 @@ pub fn is_forbidden_ip(ip: &IpAddr) -> bool {
                     segs[7] as u8,
                 )
             };
-            // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), atau NAT64 (64:ff9b::/96)
+            // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96),
+            // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), atau 6to4 (2002::/16)
             let embedded_v4_forbidden =
                 (segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0))
+                    || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0)
                     || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]);
             let mapped_forbidden =
                 embedded_v4_forbidden && is_forbidden_ip(&IpAddr::V4(extract_v4()));
+            let is_6to4_or_nat64_local =
+                segs[0] == 0x2002 || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -60,6 +64,7 @@ pub fn is_forbidden_ip(ip: &IpAddr) -> bool {
                 || (segs[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
                 || *v6 == Ipv6Addr::LOCALHOST
                 || mapped_forbidden
+                || is_6to4_or_nat64_local
         }
     }
 }
@@ -1338,14 +1343,44 @@ impl Tool for WebSearch {
                             "{}/search?q={enc_q}&format=json",
                             base.trim_end_matches('/')
                         );
-                        // Blokir alamat metadata cloud (169.254.169.254 / link-local) pada searxng_url.
+                        // Blokir alamat metadata cloud (IPv4 169.254.0.0/16, Alibaba 100.100.100.200,
+                        // AWS IMDSv2 fd00:ec2::254, link-local fe80::/10, & IPv4-mapped) pada searxng_url.
                         if let Ok(parsed_sx) = reqwest::Url::parse(&url) {
-                            let host_ok = parsed_sx
-                                .host_str()
-                                .map(|h| !h.contains("169.254.169.254") && !h.eq_ignore_ascii_case("metadata.google.internal"))
-                                .unwrap_or(false);
-                            if !host_ok {
+                            let host = parsed_sx.host_str().unwrap_or("").trim().to_ascii_lowercase();
+                            let bare = host.trim_matches(['[', ']']);
+                            let blocked_host = host.is_empty()
+                                || bare.contains("169.254.")
+                                || bare == "100.100.100.200"
+                                || bare == "metadata.google.internal"
+                                || bare == "metadata.goog"
+                                || bare.starts_with("fd00:ec2:")
+                                || bare.starts_with("fe80:");
+                            if blocked_host {
                                 return Err(anyhow!("searxng_url ditolak demi keamanan (SSRF metadata)"));
+                            }
+                            if let Ok(ip) = bare.parse::<IpAddr>() {
+                                let is_meta = match ip {
+                                    IpAddr::V4(v4) => {
+                                        v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200)
+                                    }
+                                    IpAddr::V6(v6) => {
+                                        let segs = v6.segments();
+                                        (segs[0] & 0xffc0) == 0xfe80
+                                            || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+                                            || (segs[0..5] == [0, 0, 0, 0, 0]
+                                                && segs[5] == 0xffff
+                                                && Ipv4Addr::new(
+                                                    (segs[6] >> 8) as u8,
+                                                    segs[6] as u8,
+                                                    (segs[7] >> 8) as u8,
+                                                    segs[7] as u8,
+                                                )
+                                                .is_link_local())
+                                    }
+                                };
+                                if is_meta {
+                                    return Err(anyhow!("searxng_url ditolak demi keamanan (SSRF metadata)"));
+                                }
                             }
                         }
                         let resp = client

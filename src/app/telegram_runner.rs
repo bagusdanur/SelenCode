@@ -999,6 +999,7 @@ pub(crate) async fn run_telegram_gateway(cli: Cli) -> Result<()> {
             };
             if was_busy {
                 let dropped = hub.cancel_chat_approvals(chat_id);
+                let _ = ask_hub.cancel_chat_asks(chat_id);
                 if let Some(prev) = prev_cancel {
                     prev.notify_waiters();
                 }

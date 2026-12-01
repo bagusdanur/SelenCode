@@ -1026,7 +1026,7 @@ fn default_max_steps() -> usize {
     0
 }
 fn default_max_output_tokens() -> u32 {
-    8192
+    16384
 }
 fn default_approval() -> String {
     "ask".to_string()

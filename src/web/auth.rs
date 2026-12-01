@@ -46,6 +46,21 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn extract_host_only(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return format!("[{}]", &rest[..end]);
+        }
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_string()
+}
+
 /// Deteksi apakah request berasal langsung dari loopback tanpa proxy eksternal.
 pub fn is_direct_localhost(peer_ip: IpAddr, headers: &HashMap<String, String>) -> bool {
     if !peer_ip.is_loopback() {
@@ -59,17 +74,58 @@ pub fn is_direct_localhost(peer_ip: IpAddr, headers: &HashMap<String, String>) -
         return false;
     }
     if let Some(host) = headers.get("host") {
-        let host_only = host
-            .split(':')
-            .next()
-            .unwrap_or(host)
-            .trim()
-            .to_ascii_lowercase();
-        if !matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1" | "") {
+        let host_only = extract_host_only(host);
+        if !matches!(
+            host_only.as_str(),
+            "127.0.0.1" | "localhost" | "[::1]" | "::1" | ""
+        ) {
             return false;
         }
     }
     true
+}
+
+/// Cegah serangan CSRF lintas-asal (termasuk `fetch(..., { mode: 'no-cors' })` dari tab browser lain
+/// ke `127.0.0.1:4320`) pada seluruh endpoint pengubah state `/api/*`.
+pub fn check_csrf_origin(
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+) -> Result<(), &'static str> {
+    if !path.starts_with("/api/")
+        || !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH")
+    {
+        return Ok(());
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let low = sfs.trim().to_ascii_lowercase();
+        if low == "cross-site" {
+            return Err("Permintaan lintas-situs (Sec-Fetch-Site: cross-site) ditolak.");
+        }
+    }
+    if let Some(origin) = headers.get("origin") {
+        let trimmed = origin.trim();
+        if trimmed.eq_ignore_ascii_case("null") || trimmed.is_empty() {
+            return Err("Header Origin tidak valid (null/kosong) ditolak.");
+        }
+        let origin_auth = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let Some(host_hdr) = headers.get("host") else {
+            return Err("Header Host tidak ditemukan saat memvalidasi Origin.");
+        };
+        let host_auth = host_hdr.trim().to_ascii_lowercase();
+        if origin_auth != host_auth {
+            return Err("Permintaan lintas-asal (Origin tidak cocok dengan Host) ditolak.");
+        }
+    }
+    Ok(())
 }
 
 /// Ekstrak nilai cookie bernama `name` dari header `Cookie`.

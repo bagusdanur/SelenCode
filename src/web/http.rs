@@ -3,11 +3,14 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 24 * 1024 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -167,6 +170,14 @@ impl<'a> SseWriter<'a> {
         Ok(())
     }
 
+    pub async fn send_keepalive(&mut self) -> Result<()> {
+        let payload = ": keepalive\n\n";
+        let chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
+        self.stream.write_all(chunk.as_bytes()).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
     pub async fn finish(self) -> Result<()> {
         self.stream.write_all(b"0\r\n\r\n").await?;
         self.stream.flush().await?;
@@ -222,28 +233,36 @@ pub fn parse_query(qs: &str) -> HashMap<String, String> {
     map
 }
 
-/// Baca 1 request HTTP/1.1 lengkap dari `TcpStream`.
+/// Baca 1 request HTTP/1.1 lengkap dari `TcpStream` dengan batas waktu header & body
+/// (mencegah slowloris / soket gantung dan menolak body terpotong saat EOF).
 pub async fn read_http_request(
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
 ) -> Result<Option<HttpRequest>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err(anyhow!("HTTP header terlalu besar"));
-        }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Ok(None);
+    let header_end = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<Option<usize>, anyhow::Error>(Some(pos + 4));
             }
-            return Err(anyhow!("EOF sebelum akhir header HTTP"));
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err(anyhow!("HTTP header terlalu besar"));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(anyhow!("EOF sebelum akhir header HTTP"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
         }
-        buf.extend_from_slice(&tmp[..n]);
+    })
+    .await
+    .map_err(|_| anyhow!("timeout membaca header HTTP"))??;
+    let Some(header_end) = header_end else {
+        return Ok(None);
     };
 
     let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
@@ -274,17 +293,24 @@ pub async fn read_http_request(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if content_len > MAX_BODY_BYTES {
-        return Err(anyhow!("HTTP body melebihi batas 2 MB"));
+        return Err(anyhow!("HTTP body melebihi batas 24 MB"));
     }
 
     let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        let need = content_len - body.len();
-        body.extend_from_slice(&tmp[..n.min(need)]);
+    if body.len() < content_len {
+        tokio::time::timeout(BODY_READ_TIMEOUT, async {
+            while body.len() < content_len {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(anyhow!("EOF sebelum seluruh HTTP body terbaca"));
+                }
+                let need = content_len - body.len();
+                body.extend_from_slice(&tmp[..n.min(need)]);
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("timeout membaca HTTP body"))??;
     }
     body.truncate(content_len);
 

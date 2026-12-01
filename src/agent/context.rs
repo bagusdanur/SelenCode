@@ -278,11 +278,8 @@ pub fn build_resume_snapshot_with_read_status(
         }
     }
 
-    // Temukan indeks pesan User TERAKHIR (= awal giliran aktif saat ini).
-    let last_user_idx = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(0);
+    // Temukan indeks pesan User NYATA TERAKHIR (= awal giliran aktif saat ini, melewati pesan sintetis gambar/ringkasan).
+    let last_user_idx = reanchor_current_turn_user_idx(messages).unwrap_or(0);
 
     // Kumpulkan teks jawaban Assistant sebelum giliran aktif untuk mengecek apakah isi file kecil sudah dikutip.
     let prior_assistant_text: String = messages[..last_user_idx]
@@ -550,8 +547,8 @@ pub fn annotate_stale_reads_in_snapshot(
     read_statuses: &[crate::tools::read_tracker::ResumeReadStatus],
 ) {
     let norm_rel = |p: &str| p.trim().replace('\\', "/").trim_start_matches("./").to_string();
-    let mut stale_by_rel: std::collections::HashMap<String, (String, bool)> =
-        std::collections::HashMap::new();
+    let mut stale_by_rel: std::collections::BTreeMap<String, (String, bool)> =
+        std::collections::BTreeMap::new();
     for st in read_statuses {
         match st {
             crate::tools::read_tracker::ResumeReadStatus::Modified { rel_path, .. } => {
@@ -1455,12 +1452,48 @@ pub const LEAN_TAIL_KEEP_TOOL_ROUNDS: usize = 6;
 /// `agent/context_compressor_tail.py::_LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500`, v0.5.39).
 pub const LEAN_TAIL_DEMOTE_MIN_CHARS: usize = 1_500;
 
+/// Cek apakah pesan `Role::User` bersifat sintetis (lampiran gambar `read_file`, ringkasan compaction,
+/// atau `auto_load` skill) agar tidak menggeser jangkar `last_user_idx` giliran aktif.
+fn is_synthetic_user_message(m: &Message) -> bool {
+    if m.role != Role::User {
+        return false;
+    }
+    let txt = m.plain_text();
+    let trimmed = txt.trim_start();
+    trimmed.starts_with("[Lampiran gambar dari read_file:")
+        || trimmed.starts_with(STRUCTURED_SUMMARY_MARKER)
+        || trimmed.starts_with("[Skill auto_load:")
+}
+
+/// Pangkas payload `Block::Image` base64 dari pesan lama di luar `keep_recent_msgs` pesan terbaru
+/// HANYA pada salinan snapshot permintaan provider (riwayat mentah di SQLite tetap utuh),
+/// sehingga TUI, Plain REPL, dan `selen web` tidak terus mengirim ulang blob gambar multi-MB tiap langkah.
+pub fn strip_old_image_blocks_in_snapshot(snapshot: &mut [Message], keep_recent_msgs: usize) -> usize {
+    let cutoff = snapshot.len().saturating_sub(keep_recent_msgs);
+    let mut stripped = 0usize;
+    for msg in &mut snapshot[..cutoff] {
+        for block in &mut msg.content {
+            if let Block::Image { media_type, .. } = block {
+                let mt = media_type.clone();
+                *block = Block::Text(format!(
+                    "[Gambar lama ({mt}) dipangkas dari snapshot untuk hemat token]"
+                ));
+                stripped += 1;
+            }
+        }
+    }
+    stripped
+}
+
 /// Cari ulang indeks baris `Role::User` pembuka giliran aktif (port eksak Hermes
 /// `agent/context_compressor_prune.py::reanchor_current_turn_user_idx` + `_keep_running_turn`).
-/// Mengembalikan `None` (fail-closed) bila compaction menghapus seluruh baris `Role::User` —
-/// pemanggil tidak boleh jatuh ke indeks `0`!
+/// Melewati pesan `Role::User` sintetis (mis. lampiran gambar `read_file`) agar batas giliran
+/// aktif tidak terpotong di tengah jalan; mengembalikan `None` (fail-closed) bila tidak ada baris `Role::User`.
 pub fn reanchor_current_turn_user_idx(messages: &[Message]) -> Option<usize> {
-    messages.iter().rposition(|m| m.role == Role::User)
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_synthetic_user_message(m))
+        .or_else(|| messages.iter().rposition(|m| m.role == Role::User))
 }
 
 /// Validasi batas `active_turn_start` mengikuti kontrak fail-closed Hermes `_keep_running_turn`:

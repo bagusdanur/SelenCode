@@ -41,13 +41,14 @@ const SAFE_READONLY_CMDS: &[&str] = &[
 ];
 
 /// Tolak flag/argumen berbahaya pada perintah baca-saja bawaan (seperti `git diff --no-index`,
-/// `git diff --output=...`, `git branch -D`, `..`, atau ekspansi env `%VAR%`/`$VAR`).
+/// `git diff --output=...`, `git branch -D`, kutip/escape bypass, path absolut/home, `..`,
+/// atau ekspansi env `%VAR%`/`$VAR`).
 fn has_dangerous_readonly_args(c: &str) -> bool {
-    if c.contains('$') || c.contains('%') {
+    if c.contains(['$', '%', '\'', '"', '\\']) {
         return true;
     }
     let tokens: Vec<&str> = c.split_whitespace().collect();
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
         let low = tok.to_ascii_lowercase();
         if low == ".."
             || low.starts_with("../")
@@ -68,15 +69,36 @@ fn has_dangerous_readonly_args(c: &str) -> bool {
         {
             return true;
         }
+        // Tolak path absolut (`/etc`, `~/...`, `C:...`) pada argumen perintah baca-saja agar
+        // wajib meminta approval terlebih dahulu.
+        if idx > 0
+            && (tok.starts_with('/')
+                || tok.starts_with('~')
+                || (tok.len() >= 2
+                    && tok.as_bytes()[0].is_ascii_alphabetic()
+                    && tok.as_bytes()[1] == b':'))
+        {
+            return true;
+        }
     }
-    if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("git") && tokens[1].eq_ignore_ascii_case("branch") {
+    if tokens.len() >= 2
+        && tokens[0].eq_ignore_ascii_case("git")
+        && tokens[1].eq_ignore_ascii_case("branch")
+    {
+        // `git branch` hanya baca-saja bila seluruh argumennya termasuk flag listing baca-saja.
         for tok in &tokens[2..] {
-            if matches!(
+            if !matches!(
                 *tok,
-                "-d" | "-D" | "-f" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--force" | "--move" | "--copy" | "--set-upstream-to"
-            ) || tok.starts_with("--delete=")
-                || tok.starts_with("--move=")
-            {
+                "-a" | "-r"
+                    | "-v"
+                    | "-vv"
+                    | "--list"
+                    | "--show-current"
+                    | "--all"
+                    | "--remotes"
+                    | "--no-color"
+                    | "--color=never"
+            ) {
                 return true;
             }
         }

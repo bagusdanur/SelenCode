@@ -191,24 +191,50 @@ pub fn parse_openai_usage(u: &Value) -> Usage {
 /// - Gemini (`gemini-*`, `ag/gemini-*`), OpenAI (`gpt-*`/`o1`/`o3`/`o4`), DeepSeek, & server lokal:
 ///   `false` (memakai automatic prefix caching berbasis byte prefiks stabil — tidak kirim `cache_control`
 ///   agar relay ketat tidak membalas HTTP 400).
+/// Hitung `max_tokens` efektif untuk model modern/reasoning agar token berpikir internal
+/// (Gemini 2.5/3/4/Neon/Hydrogen, Claude 4/5/Thinking, o3/o4, GPT-5) tidak mudah terpotong
+/// `finish_reason: length` akibat default lama 8192, sambil tetap aman bagi model 16k seperti `gpt-4o`.
+pub fn effective_openai_max_output_tokens(model: &str, configured: u32) -> u32 {
+    let m = model.trim().to_ascii_lowercase();
+    let is_high_output_reasoning = m.contains("thinking")
+        || m.contains("neon")
+        || m.contains("hydrogen")
+        || m.contains("gemini-2.5")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+        || m.contains("claude-sonnet-4")
+        || m.contains("claude-opus-4")
+        || m.contains("claude-opus-5")
+        || m.contains("claude-4")
+        || m.contains("claude-5")
+        || m.contains("gpt-5")
+        || m.contains("o3")
+        || m.contains("o4");
+    if is_high_output_reasoning && configured >= 8192 {
+        configured.max(32_768)
+    } else {
+        configured
+    }
+}
+
 pub fn should_apply_openai_envelope_cache_control(base_url: &str, model: &str) -> bool {
     let url_low = base_url.trim().to_ascii_lowercase();
     let model_low = model.trim().to_ascii_lowercase();
-    if url_low.contains("api.openai.com")
-        || url_low.contains("127.0.0.1")
-        || url_low.contains("localhost")
-    {
+    if url_low.contains("api.openai.com") {
         return false;
     }
     let is_claude = model_low.contains("claude");
+    if is_claude {
+        return true;
+    }
+    if url_low.contains("127.0.0.1") || url_low.contains("localhost") {
+        return false;
+    }
     let is_kimi = model_low.contains("kimi") || model_low.contains("moonshot");
     let is_qwen = model_low.contains("qwen");
     let is_openrouter = url_low.contains("openrouter.ai");
     let is_nous = url_low.contains("nousresearch.com");
     let is_alibaba = url_low.contains("dashscope") || url_low.contains("opencode");
-    if is_claude {
-        return true;
-    }
     if (is_openrouter || is_nous) && (is_kimi || is_qwen) {
         return true;
     }
@@ -218,10 +244,28 @@ pub fn should_apply_openai_envelope_cache_control(base_url: &str, model: &str) -
     false
 }
 
+/// Terapkan `cache_control: {"type": "ephemeral"}` pada `messages` dan `tools.last()`
+/// sambil menjaga total breakpoint <= 4 (system + tools.last() + maks 2 pesan terbaru).
+pub fn apply_openai_envelope_cache_control_with_tools(
+    messages: &mut [Value],
+    tools: &mut [Value],
+) {
+    let mut tool_marked = false;
+    if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+        last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        tool_marked = true;
+    }
+    apply_openai_envelope_cache_control_budget(messages, if tool_marked { 3 } else { 4 });
+}
+
 /// Terapkan penanda `cache_control: {"type": "ephemeral"}` gaya amplop pada array pesan OpenAI-wire
 /// (desain internal SelenCode).
 pub fn apply_openai_envelope_cache_control(messages: &mut [Value]) {
-    if messages.is_empty() {
+    apply_openai_envelope_cache_control_budget(messages, 4);
+}
+
+fn apply_openai_envelope_cache_control_budget(messages: &mut [Value], max_markers: usize) {
+    if messages.is_empty() || max_markers == 0 {
         return;
     }
     let mark_msg = |msg: &mut Value| {
@@ -250,7 +294,7 @@ pub fn apply_openai_envelope_cache_control(messages: &mut [Value]) {
         mark_msg(&mut messages[0]);
         used += 1;
     }
-    let budget = 4usize.saturating_sub(used);
+    let budget = max_markers.saturating_sub(used);
     if budget == 0 {
         return;
     }
@@ -381,25 +425,27 @@ impl Provider for OpenAiProvider {
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<AssistantReply> {
         let mut wire_msgs = messages_to_openai(msgs);
+        let mut wire_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({"type": "function", "function": {
+                    "name": t.name, "description": t.description, "parameters": t.parameters}})
+            })
+            .collect();
         if should_apply_openai_envelope_cache_control(&self.base_url, &self.model) {
-            apply_openai_envelope_cache_control(&mut wire_msgs);
+            apply_openai_envelope_cache_control_with_tools(&mut wire_msgs, &mut wire_tools);
         }
+        let eff_max_tokens =
+            effective_openai_max_output_tokens(&self.model, self.max_output_tokens);
         let mut body = json!({
             "model": self.model,
             "messages": wire_msgs,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": eff_max_tokens,
         });
-        if !tools.is_empty() {
-            let ts: Vec<Value> = tools
-                .iter()
-                .map(|t| {
-                    json!({"type": "function", "function": {
-                        "name": t.name, "description": t.description, "parameters": t.parameters}})
-                })
-                .collect();
-            body["tools"] = Value::Array(ts);
+        if !wire_tools.is_empty() {
+            body["tools"] = Value::Array(wire_tools);
         }
 
         let url = format!("{}/chat/completions", self.base_url);

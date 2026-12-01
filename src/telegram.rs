@@ -2416,7 +2416,59 @@ pub fn save_tg_document_bytes(
         anyhow::bail!("path simpan dokumen keluar dari .selencode/tg_uploads/");
     }
     std::fs::write(&full, bytes)?;
+    let _ = prune_stale_tg_uploads(cwd, 7 * 24 * 60 * 60, 100);
     Ok(rel)
+}
+
+/// Bersihkan berkas lama `tg_*` di `<cwd>/.selencode/tg_uploads/` (retensi 7 hari / maks 100 berkas)
+/// agar penyimpanan HP/Termux tidak menumpuk.
+fn prune_stale_tg_uploads(cwd: &std::path::Path, max_age_secs: u64, max_files: usize) -> usize {
+    let uploads_dir = cwd.join(".selencode").join("tg_uploads");
+    let Ok(entries) = std::fs::read_dir(&uploads_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = Duration::from_secs(max_age_secs);
+    let mut kept: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("tg_") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let too_old = max_age_secs > 0
+            && now
+                .duration_since(mtime)
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+        if too_old {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept.push((mtime, path));
+        }
+    }
+    if max_files > 0 && kept.len() > max_files {
+        kept.sort_by_key(|(mtime, _)| *mtime);
+        let excess = kept.len() - max_files;
+        for (_, path) in kept.into_iter().take(excess) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Pesan satu baris saat ukuran dokumen melebihi batas 20 MB Bot API Telegram.
@@ -2743,7 +2795,12 @@ pub fn format_approval_card_html(
     detail: &str,
     timeout_secs: u64,
 ) -> (Vec<String>, String, String) {
-    let mins = (timeout_secs / 60).max(1);
+    let timeout_label = if timeout_secs == 0 {
+        "Tanpa batas waktu.".to_string()
+    } else {
+        let mins = (timeout_secs / 60).max(1);
+        format!("Batas waktu: {mins} menit.")
+    };
     let action_clean = action_title.trim();
     let detail_clean = detail.trim();
 
@@ -2764,8 +2821,8 @@ pub fn format_approval_card_html(
         ));
         full_plain.push_str(&format!("\n\nAlasan:\n{detail_clean}"));
     }
-    full_html.push_str(&format!("\n<i>Batas waktu: {mins} menit.</i>"));
-    full_plain.push_str(&format!("\n\nBatas waktu: {mins} menit."));
+    full_html.push_str(&format!("\n<i>{timeout_label}</i>"));
+    full_plain.push_str(&format!("\n\n{timeout_label}"));
 
     if full_html.chars().count() <= 3800 {
         return (Vec::new(), full_html, full_plain);
@@ -2791,11 +2848,11 @@ pub fn format_approval_card_html(
         "<b>⚠️ Perlu persetujuan</b>\n\
          <b>Kategori:</b> <code>{}</code>\n\
          Perintah dan detail lengkap ditampilkan utuh pada {total_parts} pesan tepat di atas.\n\
-         <i>Batas waktu: {mins} menit.</i>",
+         <i>{timeout_label}</i>",
         escape_telegram_html(category)
     );
     let short_card_plain = format!(
-        "⚠️ Perlu persetujuan\nKategori: {category}\nPerintah & detail utuh ada pada {total_parts} pesan di atas.\nBatas waktu: {mins} menit."
+        "⚠️ Perlu persetujuan\nKategori: {category}\nPerintah & detail utuh ada pada {total_parts} pesan di atas.\n{timeout_label}"
     );
     (preamble, short_card_html, short_card_plain)
 }
@@ -3019,7 +3076,7 @@ impl TelegramClient {
     ) -> Result<Vec<u8>> {
         let rel = file_path.trim_start_matches('/');
         let url = format!("{}/{rel}", self.file_base_url);
-        let mut resp = self.api_http.get(&url).send().await.map_err(|e| {
+        let mut resp = self.upload_http.get(&url).send().await.map_err(|e| {
             let clean = redact_tg_token(&e.without_url().to_string(), &self.token);
             anyhow!("gagal mengunduh file Telegram: {clean}")
         })?;
@@ -3559,13 +3616,13 @@ impl TelegramClient {
             form = form.text("caption", short_cap);
         }
         let url = format!("{}/sendDocument", self.base_url);
-        let upload_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .http1_only()
-            .build()
-            .context("gagal membuat HTTP upload client Telegram")?;
-        let resp = upload_http.post(&url).multipart(form).send().await.map_err(|e| {
+        let resp = self
+            .upload_http
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| {
             let clean = redact_tg_token(&e.without_url().to_string(), &self.token);
             anyhow!("gagal mengirim sendDocument ke Telegram: {clean}")
         })?;
@@ -3799,17 +3856,14 @@ impl TgApprovalHub {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let category = tool_category_from_title(&req.title);
         let t_secs = self.timeout_secs.load(Ordering::Relaxed);
-        let display_timeout = if t_secs == 0 { APPROVAL_TIMEOUT_SECS } else { t_secs };
         let (preamble_chunks, card_html, card_plain) = format_approval_card_html(
             &category,
             &req.title,
             &req.detail,
-            display_timeout,
+            t_secs,
         );
         for chunk_html in preamble_chunks {
-            let _ = tg
-                .send_html_message(chat_id, &chunk_html, &req.title)
-                .await;
+            let _ = tg.send_html_message(chat_id, &chunk_html, "").await;
         }
         let rows = vec![
             vec![
@@ -4010,7 +4064,10 @@ impl TgAskHub {
     pub fn has_pending_for_chat(&self, chat_id: i64) -> bool {
         self.pending
             .lock()
-            .map(|m| m.values().any(|p| p.chat_id == chat_id))
+            .map(|mut m| {
+                m.retain(|_, p| !p.reply.is_closed());
+                m.values().any(|p| p.chat_id == chat_id)
+            })
             .unwrap_or(false)
     }
 
@@ -4157,28 +4214,37 @@ impl TgAskHub {
     }
 
     /// Jika ada pertanyaan `ask_user` aktif untuk `chat_id`, konsumsi pesan teks biasa user sebagai jawaban bebas!
+    /// Melewati dan membersihkan penerima yang sudah tertutup (`is_closed`) agar pesan user berikutnya tidak
+    /// pernah "tertelan" diam-diam oleh pertanyaan basi pasca-interupsi.
     pub async fn try_consume_text_reply(&self, tg: &TelegramClient, chat_id: i64, text: &str) -> bool {
-        let id_opt = self.pending.lock().ok().and_then(|m| {
-            m.iter()
-                .find_map(|(k, v)| (v.chat_id == chat_id).then_some(*k))
-        });
-        let Some(id) = id_opt else {
-            return false;
-        };
-        let Some(item) = self.pending.lock().ok().and_then(|mut m| m.remove(&id)) else {
-            return false;
-        };
         let clean = text.trim().to_string();
-        let _ = item.reply.send(crate::tools::ask::AskUserAnswer {
-            response: clean.clone(),
-            timed_out: false,
-            non_interactive: false,
-        });
-        let summary = format!("Kamu memilih: {clean}");
-        let _ = tg
-            .edit_message_text(item.chat_id, item.message_id, &summary)
-            .await;
-        true
+        loop {
+            let item_opt = self.pending.lock().ok().and_then(|mut m| {
+                m.retain(|_, p| !p.reply.is_closed());
+                let id = m
+                    .iter()
+                    .find_map(|(k, v)| (v.chat_id == chat_id).then_some(*k))?;
+                m.remove(&id)
+            });
+            let Some(item) = item_opt else {
+                return false;
+            };
+            if item
+                .reply
+                .send(crate::tools::ask::AskUserAnswer {
+                    response: clean.clone(),
+                    timed_out: false,
+                    non_interactive: false,
+                })
+                .is_ok()
+            {
+                let summary = format!("Kamu memilih: {clean}");
+                let _ = tg
+                    .edit_message_text(item.chat_id, item.message_id, &summary)
+                    .await;
+                return true;
+            }
+        }
     }
 
     /// Batalkan semua pertanyaan `ask_user` tertunda untuk `chat_id` (mis. saat `/cancel`).

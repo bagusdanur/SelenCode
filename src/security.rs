@@ -102,7 +102,6 @@ pub fn resolve_in_sandbox(cwd: &Path, path: &Path) -> Result<PathBuf> {
     resolve_in_workspaces(cwd, &[], path)
 }
 
-#[cfg(windows)]
 fn canonicalize_non_symlink_prefix(lex: &Path) -> PathBuf {
     let mut probe = lex.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -131,6 +130,102 @@ fn canonicalize_non_symlink_prefix(lex: &Path) -> PathBuf {
             }
         }
     }
+}
+
+/// Selesaikan target symlink secara iteratif (maks 16 hop, fail-closed bila siklik/terlalu dalam)
+/// dan kanonisasi prefiks induk yang sudah ada di disk agar chained symlink (`a -> b -> /outside`)
+/// maupun dangling symlink menuju `.env` tidak bisa lolos sandbox.
+fn resolve_symlink_iteratively(start: &Path, fallback_root: &Path) -> Result<PathBuf> {
+    let mut current = start.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(real) = current.canonicalize() {
+                    return Ok(normalize(&strip_windows_verbatim(&real)));
+                }
+                let target = std::fs::read_link(&current).map_err(|_| {
+                    anyhow!(
+                        "path '{}' ditolak: symlink tidak dapat diverifikasi di dalam sandbox",
+                        start.display()
+                    )
+                })?;
+                let next = if target.is_absolute() {
+                    normalize(&strip_windows_verbatim(&target))
+                } else {
+                    let parent = current.parent().unwrap_or(fallback_root);
+                    let parent_real = parent
+                        .canonicalize()
+                        .map(|r| normalize(&strip_windows_verbatim(&r)))
+                        .unwrap_or_else(|_| parent.to_path_buf());
+                    normalize(&parent_real.join(&target))
+                };
+                let mut probe = next.clone();
+                let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                let mut resolved_step = next;
+                loop {
+                    match std::fs::symlink_metadata(&probe) {
+                        Ok(pm) => {
+                            if pm.file_type().is_symlink() {
+                                if let Ok(real_p) = probe.canonicalize() {
+                                    let mut joined = normalize(&strip_windows_verbatim(&real_p));
+                                    for seg in tail.into_iter().rev() {
+                                        joined.push(seg);
+                                    }
+                                    resolved_step = normalize(&joined);
+                                } else {
+                                    let sub_t = std::fs::read_link(&probe).map_err(|_| {
+                                        anyhow!("symlink berantai tidak dapat diverifikasi")
+                                    })?;
+                                    let sub_next = if sub_t.is_absolute() {
+                                        normalize(&strip_windows_verbatim(&sub_t))
+                                    } else {
+                                        let pp = probe.parent().unwrap_or(fallback_root);
+                                        normalize(&pp.join(sub_t))
+                                    };
+                                    let mut joined = sub_next;
+                                    for seg in tail.into_iter().rev() {
+                                        joined.push(seg);
+                                    }
+                                    resolved_step = normalize(&joined);
+                                }
+                                break;
+                            }
+                            if let Ok(real_p) = probe.canonicalize() {
+                                let mut joined = normalize(&strip_windows_verbatim(&real_p));
+                                for seg in tail.into_iter().rev() {
+                                    joined.push(seg);
+                                }
+                                resolved_step = normalize(&joined);
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            if let Some(name) = probe.file_name() {
+                                tail.push(name.to_os_string());
+                            }
+                            if !probe.pop() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                current = resolved_step;
+            }
+            Ok(_) => {
+                if let Ok(real) = current.canonicalize() {
+                    return Ok(normalize(&strip_windows_verbatim(&real)));
+                }
+                return Ok(normalize(&current));
+            }
+            Err(_) => {
+                return Ok(normalize(&current));
+            }
+        }
+    }
+    Err(anyhow!(
+        "path '{}' ditolak: rantai symlink terlalu dalam atau siklik",
+        start.display()
+    ))
 }
 
 /// Selesaikan path terhadap `cwd` ATAU daftar workspace tambahan yang dideklarasikan eksplisit
@@ -172,14 +267,7 @@ pub fn resolve_in_workspaces(
     let clean_req = strip_windows_verbatim(path);
     let joined = if clean_req.is_absolute() {
         let lex = normalize(&clean_req);
-        #[cfg(windows)]
-        {
-            canonicalize_non_symlink_prefix(&lex)
-        }
-        #[cfg(not(windows))]
-        {
-            lex
-        }
+        canonicalize_non_symlink_prefix(&lex)
     } else {
         normalize(&cwd_abs.join(&clean_req))
     };
@@ -199,36 +287,8 @@ pub fn resolve_in_workspaces(
         match std::fs::symlink_metadata(&probe) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    // Symlink yang ada (termasuk dangling!): wajib terkanonisasi DAN tetap dalam allowed_roots.
-                    let real = match probe.canonicalize() {
-                        Ok(r) => normalize(&strip_windows_verbatim(&r)),
-                        Err(_) => {
-                            // Dangling symlink -> cek target read_link secara eksplisit (fail-closed!)
-                            let target = std::fs::read_link(&probe).map_err(|_| {
-                                anyhow!(
-                                    "path '{}' ditolak: symlink tidak dapat diverifikasi di dalam sandbox",
-                                    path.display()
-                                )
-                            })?;
-                            let resolved_link = if target.is_absolute() {
-                                normalize(&strip_windows_verbatim(&target))
-                            } else {
-                                let parent = probe.parent().unwrap_or(&cwd_abs);
-                                let parent_real = parent
-                                    .canonicalize()
-                                    .map(|r| normalize(&strip_windows_verbatim(&r)))
-                                    .unwrap_or_else(|_| parent.to_path_buf());
-                                normalize(&parent_real.join(&target))
-                            };
-                            if !is_inside_any(&resolved_link) {
-                                return Err(anyhow!(
-                                    "path '{}' ditolak: symlink mengarah keluar folder project",
-                                    path.display()
-                                ));
-                            }
-                            resolved_link
-                        }
-                    };
+                    // Symlink yang ada (termasuk dangling & berantai 2-hop!): selesaikan iteratif (fail-closed!).
+                    let real = resolve_symlink_iteratively(&probe, &cwd_abs)?;
                     if !is_inside_any(&real) {
                         return Err(anyhow!(
                             "path '{}' ditolak: symlink mengarah keluar folder project",
@@ -310,14 +370,7 @@ pub fn resolve_in_session_archive(
     }
     let joined = {
         let lex = normalize(&clean_req);
-        #[cfg(windows)]
-        {
-            canonicalize_non_symlink_prefix(&lex)
-        }
-        #[cfg(not(windows))]
-        {
-            lex
-        }
+        canonicalize_non_symlink_prefix(&lex)
     };
 
     let kinds = ["spillover", "pruned"];
@@ -357,17 +410,10 @@ pub fn resolve_in_session_archive(
         match std::fs::symlink_metadata(&probe) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(&probe).map_err(|e| {
-                        anyhow!(
-                            "symlink '{}' tidak dapat dibaca: {e}",
-                            path.display()
-                        )
-                    })?;
-                    let resolved_target = if target.is_absolute() {
-                        normalize(&strip_windows_verbatim(&target))
-                    } else {
-                        normalize(&probe.parent().unwrap_or(&probe).join(target))
-                    };
+                    let resolved_target = resolve_symlink_iteratively(
+                        &probe,
+                        probe.parent().unwrap_or(&probe),
+                    )?;
                     let mut final_cand = resolved_target;
                     for seg in tail.into_iter().rev() {
                         final_cand.push(seg);
@@ -664,11 +710,12 @@ pub fn is_forbidden_command(command: &str) -> bool {
     if squashed.contains(":(){") || (squashed.contains("(){") && squashed.contains("|") && squashed.contains("&};")) {
         return true;
     }
-    // Tulis langsung ke disk mentah (Unix & Windows physical drive).
+    // Tulis langsung ke disk mentah (Unix, Android /dev/block, & Windows physical drive).
     if lower.contains("/dev/sd")
         || lower.contains("/dev/nvme")
         || lower.contains("/dev/vd")
         || lower.contains("/dev/mmcblk")
+        || lower.contains("/dev/block/")
         || lower.contains(r"\\.\physicaldrive")
     {
         return true;
@@ -678,8 +725,9 @@ pub fn is_forbidden_command(command: &str) -> bool {
             c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '\r')
         })
         .map(|t| {
-            t.trim_matches(|c: char| matches!(c, '\'' | '"' | '\\'))
-                .replace('\\', "")
+            t.replace(['\'', '"'], "")
+                .replace('\\', "/")
+                .trim_end_matches('\\')
                 .to_string()
         })
         .filter(|t| !t.is_empty())
@@ -692,7 +740,10 @@ pub fn is_forbidden_command(command: &str) -> bool {
                 || t.ends_with(&format!("/{w}.exe"))
         })
     };
-    if tokens.iter().any(|t| t.starts_with("mkfs")) {
+    if tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t);
+        base.starts_with("mkfs")
+    }) {
         return true;
     }
     if has_word("shutdown")
@@ -707,18 +758,27 @@ pub fn is_forbidden_command(command: &str) -> bool {
     if has_word("dd") && lower.contains("if=") {
         return true;
     }
-    // rm rekursif+paksa ke /, /*, /., //, ~, atau $HOME
+    // rm rekursif+paksa ke /, /*, /., /./, ///, ~, $HOME, atau $PREFIX (Termux)
     if has_word("rm") {
-        let combined_rf = tokens.iter().any(|t| {
-            t.starts_with('-') && !t.starts_with("--") && t.contains('r') && t.contains('f')
+        let has_r = tokens.iter().any(|t| {
+            t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r'))
         });
-        let has_r = tokens.iter().any(|t| t == "-r" || t == "--recursive");
-        let has_f = tokens.iter().any(|t| t == "-f" || t == "--force");
+        let has_f = tokens.iter().any(|t| {
+            t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
+        });
         let danger_target = tokens.iter().any(|t| {
+            let norm = t.trim_end_matches('/');
+            let collapsed = if norm.is_empty() && t.starts_with('/') {
+                "/"
+            } else {
+                t.as_str()
+            };
             matches!(
-                t.as_str(),
+                collapsed,
                 "/" | "/*"
                     | "/."
+                    | "/./"
+                    | "/./*"
                     | "//"
                     | "~"
                     | "~/"
@@ -729,13 +789,20 @@ pub fn is_forbidden_command(command: &str) -> bool {
                     | "${home}"
                     | "${home}/"
                     | "${home}/*"
-            )
+                    | "$prefix"
+                    | "$prefix/"
+                    | "$prefix/*"
+                    | "${prefix}"
+                    | "${prefix}/"
+                    | "${prefix}/*"
+            ) || (t.starts_with('/')
+                && t.chars().all(|c| c == '/' || c == '.' || c == '*'))
         });
-        if (combined_rf || (has_r && has_f)) && danger_target {
+        if has_r && has_f && danger_target {
             return true;
         }
     }
-    // Perintah destruktif Windows (`rd /s /q C:\`, `rmdir /s /q`, `del /f /s /q`, `format C:`, PowerShell `Remove-Item -Recurse -Force`)
+    // Perintah destruktif Windows (`rd /s /q C:\`, `rd /s/q C:\`, `del /f/s/q C:\`, `format C:`, PowerShell `Remove-Item -Recurse -Force`)
     if has_word("format")
         && tokens
             .iter()
@@ -743,21 +810,29 @@ pub fn is_forbidden_command(command: &str) -> bool {
     {
         return true;
     }
+    let has_win_flag = |flag: &str| {
+        let needle = format!("/{flag}");
+        tokens.iter().any(|t| {
+            t == &needle
+                || (t.starts_with('/')
+                    && t.split('/').skip(1).any(|seg| seg == flag))
+        })
+    };
     let has_win_root = tokens.iter().any(|t| {
         let s = t.as_str();
         matches!(s, "c:" | "c:/" | "c:/*" | "d:" | "d:/" | "/" | "/*")
             || (s.len() <= 4 && s.as_bytes().get(1) == Some(&b':'))
     });
     if (has_word("rd") || has_word("rmdir"))
-        && tokens.iter().any(|t| t == "/s")
-        && tokens.iter().any(|t| t == "/q")
+        && has_win_flag("s")
+        && has_win_flag("q")
         && has_win_root
     {
         return true;
     }
     if has_word("del")
-        && tokens.iter().any(|t| t == "/s")
-        && tokens.iter().any(|t| t == "/f" || t == "/q")
+        && has_win_flag("s")
+        && (has_win_flag("f") || has_win_flag("q"))
         && has_win_root
     {
         return true;
@@ -805,9 +880,14 @@ fn secret_regexes() -> &'static Vec<(regex::Regex, &'static str)> {
                 r#"(?i)([A-Za-z0-9_.\-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_.\-]*\s*=\s*["']?)([^\s"']{8,})"#,
                 "${1}[REDACTED]",
             ),
-            // Gaya JSON/YAML: "api_key": "value" atau api_key: value
+            // Gaya JSON/YAML berkutip: "api_key": "value"
             (
                 r#"(?i)([A-Za-z0-9_.\-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_.\-]*["']?\s*:\s*["'])([^"']{8,})"#,
+                "${1}[REDACTED]",
+            ),
+            // Gaya YAML/HTTP header tanpa kutip: api_key: value / X-Api-Key: value / password: value / secret: value
+            (
+                r#"(?i)([A-Za-z0-9_.\-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|BOT[_-]?TOKEN|REFRESH[_-]?TOKEN|PRIVATE[_-]?KEY|SECRET[_-]?KEY|CLIENT[_-]?SECRET|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_.\-]*\s*:\s*)([^\s"',;{}\[\]]{8,})"#,
                 "${1}[REDACTED]",
             ),
         ];

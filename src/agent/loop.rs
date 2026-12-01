@@ -14,8 +14,8 @@ use super::context::{
     proactive_prune_context_with_archive_protecting_turn, prune_old_skill_results_with_archive,
     prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
-    session_archive_dir, spillover_if_needed,
-    spillover_with_preview,
+    session_archive_dir, spillover_if_needed, spillover_with_preview,
+    strip_old_image_blocks_in_snapshot,
 };
 use crate::tool_display::{
     build_template_closing_summary_with_status, format_tool_event_from_preview,
@@ -1907,6 +1907,9 @@ async fn run_turn_inner(
                 }
                 snap
             };
+            // v0.5.46: pangkas payload `Block::Image` base64 pada pesan lama di luar 4 pesan terbaru
+            // pada salinan snapshot (melindungi TUI, Plain REPL, & `selen web` dari bloat gambar berulang).
+            let _ = strip_old_image_blocks_in_snapshot(&mut snapshot, 4);
             // Suntikan kondisional snapshot-only (v0.5.37 — 0 byte pada tugas ringan A+B & Resume E!):
             // (a) Workspace tambahan terdeklarasi (Masalah 4)
             // (b) Fakta lingkungan sesi terverifikasi (Masalah 9)
@@ -2230,6 +2233,13 @@ async fn run_turn_inner(
                             if em.pruned_count == 0 {
                                 *messages = compact_messages_structured(messages);
                                 proactive_prune_rearm_tokens = 0;
+                                if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                    let _ = store.replace_session_messages(sid, messages);
+                                }
+                            } else if em.pruned_count >= 25 {
+                                if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                    let _ = store.replace_session_messages(sid, messages);
+                                }
                             }
                             dedup.clear_file_reads();
                             if let Ok(mut tracker) = ctx.read_tracker.lock() {
@@ -2271,6 +2281,14 @@ async fn run_turn_inner(
                             if em.pruned_count > 0 {
                                 pruned_now += em.pruned_count;
                                 dedup.clear_file_reads();
+                                if let Ok(mut tracker) = ctx.read_tracker.lock() {
+                                    tracker.reset_generation();
+                                }
+                                if em.pruned_count >= 25 {
+                                    if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                        let _ = store.replace_session_messages(sid, messages);
+                                    }
+                                }
                             }
                             let delay_ms = jittered_backoff_ms(
                                 api_retry_count,
@@ -3630,7 +3648,8 @@ async fn run_turn_inner(
             if anchored_post >= proactive_trigger
                 && anchored_post >= proactive_prune_rearm_tokens
             {
-                let old_res = proactive_prune_context_with_archive(
+                let active_ts_post = reanchor_current_turn_user_idx(messages);
+                let old_res = proactive_prune_context_with_archive_protecting_turn(
                     messages,
                     &prune_dir,
                     anchored_post,
@@ -3638,6 +3657,7 @@ async fn run_turn_inner(
                     ctx.tool_budget.proactive_prune_min_reclaim_tokens,
                     2,
                     false,
+                    active_ts_post,
                 );
                 let est_after_old =
                     analyze_token_breakdown(messages, &tools, registry.names().len())
@@ -3656,6 +3676,9 @@ async fn run_turn_inner(
                 let post_reclaimed = old_res.reclaimed_tokens + batch_res.reclaimed_tokens;
                 if post_pruned > 0 {
                     dedup.clear_file_reads();
+                    if let Ok(mut tracker) = ctx.read_tracker.lock() {
+                        tracker.reset_generation();
+                    }
                     let after_est =
                         analyze_token_breakdown(messages, &tools, registry.names().len())
                             .total_tokens();
@@ -3670,6 +3693,9 @@ async fn run_turn_inner(
                     last_est_tokens_at_call = after_est;
                     if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
                         let _ = store.add_latest_call_pruned_count(sid, post_pruned);
+                        if post_pruned >= 25 {
+                            let _ = store.replace_session_messages(sid, messages);
+                        }
                     }
                     let note = format!(
                         "✦ Prune proaktif pasca-tool: {} item diringkas (~{} token dibebaskan, arsip tersimpan)",

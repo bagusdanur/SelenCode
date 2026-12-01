@@ -717,65 +717,64 @@ impl Store {
                 return Ok(true);
             }
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-        let res = (|| -> Result<bool> {
-            conn.execute(
-                "DELETE FROM messages WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            )?;
-            let _ = conn.execute(
-                "DELETE FROM messages_fts WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            conn.execute(
-                "DELETE FROM usage WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            )?;
-            let _ = conn.execute(
-                "DELETE FROM call_token_metrics WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM review_runs WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM review_proposals WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_read_files WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_checkpoints WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_env_facts WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM assistant_attempts WHERE session_id = ?1",
-                rusqlite::params![session_id],
-            );
-            let n = conn.execute(
-                "DELETE FROM sessions WHERE id = ?1",
-                rusqlite::params![session_id],
-            )?;
-            Ok(n > 0)
-        })();
-        match res {
-            Ok(deleted) => {
-                let _ = conn.execute_batch("COMMIT;");
-                Ok(deleted)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
-        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let review_sid = format!("review:{session_id}");
+        let signal_key = format!("pending_review_signal:{session_id}");
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM messages_fts WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        tx.execute(
+            "DELETE FROM usage WHERE session_id = ?1 OR session_id = ?2",
+            rusqlite::params![session_id, review_sid],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM call_token_metrics WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM review_runs WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM review_proposals WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM review_backups WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM gateway_state WHERE key = ?1",
+            rusqlite::params![signal_key],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_read_files WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_checkpoints WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_env_facts WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM assistant_attempts WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let n = tx.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// Bersihkan sesi kosong lama (`0 msg` dengan judul placeholder) agar daftar `/resume` rapi.
@@ -1038,7 +1037,7 @@ impl Store {
                 .ok();
             if let Some(cur) = cur_title {
                 if is_placeholder_title(&cur) {
-                    if let Some(inferred) = infer_title_from_blocks(&msg.content) {
+                    if let Some(inferred) = infer_title_from_blocks(&safe_blocks) {
                         let _ = conn.execute(
                             "UPDATE sessions SET title = ?2 WHERE id = ?1",
                             rusqlite::params![session_id, inferred],

@@ -157,7 +157,8 @@ impl Tool for SearchText {
 
             if context_lines == 0 {
                 for idx in matching_idxs {
-                    out.push(format!("{}:{}: {}", rel.display(), idx + 1, lines[idx].trim()));
+                    let snippet = truncate_search_line(lines[idx].trim(), 500);
+                    out.push(format!("{}:{}: {snippet}", rel.display(), idx + 1));
                     match_count += 1;
                     if match_count >= MAX_RESULTS {
                         break 'walk;
@@ -191,7 +192,8 @@ impl Tool for SearchText {
                     }
                     for i in lo..=hi {
                         let sep = if hit_set.contains(&i) { ':' } else { '-' };
-                        out.push(format!("{}:{}{sep} {}", rel.display(), i + 1, lines[i].trim_end()));
+                        let snippet = truncate_search_line(lines[i].trim_end(), 500);
+                        out.push(format!("{}:{}{sep} {snippet}", rel.display(), i + 1));
                     }
                 }
                 if match_count >= MAX_RESULTS {
@@ -204,4 +206,12 @@ impl Tool for SearchText {
         }
         Ok(out.join("\n"))
     }
+}
+
+fn truncate_search_line(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(max_chars).collect();
+    format!("{head} ... [baris dipotong]")
 }

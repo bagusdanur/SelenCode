@@ -671,6 +671,11 @@ impl Tool for ReadFile {
             let hint = missing_file_sibling_hint(&p);
             anyhow!("gagal membaca {rel}: {e}{hint}")
         })?;
+        if !meta.is_file() {
+            return Err(anyhow!(
+                "path '{rel}' bukan berkas biasa (mungkin direktori/FIFO/device) sehingga ditolak"
+            ));
+        }
 
         // 1. Jalur multimodal GAMBAR (PNG/JPEG/WebP/GIF, v0.5.28).
         if let Some(mime) = crate::providers::detect_image_mime(&p) {

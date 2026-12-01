@@ -45,12 +45,7 @@ pub struct StagedSkill {
     pub skill_dir: PathBuf,
     pub frontmatter: SkillFrontmatter,
     pub files: Vec<StagedFileEntry>,
-}
-
-impl Drop for StagedSkill {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.staging_root);
-    }
+    _staging_guard: std::sync::Arc<StagingDirGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,10 +75,22 @@ pub fn validate_staged_skill_dir(
     source_url: &str,
 ) -> Result<StagedSkill> {
     let skill_md = skill_dir.join("SKILL.md");
-    if !skill_md.is_file() {
-        return Err(anyhow!(
+    let md_meta = std::fs::symlink_metadata(&skill_md).map_err(|_| {
+        anyhow!(
             "sumber '{}' tidak mengandung file `SKILL.md` yang valid",
             source_url
+        )
+    })?;
+    if md_meta.file_type().is_symlink() || !md_meta.is_file() {
+        return Err(anyhow!(
+            "sumber '{}' memiliki `SKILL.md` yang bukan file biasa (symlink/direktori ditolak)",
+            source_url
+        ));
+    }
+    if md_meta.len() > MAX_STAGED_FILE_BYTES {
+        return Err(anyhow!(
+            "file `SKILL.md` melebihi batas {} KB",
+            MAX_STAGED_FILE_BYTES / 1024
         ));
     }
     let raw_md = std::fs::read_to_string(&skill_md)
@@ -95,12 +102,14 @@ pub fn validate_staged_skill_dir(
     collect_and_validate_files(&skill_dir, &skill_dir, &mut files)?;
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
+    let guard = std::sync::Arc::new(StagingDirGuard::new(staging_root.clone()));
     Ok(StagedSkill {
         source_url: source_url.to_string(),
         staging_root,
         skill_dir,
         frontmatter,
         files,
+        _staging_guard: guard,
     })
 }
 
@@ -214,6 +223,7 @@ fn is_direct_skill_md_url(source: &str) -> bool {
 }
 
 /// Penjaga RAII agar folder staging sementara selalu bersih bila terjadi error di tengah jalan.
+#[derive(Debug)]
 struct StagingDirGuard(Option<PathBuf>);
 impl StagingDirGuard {
     fn new(path: PathBuf) -> Self {
@@ -232,12 +242,29 @@ impl Drop for StagingDirGuard {
 }
 
 /// Unduh / clone skill dari URL `SKILL.md` langsung atau URL repositori Git ke area staging sementara.
+/// Pilih direktori sementara yang pasti bisa ditulisi (termasuk Termux saat `TMPDIR` kosong).
+fn resolve_staging_temp_base() -> PathBuf {
+    if let Ok(td) = std::env::var("TMPDIR") {
+        let p = PathBuf::from(td.trim());
+        if !p.as_os_str().is_empty() && p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let p = PathBuf::from(prefix.trim()).join("tmp");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    std::env::temp_dir()
+}
+
 pub async fn stage_skill_from_source(source: &str) -> Result<StagedSkill> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("URL atau sumber skill tidak boleh kosong"));
     }
-    let staging_root = std::env::temp_dir().join(format!(
+    let staging_root = resolve_staging_temp_base().join(format!(
         "selen-skill-stage-{}",
         uuid::Uuid::new_v4().simple()
     ));
@@ -322,7 +349,16 @@ pub async fn stage_skill_from_source(source: &str) -> Result<StagedSkill> {
         "core.fsmonitor=false",
     ]);
     if is_remote_http {
-        cmd.args(["-c", "protocol.file.allow=never"]);
+        cmd.args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.http.allow=always",
+        ]);
     }
     cmd.arg("clone").arg("--depth").arg("1");
     if let Some(br) = &branch {

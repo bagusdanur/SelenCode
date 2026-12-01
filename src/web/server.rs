@@ -9,8 +9,8 @@ use crate::providers::{Block, Message, Role};
 use crate::security::{normalize_sandbox_path, ApprovalRequest};
 use crate::store::Store;
 use crate::web::auth::{
-    build_auth_status, build_login_cookie, build_logout_cookie, constant_time_eq, evaluate_auth,
-    AuthDecision,
+    build_auth_status, build_login_cookie, build_logout_cookie, check_csrf_origin,
+    constant_time_eq, evaluate_auth, AuthDecision,
 };
 use crate::web::http::{read_http_request, HttpRequest, HttpResponse, SseWriter};
 use crate::web::ui_assets;
@@ -346,6 +346,16 @@ async fn handle_connection(
         AuthDecision::AllowLocalhost
         | AuthDecision::AllowAuthenticated
         | AuthDecision::AllowPublicAsset => {}
+    }
+
+    if let Err(msg) = check_csrf_origin(&req.method, &req.path, &req.headers) {
+        let resp = HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "CSRF_ORIGIN_MISMATCH"}),
+        );
+        let _ = resp.write_to(stream).await;
+        return;
     }
 
     if req.method == "POST" && req.path == "/api/chat/stream" {
@@ -1615,9 +1625,17 @@ async fn handle_chat_stream(
     let mut tool_events_acc: Vec<Value> = Vec::new();
     let mut improvements_acc: Vec<Value> = Vec::new();
     let mut seq = 0usize;
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
 
     while !(ev_closed && app_closed) {
         tokio::select! {
+            _ = keepalive.tick() => {
+                if sse.send_keepalive().await.is_err() {
+                    break;
+                }
+            }
             ev = ev_rx.recv(), if !ev_closed => {
                 match ev {
                     Some(WebStreamEvent::Start { run_id: rid, session_id }) => {

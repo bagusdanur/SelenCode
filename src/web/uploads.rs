@@ -9,9 +9,14 @@ use crate::security::normalize_sandbox_path;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Batas ukuran unggahan Web UI (15 MB raw bytes — cukup untuk arsip .zip, .md, dokumen, kode, & gambar).
 pub const WEB_UPLOAD_MAX_BYTES: usize = 15 * 1024 * 1024;
+/// Batas retensi berkas unggahan Web UI (7 hari) agar penyimpanan HP/Termux tidak menumpuk.
+pub const WEB_UPLOAD_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+/// Batas maksimum berkas unggahan aktif di `.selencode/web_uploads/` per workspace.
+pub const WEB_UPLOAD_MAX_FILES: usize = 100;
 
 /// Caption default netral jika user mengirim berkas tanpa mengetik teks tambahan.
 pub const DEFAULT_WEB_UPLOAD_CAPTION: &str =
@@ -296,6 +301,7 @@ pub fn save_web_upload_bytes(
         bail!("path simpan unggahan keluar dari .selencode/web_uploads/");
     }
     std::fs::write(&full, bytes)?;
+    let _ = prune_stale_web_uploads(cwd, WEB_UPLOAD_MAX_AGE_SECS, WEB_UPLOAD_MAX_FILES);
 
     let display_name = file_name
         .map(str::trim)
@@ -325,6 +331,61 @@ pub fn save_web_upload_bytes(
         is_skill,
         is_archive,
     })
+}
+
+/// Bersihkan berkas unggahan `web_*` di `<cwd>/.selencode/web_uploads/` yang lebih tua dari
+/// `max_age_secs` atau melebihi batas jumlah `max_files` (menghapus yang paling lama dulu).
+pub fn prune_stale_web_uploads(cwd: &Path, max_age_secs: u64, max_files: usize) -> usize {
+    let uploads_dir = cwd.join(".selencode").join("web_uploads");
+    let Ok(entries) = std::fs::read_dir(&uploads_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(max_age_secs);
+    let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut removed = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("web_") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let too_old = max_age_secs > 0
+            && now
+                .duration_since(mtime)
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+        if too_old {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept.push((mtime, path));
+        }
+    }
+
+    if max_files > 0 && kept.len() > max_files {
+        // Urutkan dari yang paling lama dulu agar berkas terbaru tetap terjaga.
+        kept.sort_by_key(|(mtime, _)| *mtime);
+        let excess = kept.len() - max_files;
+        for (_, path) in kept.into_iter().take(excess) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    removed
 }
 
 /// Verifikasi bahwa `rel_path` lampiran benar-benar menunjuk berkas valid di dalam `<cwd>/.selencode/web_uploads/`.

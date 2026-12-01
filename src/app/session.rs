@@ -1310,6 +1310,14 @@ impl Session {
         let after_msgs = compacted.len();
         let after_tok = estimate_tokens(&compacted);
         self.messages = compacted;
+        if after_msgs != before_msgs {
+            let _ = self
+                .store
+                .replace_session_messages(&self.session_id, &self.messages);
+            if let Ok(mut tracker) = self.ctx.read_tracker.lock() {
+                tracker.reset_generation();
+            }
+        }
         if after_msgs == before_msgs {
             format!(
                 "# Compaction Konteks\n\
@@ -1338,6 +1346,14 @@ impl Session {
         let after_msgs = compacted.len();
         let after_tok = estimate_tokens(&compacted);
         self.messages = compacted;
+        if after_msgs != before_msgs {
+            let _ = self
+                .store
+                .replace_session_messages(&self.session_id, &self.messages);
+            if let Ok(mut tracker) = self.ctx.read_tracker.lock() {
+                tracker.reset_generation();
+            }
+        }
         if after_msgs == before_msgs {
             format!(
                 "# Compaction Konteks\n\
