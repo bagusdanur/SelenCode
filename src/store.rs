@@ -595,6 +595,13 @@ fn blocks_to_json(blocks: &[Block]) -> String {
                 content,
                 is_error,
             } => serde_json::json!({"type": "tool_result", "id": id, "content": content, "is_error": is_error}),
+            Block::Reasoning { content, signature } => {
+                let mut v = serde_json::json!({"type": "reasoning", "content": content});
+                if let Some(sig) = signature {
+                    v["signature"] = serde_json::Value::String(sig.clone());
+                }
+                v
+            }
         })
         .collect();
     serde_json::Value::Array(arr).to_string()
@@ -625,6 +632,10 @@ fn blocks_from_json(s: &str) -> Result<Vec<Block>> {
                 id: b["id"].as_str().unwrap_or_default().to_string(),
                 content: b["content"].as_str().unwrap_or_default().to_string(),
                 is_error: b["is_error"].as_bool().unwrap_or(false),
+            }),
+            Some("reasoning") => out.push(Block::Reasoning {
+                content: b["content"].as_str().unwrap_or_default().to_string(),
+                signature: b["signature"].as_str().map(str::to_string),
             }),
             other => anyhow::bail!("tipe Block tidak dikenal di DB: {other:?}"),
         }
@@ -1004,6 +1015,10 @@ impl Store {
                     content: crate::security::redact_secrets(content),
                     is_error: *is_error,
                 },
+                Block::Reasoning { content, signature } => Block::Reasoning {
+                    content: crate::security::redact_secrets(content),
+                    signature: signature.clone(),
+                },
                 other => other.clone(),
             })
             .collect();
@@ -1102,6 +1117,10 @@ impl Store {
                         id: id.clone(),
                         content: crate::security::redact_secrets(content),
                         is_error: *is_error,
+                    },
+                    Block::Reasoning { content, signature } => Block::Reasoning {
+                        content: crate::security::redact_secrets(content),
+                        signature: signature.clone(),
                     },
                     other => other.clone(),
                 })

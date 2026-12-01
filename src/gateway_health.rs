@@ -387,6 +387,9 @@ pub fn estimate_messages_bytes(messages: &[Message]) -> usize {
                         id.len() + name.len() + args.to_string().len()
                     }
                     Block::ToolResult { id, content, .. } => id.len() + content.len(),
+                    Block::Reasoning { content, signature } => {
+                        content.len() + signature.as_ref().map(|s| s.len()).unwrap_or(0)
+                    }
                 })
                 .sum::<usize>()
         })
