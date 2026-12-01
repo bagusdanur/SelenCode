@@ -2961,12 +2961,7 @@ pub async fn run_background_review(
                         ];
                         let retry_est = estimate_review_request_tokens(&retry_msgs, &[])
                             .saturating_add(gateway_overhead);
-                        if retry_est <= call_cap
-                            && in_tok
-                                .saturating_add(out_tok)
-                                .saturating_add(retry_est)
-                                <= max_tokens
-                        {
+                        if retry_est <= call_cap {
                             let (rtx, _rrx) = mpsc::channel::<StreamEvent>(16);
                             if let Ok(r_reply) = provider.stream_chat(&retry_msgs, &[], rtx).await {
                                 let ru = r_reply.usage.unwrap_or(Usage {
