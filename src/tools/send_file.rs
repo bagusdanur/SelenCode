@@ -341,7 +341,7 @@ impl Tool for SendFile {
         }
 
         Ok(format!(
-            "Pengiriman lampiran langsung tersedia pada sesi Telegram (`selen telegram`) dan Web UI (`selen web`). \
+            "Pengiriman lampiran langsung tersedia pada sesi Telegram Gateway (`selen telegram`) dan Web UI (`selen web`). \
              Berkas siap di lokasi lokal: {} ({:.1} KB).",
             canonical.display(),
             size as f64 / 1024.0
