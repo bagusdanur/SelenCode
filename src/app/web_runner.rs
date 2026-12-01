@@ -15,6 +15,7 @@ use selencode::providers::openai::fetch_models_with_context;
 use selencode::providers::router::RouterTelemetry;
 use selencode::security::{ApprovalRequest, Approver};
 use selencode::store::Store;
+use selencode::tools::send_file::WebDeliveredFile;
 use selencode::tools::{default_registry_with_shell, Ctx};
 use selencode::web::launcher::{
     build_display_urls, candidate_ports, detect_lan_ipv4, format_startup_banner, try_open_browser,
@@ -157,42 +158,65 @@ impl WebChatExecutor for NativeWebExecutor {
         }
 
         let (ui_tx, mut ui_rx) = mpsc::channel::<UiEvent>(128);
+        let (file_tx, mut file_rx) = mpsc::channel::<WebDeliveredFile>(16);
         ctx.ui_tx = Some(ui_tx.clone());
+        ctx.web_file_tx = Some(file_tx);
         let forward_events = events.clone();
         let fwd_task = tokio::spawn(async move {
-            while let Some(ev) = ui_rx.recv().await {
-                match ev {
-                    UiEvent::Token(t) => {
-                        let _ = forward_events.send(WebStreamEvent::Delta { text: t }).await;
-                    }
-                    UiEvent::ToolStart { name, args } => {
-                        let _ = forward_events
-                            .send(WebStreamEvent::ToolEvent {
+            let mut ui_done = false;
+            let mut file_done = false;
+            while !(ui_done && file_done) {
+                tokio::select! {
+                    ev = ui_rx.recv(), if !ui_done => {
+                        match ev {
+                            Some(UiEvent::Token(t)) => {
+                                let _ = forward_events.send(WebStreamEvent::Delta { text: t }).await;
+                            }
+                            Some(UiEvent::ToolStart { name, args }) => {
+                                let _ = forward_events
+                                    .send(WebStreamEvent::ToolEvent {
+                                        name,
+                                        status: "running".into(),
+                                        summary: args,
+                                    })
+                                    .await;
+                            }
+                            Some(UiEvent::ToolDone {
                                 name,
-                                status: "running".into(),
-                                summary: args,
-                            })
-                            .await;
-                    }
-                    UiEvent::ToolDone {
-                        name,
-                        summary,
-                        is_error,
-                    } => {
-                        let _ = forward_events
-                            .send(WebStreamEvent::ToolEvent {
-                                name,
-                                status: if is_error { "error" } else { "done" }.into(),
                                 summary,
-                            })
-                            .await;
+                                is_error,
+                            }) => {
+                                let _ = forward_events
+                                    .send(WebStreamEvent::ToolEvent {
+                                        name,
+                                        status: if is_error { "error" } else { "done" }.into(),
+                                        summary,
+                                    })
+                                    .await;
+                            }
+                            Some(UiEvent::Error(msg)) => {
+                                let _ = forward_events
+                                    .send(WebStreamEvent::Error { message: msg })
+                                    .await;
+                            }
+                            Some(_) => {}
+                            None => {
+                                ui_done = true;
+                            }
+                        }
                     }
-                    UiEvent::Error(msg) => {
-                        let _ = forward_events
-                            .send(WebStreamEvent::Error { message: msg })
-                            .await;
+                    f = file_rx.recv(), if !file_done => {
+                        match f {
+                            Some(file) => {
+                                let _ = forward_events
+                                    .send(WebStreamEvent::FileReady { file })
+                                    .await;
+                            }
+                            None => {
+                                file_done = true;
+                            }
+                        }
                     }
-                    _ => {}
                 }
             }
         });

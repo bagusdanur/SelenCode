@@ -96,6 +96,8 @@ pub struct Ctx {
     pub telegram_chat_id: Option<i64>,
     /// Pengirim lampiran berkas Telegram untuk tool `send_file` (None di CLI, Perbaikan 4 v0.5.7).
     pub tg_file_sender: Option<Arc<send_file::TgFileSender>>,
+    /// Kanal pengiriman berkas siap-unduh untuk tool `send_file` pada `selen web` (v0.5.47).
+    pub web_file_tx: Option<tokio::sync::mpsc::Sender<send_file::WebDeliveredFile>>,
     /// Konfigurasi peta folder kerja otomatis (`[context]`, Perbaikan 1 Lapis A2 v0.5.8).
     pub context_cfg: crate::config::ContextCfg,
     /// Panjang maksimum pratinjau argumen utama tool (`[display]`, Perbaikan 3 v0.5.8).
@@ -154,6 +156,7 @@ impl Ctx {
             is_resumed_session: false,
             telegram_chat_id: None,
             tg_file_sender: None,
+            web_file_tx: None,
             context_cfg: crate::config::ContextCfg::default(),
             tool_preview_length: crate::tool_display::DEFAULT_TOOL_PREVIEW_LENGTH,
             api_max_retries: 3,

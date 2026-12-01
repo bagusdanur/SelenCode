@@ -31,6 +31,56 @@ pub fn selen_data_root() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("selencode"))
 }
 
+/// Direktori skill konfigurasi lama (`<config_dir>/selencode/skills/`) untuk pengiriman `SKILL.md`
+/// secara baca-saja tanpa pernah membuka akses ke `config.toml`.
+pub fn selen_config_skills_root() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("selencode").join("skills"))
+}
+
+/// Tebak MIME type berkas unduhan berdasarkan ekstensi.
+pub fn guess_download_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" | "log" | "csv" | "toml" | "yaml" | "yml" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Metadata berkas yang disiapkan oleh `send_file` untuk diunduh langsung di `selen web`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDeliveredFile {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub is_image: bool,
+    pub download_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(skip)]
+    pub canonical_path: PathBuf,
+}
+
 /// Validasi path & ukuran berkas untuk `send_file` (murni & mudah diuji unit).
 /// Mengembalikan `(canonical_path, size_bytes, is_image)` atau error yang jelas.
 pub fn validate_send_file_target(
@@ -58,28 +108,40 @@ pub fn validate_send_file_target_in_workspaces(
     let resolved = match crate::security::resolve_in_workspaces(cwd, extra_workspaces, req) {
         Ok(p) => p,
         Err(cwd_err) => {
-            // 2. Izinkan juga berkas yang berada di dalam direktori data SelenCode.
+            // 2. Izinkan juga berkas yang berada di dalam direktori data SelenCode atau direktori skills user.
+            let mut extra_allowed_roots: Vec<PathBuf> = Vec::new();
             if let Some(droot) = data_root {
-                let droot_canon = droot.canonicalize().unwrap_or_else(|_| droot.to_path_buf());
+                extra_allowed_roots.push(droot.to_path_buf());
+            }
+            if let Some(skills_cfg) = selen_config_skills_root() {
+                extra_allowed_roots.push(skills_cfg);
+            }
+            let mut matched: Option<PathBuf> = None;
+            for root in &extra_allowed_roots {
+                if !root.exists() {
+                    continue;
+                }
+                let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
                 let cand = if req.is_absolute() {
                     req.canonicalize().ok()
                 } else {
-                    resolve_in_sandbox(&droot_canon, req).ok()
+                    resolve_in_sandbox(&root_canon, req).ok()
                 };
-                match cand {
-                    Some(p) if p.starts_with(&droot_canon) => p,
-                    _ => {
-                        return Err(anyhow!(
-                            "berkas '{}' ditolak: berada di luar wilayah sandbox workspace/data SelenCode ({cwd_err})",
-                            trimmed
-                        ));
+                if let Some(p) = cand {
+                    if p.starts_with(&root_canon) {
+                        matched = Some(p);
+                        break;
                     }
                 }
-            } else {
-                return Err(anyhow!(
-                    "berkas '{}' ditolak: berada di luar wilayah sandbox ({cwd_err})",
-                    trimmed
-                ));
+            }
+            match matched {
+                Some(p) => p,
+                None => {
+                    return Err(anyhow!(
+                        "berkas '{}' ditolak: berada di luar wilayah sandbox workspace/skills/data SelenCode ({cwd_err})",
+                        trimmed
+                    ));
+                }
             }
         }
     };
@@ -165,7 +227,7 @@ impl Tool for SendFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "send_file".into(),
-            description: "Kirim berkas hasil kerja (ZIP, laporan, gambar, maks 50 MB) sebagai lampiran ke chat Telegram.".into(),
+            description: "Kirim berkas hasil kerja (PPTX, ZIP, SKILL.md, laporan, gambar, maks 50 MB) sebagai lampiran Telegram atau kartu unduh langsung di Web UI.".into(),
             parameters: schema(
                 json!({
                     "path": {
@@ -201,44 +263,87 @@ impl Tool for SendFile {
             TELEGRAM_MAX_FILE_BYTES,
         )?;
 
-        let Some(sender) = &ctx.tg_file_sender else {
-            return Ok(format!(
-                "Pengiriman lampiran langsung hanya tersedia pada sesi Telegram Gateway (`selen telegram`). \
-                 Berkas siap di lokasi lokal: {} ({:.1} KB).",
-                canonical.display(),
-                size as f64 / 1024.0
-            ));
-        };
-
         let file_name = canonical
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("berkas")
             .to_string();
-        if !ctx
-            .approver
-            .ask(
-                &format!("send_file: {file_name}"),
-                &format!("Kirim berkas {} ({:.1} KB) ke chat Telegram", canonical.display(), size as f64 / 1024.0),
-            )
-            .await
-        {
-            return Ok(format!("Ditolak user — berkas '{file_name}' TIDAK dikirim."));
+
+        if let Some(sender) = &ctx.tg_file_sender {
+            if !ctx
+                .approver
+                .ask(
+                    &format!("send_file: {file_name}"),
+                    &format!(
+                        "Kirim berkas {} ({:.1} KB) ke chat Telegram",
+                        canonical.display(),
+                        size as f64 / 1024.0
+                    ),
+                )
+                .await
+            {
+                return Ok(format!("Ditolak user — berkas '{file_name}' TIDAK dikirim."));
+            }
+            if is_image {
+                sender
+                    .client
+                    .send_photo(sender.chat_id, &canonical, caption)
+                    .await?;
+            } else {
+                sender
+                    .client
+                    .send_document(sender.chat_id, &canonical, caption)
+                    .await?;
+            }
+            return Ok(format!(
+                "OK: berkas '{}' ({:.1} KB) berhasil dikirim ke chat Telegram sebagai lampiran tersendiri.",
+                file_name,
+                size as f64 / 1024.0
+            ));
         }
-        if is_image {
-            sender
-                .client
-                .send_photo(sender.chat_id, &canonical, caption)
-                .await?;
-        } else {
-            sender
-                .client
-                .send_document(sender.chat_id, &canonical, caption)
-                .await?;
+
+        if let Some(web_tx) = &ctx.web_file_tx {
+            if !ctx
+                .approver
+                .ask(
+                    &format!("send_file: {file_name}"),
+                    &format!(
+                        "Siapkan berkas {} ({:.1} KB) sebagai kartu unduh di Web UI",
+                        canonical.display(),
+                        size as f64 / 1024.0
+                    ),
+                )
+                .await
+            {
+                return Ok(format!("Ditolak user — berkas '{file_name}' TIDAK dikirim."));
+            }
+            let dl_id = format!("dl-{}", uuid::Uuid::new_v4().simple());
+            let download_url = format!("/api/files/download?id={dl_id}");
+            let delivered = WebDeliveredFile {
+                id: dl_id,
+                name: file_name.clone(),
+                size_bytes: size,
+                mime_type: guess_download_mime(&canonical).to_string(),
+                is_image,
+                download_url: download_url.clone(),
+                caption: caption.map(str::to_string),
+                canonical_path: canonical.clone(),
+            };
+            if web_tx.send(delivered).await.is_err() {
+                return Err(anyhow!("kanal pengiriman berkas Web UI sudah tertutup"));
+            }
+            return Ok(format!(
+                "OK: berkas '{}' ({:.1} KB) berhasil disiapkan sebagai tombol unduh langsung di Web UI ({}).",
+                file_name,
+                size as f64 / 1024.0,
+                download_url
+            ));
         }
+
         Ok(format!(
-            "OK: berkas '{}' ({:.1} KB) berhasil dikirim ke chat Telegram sebagai lampiran tersendiri.",
-            file_name,
+            "Pengiriman lampiran langsung tersedia pada sesi Telegram (`selen telegram`) dan Web UI (`selen web`). \
+             Berkas siap di lokasi lokal: {} ({:.1} KB).",
+            canonical.display(),
             size as f64 / 1024.0
         ))
     }

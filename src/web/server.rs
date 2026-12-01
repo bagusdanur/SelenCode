@@ -6,8 +6,12 @@
 use crate::config::{self, Config, ProviderCfg};
 use crate::providers::openai::fetch_models_with_context;
 use crate::providers::{Block, Message, Role};
-use crate::security::{normalize_sandbox_path, ApprovalRequest};
+use crate::security::{is_secret_file, normalize_sandbox_path, ApprovalRequest};
 use crate::store::Store;
+use crate::tools::send_file::{
+    guess_download_mime, selen_data_root, validate_send_file_target_in_workspaces,
+    WebDeliveredFile, TELEGRAM_MAX_FILE_BYTES,
+};
 use crate::web::auth::{
     build_auth_status, build_login_cookie, build_logout_cookie, check_csrf_origin,
     constant_time_eq, evaluate_auth, AuthDecision,
@@ -32,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +75,9 @@ pub enum WebStreamEvent {
         id: String,
         text: String,
         raw_line: String,
+    },
+    FileReady {
+        file: WebDeliveredFile,
     },
     Done {
         session_id: String,
@@ -162,11 +169,48 @@ impl WebServerConfig {
     }
 }
 
+#[derive(Clone)]
+struct BroadcastFrame {
+    seq: u64,
+    event: String,
+    payload: Value,
+    terminal: bool,
+}
+
+struct PendingApprovalEntry {
+    id: String,
+    payload: Value,
+    reply: oneshot::Sender<bool>,
+}
+
+struct RunSnapshot {
+    seq: u64,
+    session_id: Option<String>,
+    text: String,
+    tool_events: Vec<Value>,
+    improvements: Vec<Value>,
+    files: Vec<Value>,
+    approvals: Vec<PendingApprovalEntry>,
+    finished: bool,
+    done_frame: Option<BroadcastFrame>,
+}
+
 struct ActiveRun {
-    abort: tokio::task::AbortHandle,
-    approvals: Vec<(String, oneshot::Sender<bool>)>,
+    run_id: String,
+    cwd: String,
+    provider: String,
+    model: String,
+    plan_mode: bool,
+    approval_mode: String,
+    prompt_preview: String,
+    started_at: String,
+    started_instant: Instant,
+    abort_exec: tokio::task::AbortHandle,
+    abort_coord: Mutex<Option<tokio::task::AbortHandle>>,
     approve_all: Arc<AtomicBool>,
     resolved_tx: mpsc::UnboundedSender<(String, String)>,
+    tx: broadcast::Sender<BroadcastFrame>,
+    snap: Mutex<RunSnapshot>,
 }
 
 /// Cocokkan path `cwd` yang tersimpan di SQLite dengan path workspace kanonis
@@ -187,6 +231,13 @@ fn paths_match_workspace(stored_cwd: &str, target_canon: &str) -> bool {
         == b
 }
 
+#[derive(Clone)]
+struct RegisteredDownload {
+    path: PathBuf,
+    name: String,
+    mime_type: String,
+}
+
 struct SharedState {
     cfg: WebServerConfig,
     app_config: Arc<Mutex<Config>>,
@@ -194,7 +245,8 @@ struct SharedState {
     allowed_workspaces: Vec<AllowedWorkspace>,
     store: Arc<Store>,
     executor: Arc<dyn WebChatExecutor>,
-    runs: Mutex<HashMap<String, ActiveRun>>,
+    runs: Mutex<HashMap<String, Arc<ActiveRun>>>,
+    downloads: Mutex<HashMap<String, RegisteredDownload>>,
 }
 
 pub struct WebServerHandle {
@@ -266,6 +318,7 @@ pub async fn start_web_server_with_config(
         store,
         executor,
         runs: Mutex::new(HashMap::new()),
+        downloads: Mutex::new(HashMap::new()),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -363,6 +416,19 @@ async fn handle_connection(
         return;
     }
 
+    if req.method == "GET"
+        && req.path.starts_with("/api/runs/")
+        && req.path.ends_with("/stream")
+    {
+        let run_id = req
+            .path
+            .trim_start_matches("/api/runs/")
+            .trim_end_matches("/stream")
+            .to_string();
+        handle_run_reattach_stream(&run_id, stream, state).await;
+        return;
+    }
+
     if req.method == "GET" && req.path == "/api/models" {
         let resp = handle_get_models(&req, &state).await;
         let _ = resp.write_to(stream).await;
@@ -393,6 +459,8 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         ("GET", "/api/providers") => handle_get_providers(state),
         ("POST", "/api/providers") => handle_post_providers(req, state),
         ("POST", "/api/uploads") => handle_post_upload(req, state),
+        ("GET", "/api/files/download") => handle_file_download(req, state),
+        ("GET", "/api/runs/active") => handle_active_runs(req, state),
         ("GET", "/api/sessions") => handle_list_sessions(req, state),
         ("POST", "/api/sessions/new") => handle_new_session(req, state),
         ("GET", p) if p.starts_with("/api/sessions/") => {
@@ -1120,7 +1188,9 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "externalExpose": true,
             "pwa": true,
             "nativeRust": true,
-            "fileUpload": true
+            "fileUpload": true,
+            "fileDownload": true,
+            "runReattach": true
         }
     }))
 }
@@ -1372,6 +1442,139 @@ fn project_messages_for_web(raw: &[Message], fallback_ts: &str) -> Vec<Value> {
     out
 }
 
+fn sanitize_content_disposition_filename(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(*c, '"' | '\\' | '/' | ';'))
+        .take(120)
+        .collect();
+    if clean.is_empty() {
+        "download.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+fn handle_file_download(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let inline = matches!(
+        req.query.get("inline").map(String::as_str),
+        Some("1" | "true")
+    );
+    let target: Option<(PathBuf, String, String)> =
+        if let Some(id) = req.query.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            state
+                .downloads
+                .lock()
+                .ok()
+                .and_then(|m| m.get(id).cloned())
+                .map(|r| (r.path, r.name, r.mime_type))
+        } else if let Some(raw_path) = req
+            .query
+            .get("path")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let cwd = match req
+                .query
+                .get("cwd")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_ws) => match resolve_allowed_workspace(raw_ws, &state.allowed_workspaces) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return HttpResponse::json_status(
+                            403,
+                            "Forbidden",
+                            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+                        );
+                    }
+                },
+                None => normalize_sandbox_path(&state.cfg.default_workspace),
+            };
+            let extras: Vec<PathBuf> = state
+                .allowed_workspaces
+                .iter()
+                .map(|w| PathBuf::from(&w.path))
+                .collect();
+            let data_root = selen_data_root();
+            match validate_send_file_target_in_workspaces(
+                raw_path,
+                &cwd,
+                &extras,
+                data_root.as_deref(),
+                TELEGRAM_MAX_FILE_BYTES,
+            ) {
+                Ok((canon, _, _)) => {
+                    let fname = canon
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("berkas")
+                        .to_string();
+                    let mime = guess_download_mime(&canon).to_string();
+                    Some((canon, fname, mime))
+                }
+                Err(e) => {
+                    return HttpResponse::json_status(
+                        403,
+                        "Forbidden",
+                        &json!({"error": e.to_string()}),
+                    );
+                }
+            }
+        } else {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Parameter 'id' atau 'path' wajib diisi."}),
+            );
+        };
+
+    let Some((path, name, mime)) = target else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Berkas unduhan tidak ditemukan atau sudah kedaluwarsa."}),
+        );
+    };
+    if is_secret_file(&path) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": "Berkas rahasia dilarang diunduh."}),
+        );
+    }
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Berkas tidak ditemukan di disk."}),
+        );
+    };
+    if !meta.is_file() || meta.len() > TELEGRAM_MAX_FILE_BYTES {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": "Berkas bukan file biasa atau melebihi batas 50 MB."}),
+        );
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": "Gagal membaca berkas untuk diunduh."}),
+        );
+    };
+    let safe_name = sanitize_content_disposition_filename(&name);
+    let disp = if inline && mime.starts_with("image/") {
+        format!("inline; filename=\"{safe_name}\"")
+    } else {
+        format!("attachment; filename=\"{safe_name}\"")
+    };
+    HttpResponse::ok_bytes(&mime, bytes, "private, no-store")
+        .with_header("Content-Disposition", disp)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadBody {
@@ -1573,6 +1776,16 @@ async fn handle_chat_stream(
     };
     let auto_approve = approval_mode_str == "auto";
     let started = Instant::now();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let eff_model = body
+        .model
+        .clone()
+        .unwrap_or_else(|| state.cfg.active_model.clone());
+    let eff_provider = body
+        .provider
+        .clone()
+        .unwrap_or_else(|| state.cfg.active_provider.clone());
+    let prompt_preview: String = text.chars().take(240).collect();
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<WebStreamEvent>(128);
     let (app_tx, mut app_rx) = mpsc::channel::<ApprovalRequest>(16);
@@ -1596,155 +1809,325 @@ async fn handle_chat_stream(
     let join = tokio::spawn(async move {
         exec.run_chat(chat_req, ev_tx, app_tx).await;
     });
-    let abort = join.abort_handle();
+    let abort_exec = join.abort_handle();
     let approve_all_flag = Arc::new(AtomicBool::new(auto_approve));
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
-    if let Ok(mut runs) = state.runs.lock() {
-        runs.insert(
-            run_id.clone(),
-            ActiveRun {
-                abort,
-                approvals: Vec::new(),
-                approve_all: Arc::clone(&approve_all_flag),
-                resolved_tx,
-            },
-        );
-    }
+    let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
 
-    let Ok(mut sse) = SseWriter::start(stream).await else {
-        if let Ok(mut runs) = state.runs.lock() {
-            if let Some(ar) = runs.remove(&run_id) {
-                ar.abort.abort();
+    let run = Arc::new(ActiveRun {
+        run_id: run_id.clone(),
+        cwd: cwd.to_string_lossy().to_string(),
+        provider: eff_provider.clone(),
+        model: eff_model.clone(),
+        plan_mode: body.plan_mode,
+        approval_mode: approval_mode_str.to_string(),
+        prompt_preview,
+        started_at,
+        started_instant: started,
+        abort_exec,
+        abort_coord: Mutex::new(None),
+        approve_all: Arc::clone(&approve_all_flag),
+        resolved_tx,
+        tx,
+        snap: Mutex::new(RunSnapshot {
+            seq: 0,
+            session_id: clean_sid.clone(),
+            text: String::new(),
+            tool_events: Vec::new(),
+            improvements: Vec::new(),
+            files: Vec::new(),
+            approvals: Vec::new(),
+            finished: false,
+            done_frame: None,
+        }),
+    });
+
+    if let Ok(mut runs) = state.runs.lock() {
+        // Bersihkan run selesai lama bila melebihi 20 entri agar memori tetap hemat.
+        if runs.len() >= 20 {
+            let stale: Vec<String> = runs
+                .iter()
+                .filter(|(_, r)| r.snap.lock().map(|s| s.finished).unwrap_or(false))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale {
+                runs.remove(&k);
             }
         }
-        return;
-    };
+        runs.insert(run_id.clone(), Arc::clone(&run));
+    }
 
-    let mut ev_closed = false;
-    let mut app_closed = false;
-    let mut tool_events_acc: Vec<Value> = Vec::new();
-    let mut improvements_acc: Vec<Value> = Vec::new();
-    let mut seq = 0usize;
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    keepalive.tick().await;
+    // Coordinator terpisah dari soket HTTP: refresh / putus koneksi klien TIDAK
+    // membatalkan pekerjaan Selena maupun permintaan approval yang sedang menunggu.
+    let coord_run = Arc::clone(&run);
+    let coord_state = Arc::clone(&state);
+    let coord_clean_sid = clean_sid.clone();
+    let coord_handle = tokio::spawn(async move {
+        let mut ev_closed = false;
+        let mut app_closed = false;
+        let mut tool_seq = 0usize;
+        let mut emitted_terminal = false;
 
-    while !(ev_closed && app_closed) {
-        tokio::select! {
-            _ = keepalive.tick() => {
-                if sse.send_keepalive().await.is_err() {
-                    break;
-                }
-            }
-            ev = ev_rx.recv(), if !ev_closed => {
-                match ev {
-                    Some(WebStreamEvent::Start { run_id: rid, session_id }) => {
-                        let payload = json!({
-                            "type": "run_start",
-                            "runId": rid,
-                            "sessionId": session_id,
-                            "commandPreview": "selen web (native)",
-                            "cwd": cwd.to_string_lossy(),
-                            "approvalMode": approval_mode_str,
-                            "resumedSessionId": clean_sid,
-                            "source": "selen"
-                        });
-                        if sse.send_event("run_start", &payload).await.is_err() { break; }
-                    }
-                    Some(WebStreamEvent::Delta { text }) => {
-                        let payload = json!({"type":"delta","runId":run_id,"text":text});
-                        if sse.send_event("delta", &payload).await.is_err() { break; }
-                    }
-                    Some(WebStreamEvent::ToolEvent { name, status, summary }) => {
-                        seq += 1;
-                        let norm_status = match status.as_str() {
-                            "running" => "running",
-                            "error" => "error",
-                            _ => "ok",
-                        };
-                        let ev_obj = json!({
-                            "id": format!("te-{seq}"),
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                            "kind": "tool",
-                            "name": name,
-                            "summary": summary,
-                            "status": norm_status
-                        });
-                        tool_events_acc.push(ev_obj.clone());
-                        let payload = json!({"type":"tool_event","runId":run_id,"event":ev_obj});
-                        if sse.send_event("tool_event", &payload).await.is_err() { break; }
-                    }
-                    Some(WebStreamEvent::Improvement { id, text, raw_line }) => {
-                        let item = json!({
-                            "id": id,
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                            "text": text,
-                            "rawLine": raw_line
-                        });
-                        improvements_acc.push(item.clone());
-                        let payload = json!({"type":"improvement","runId":run_id,"item":item});
-                        if sse.send_event("improvement", &payload).await.is_err() { break; }
-                    }
-                    Some(WebStreamEvent::Done { session_id, final_text }) => {
-                        let dur = started.elapsed().as_millis() as u64;
-                        let asst_msg = json!({
-                            "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
-                            "role": "assistant",
-                            "content": final_text,
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                            "model": body.model.clone().unwrap_or_else(|| state.cfg.active_model.clone()),
-                            "provider": body.provider.clone().unwrap_or_else(|| state.cfg.active_provider.clone()),
-                            "planMode": body.plan_mode,
-                            "status": "ok",
-                            "durationMs": dur,
-                            "exitCode": 0,
-                            "toolEvents": tool_events_acc,
-                            "improvements": improvements_acc
-                        });
-                        let payload = json!({
-                            "type": "done",
-                            "runId": run_id,
-                            "sessionId": session_id,
-                            "dbSessionId": session_id,
-                            "text": final_text,
-                            "assistantMessage": asst_msg,
-                            "exitCode": 0,
-                            "durationMs": dur
-                        });
-                        let _ = sse.send_event("done", &payload).await;
-                        break;
-                    }
-                    Some(WebStreamEvent::Error { message }) => {
-                        let payload = json!({"type":"error","runId":run_id,"message":message});
-                        let _ = sse.send_event("error", &payload).await;
-                        break;
-                    }
-                    None => {
-                        ev_closed = true;
-                    }
-                }
-            }
-            app = app_rx.recv(), if !app_closed => {
-                match app {
-                    Some(req) => {
-                        if approve_all_flag.load(Ordering::SeqCst) {
-                            let _ = req.reply.send(true);
-                            continue;
+        while !(ev_closed && app_closed) {
+            tokio::select! {
+                ev = ev_rx.recv(), if !ev_closed => {
+                    match ev {
+                        Some(WebStreamEvent::Start { run_id: rid, session_id }) => {
+                            let payload = json!({
+                                "type": "run_start",
+                                "runId": rid,
+                                "sessionId": session_id,
+                                "commandPreview": "selen web (native)",
+                                "cwd": coord_run.cwd,
+                                "approvalMode": coord_run.approval_mode,
+                                "resumedSessionId": coord_clean_sid,
+                                "source": "selen"
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                if !session_id.is_empty() {
+                                    s.session_id = Some(session_id);
+                                }
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "run_start".into(),
+                                payload,
+                                terminal: false,
+                            });
                         }
-                        let aid = format!("appr-{}", uuid::Uuid::new_v4().simple());
-                        let title = req.title.clone();
-                        let detail = req.detail.clone();
-                        if let Ok(mut runs) = state.runs.lock() {
-                            if let Some(ar) = runs.get_mut(&run_id) {
-                                ar.approvals.push((aid.clone(), req.reply));
+                        Some(WebStreamEvent::Delta { text }) => {
+                            let payload = json!({
+                                "type": "delta",
+                                "runId": coord_run.run_id,
+                                "text": text
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                if s.text.len() < 262_144 {
+                                    s.text.push_str(&text);
+                                }
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "delta".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::ToolEvent { name, status, summary }) => {
+                            tool_seq += 1;
+                            let norm_status = match status.as_str() {
+                                "running" => "running",
+                                "error" => "error",
+                                _ => "ok",
+                            };
+                            let ev_obj = json!({
+                                "id": format!("te-{tool_seq}"),
+                                "timestamp": chrono::Utc::now().to_rfc3339(),
+                                "kind": "tool",
+                                "name": name,
+                                "summary": summary,
+                                "status": norm_status
+                            });
+                            let payload = json!({
+                                "type": "tool_event",
+                                "runId": coord_run.run_id,
+                                "event": ev_obj
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                if s.tool_events.len() >= 300 {
+                                    s.tool_events.remove(0);
+                                }
+                                s.tool_events.push(ev_obj);
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "tool_event".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::Improvement { id, text, raw_line }) => {
+                            let item = json!({
+                                "id": id,
+                                "timestamp": chrono::Utc::now().to_rfc3339(),
+                                "text": text,
+                                "rawLine": raw_line
+                            });
+                            let payload = json!({
+                                "type": "improvement",
+                                "runId": coord_run.run_id,
+                                "item": item
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.improvements.push(item);
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "improvement".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::FileReady { file }) => {
+                            if let Ok(mut map) = coord_state.downloads.lock() {
+                                if map.len() >= 200 {
+                                    if let Some(evict) = map.keys().next().cloned() {
+                                        map.remove(&evict);
+                                    }
+                                }
+                                map.insert(
+                                    file.id.clone(),
+                                    RegisteredDownload {
+                                        path: file.canonical_path.clone(),
+                                        name: file.name.clone(),
+                                        mime_type: file.mime_type.clone(),
+                                    },
+                                );
                             }
+                            let file_val = serde_json::to_value(&file).unwrap_or_else(|_| json!({}));
+                            let payload = json!({
+                                "type": "file_ready",
+                                "runId": coord_run.run_id,
+                                "file": file_val
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.files.push(file_val);
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "file_ready".into(),
+                                payload,
+                                terminal: false,
+                            });
                         }
-                        let payload = json!({
-                            "type": "approval_required",
-                            "runId": run_id,
-                            "approval": {
+                        Some(WebStreamEvent::Done { session_id, final_text }) => {
+                            let dur = coord_run.started_instant.elapsed().as_millis() as u64;
+                            let (tool_events_acc, improvements_acc, files_acc) =
+                                if let Ok(s) = coord_run.snap.lock() {
+                                    (s.tool_events.clone(), s.improvements.clone(), s.files.clone())
+                                } else {
+                                    (Vec::new(), Vec::new(), Vec::new())
+                                };
+                            let asst_msg = json!({
+                                "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
+                                "role": "assistant",
+                                "content": final_text,
+                                "timestamp": chrono::Utc::now().to_rfc3339(),
+                                "model": coord_run.model,
+                                "provider": coord_run.provider,
+                                "planMode": coord_run.plan_mode,
+                                "status": "ok",
+                                "durationMs": dur,
+                                "exitCode": 0,
+                                "toolEvents": tool_events_acc,
+                                "improvements": improvements_acc,
+                                "files": files_acc
+                            });
+                            let payload = json!({
+                                "type": "done",
+                                "runId": coord_run.run_id,
+                                "sessionId": session_id,
+                                "dbSessionId": session_id,
+                                "text": final_text,
+                                "assistantMessage": asst_msg,
+                                "exitCode": 0,
+                                "durationMs": dur
+                            });
+                            let frame = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                if !session_id.is_empty() {
+                                    s.session_id = Some(session_id);
+                                }
+                                s.finished = true;
+                                s.approvals.clear();
+                                let f = BroadcastFrame {
+                                    seq: s.seq,
+                                    event: "done".into(),
+                                    payload,
+                                    terminal: true,
+                                };
+                                s.done_frame = Some(f.clone());
+                                f
+                            } else {
+                                BroadcastFrame {
+                                    seq: 0,
+                                    event: "done".into(),
+                                    payload,
+                                    terminal: true,
+                                }
+                            };
+                            let _ = coord_run.tx.send(frame);
+                            emitted_terminal = true;
+                            break;
+                        }
+                        Some(WebStreamEvent::Error { message }) => {
+                            let payload = json!({
+                                "type": "error",
+                                "runId": coord_run.run_id,
+                                "message": message
+                            });
+                            let frame = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.finished = true;
+                                s.approvals.clear();
+                                let f = BroadcastFrame {
+                                    seq: s.seq,
+                                    event: "error".into(),
+                                    payload,
+                                    terminal: true,
+                                };
+                                s.done_frame = Some(f.clone());
+                                f
+                            } else {
+                                BroadcastFrame {
+                                    seq: 0,
+                                    event: "error".into(),
+                                    payload,
+                                    terminal: true,
+                                }
+                            };
+                            let _ = coord_run.tx.send(frame);
+                            emitted_terminal = true;
+                            break;
+                        }
+                        None => {
+                            ev_closed = true;
+                        }
+                    }
+                }
+                app = app_rx.recv(), if !app_closed => {
+                    match app {
+                        Some(req) => {
+                            if coord_run.approve_all.load(Ordering::SeqCst) {
+                                let _ = req.reply.send(true);
+                                continue;
+                            }
+                            let aid = format!("appr-{}", uuid::Uuid::new_v4().simple());
+                            let title = req.title.clone();
+                            let detail = req.detail.clone();
+                            let approval_obj = json!({
                                 "id": aid,
-                                "runId": run_id,
+                                "runId": coord_run.run_id,
                                 "title": title,
                                 "toolName": title,
                                 "command": detail,
@@ -1754,35 +2137,329 @@ async fn handle_chat_stream(
                                 "risk": "medium",
                                 "createdAt": chrono::Utc::now().to_rfc3339(),
                                 "source": "selen"
-                            }
-                        });
-                        if sse.send_event("approval_required", &payload).await.is_err() {
+                            });
+                            let payload = json!({
+                                "type": "approval_required",
+                                "runId": coord_run.run_id,
+                                "approval": approval_obj
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.approvals.push(PendingApprovalEntry {
+                                    id: aid,
+                                    payload: approval_obj,
+                                    reply: req.reply,
+                                });
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "approval_required".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        None => {
+                            app_closed = true;
+                        }
+                    }
+                }
+                Some((aid, dec)) = resolved_rx.recv() => {
+                    let payload = json!({
+                        "type": "approval_resolved",
+                        "runId": coord_run.run_id,
+                        "approvalId": aid,
+                        "decision": dec,
+                        "resolvedAt": chrono::Utc::now().to_rfc3339()
+                    });
+                    let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                        s.seq += 1;
+                        s.seq
+                    } else {
+                        0
+                    };
+                    let _ = coord_run.tx.send(BroadcastFrame {
+                        seq,
+                        event: "approval_resolved".into(),
+                        payload,
+                        terminal: false,
+                    });
+                }
+            }
+        }
+
+        if !emitted_terminal {
+            if let Ok(mut s) = coord_run.snap.lock() {
+                s.finished = true;
+                s.approvals.clear();
+            }
+        }
+
+        // Masa tenggang 120 detik setelah selesai agar tab yang baru refresh tetap
+        // mendapat hasil akhir tanpa kehilangan konteks, lalu otomatis dibersihkan.
+        let cleanup_state = Arc::clone(&coord_state);
+        let cleanup_id = coord_run.run_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            if let Ok(mut runs) = cleanup_state.runs.lock() {
+                runs.remove(&cleanup_id);
+            }
+        });
+    });
+
+    if let Ok(mut g) = run.abort_coord.lock() {
+        *g = Some(coord_handle.abort_handle());
+    }
+
+    let Ok(mut sse) = SseWriter::start(stream).await else {
+        return;
+    };
+    stream_live_frames_on_sse(rx, 0, &mut sse).await;
+    let _ = sse.finish().await;
+}
+
+async fn stream_live_frames_on_sse(
+    mut rx: broadcast::Receiver<BroadcastFrame>,
+    min_seq_exclusive: u64,
+    sse: &mut SseWriter<'_>,
+) {
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => {
+                if sse.send_keepalive().await.is_err() {
+                    break;
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(frame) => {
+                        if frame.seq <= min_seq_exclusive {
+                            continue;
+                        }
+                        if sse.send_event(&frame.event, &frame.payload).await.is_err() {
+                            break;
+                        }
+                        if frame.terminal {
                             break;
                         }
                     }
-                    None => {
-                        app_closed = true;
-                    }
-                }
-            }
-            Some((aid, dec)) = resolved_rx.recv() => {
-                let payload = json!({
-                    "type": "approval_resolved",
-                    "runId": run_id,
-                    "approvalId": aid,
-                    "decision": dec
-                });
-                if sse.send_event("approval_resolved", &payload).await.is_err() {
-                    break;
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
     }
+}
 
-    let _ = sse.finish().await;
-    if let Ok(mut runs) = state.runs.lock() {
-        runs.remove(&run_id);
+fn handle_active_runs(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let filter_cwd = req
+        .query
+        .get("cwd")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            resolve_allowed_workspace(raw, &state.allowed_workspaces)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| {
+                    normalize_sandbox_path(Path::new(raw))
+                        .to_string_lossy()
+                        .to_string()
+                })
+        });
+
+    let runs_list: Vec<Arc<ActiveRun>> = state
+        .runs
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+
+    let mut active_items: Vec<(String, Value)> = Vec::new();
+    for r in runs_list {
+        if let Some(ref target_cwd) = filter_cwd {
+            if !paths_match_workspace(&r.cwd, target_cwd) {
+                continue;
+            }
+        }
+        let Ok(s) = r.snap.lock() else {
+            continue;
+        };
+        if s.finished {
+            continue;
+        }
+        let pending_approval = s.approvals.first().map(|a| a.payload.clone());
+        let item = json!({
+            "runId": r.run_id,
+            "sessionId": s.session_id,
+            "cwd": r.cwd,
+            "provider": r.provider,
+            "model": r.model,
+            "planMode": r.plan_mode,
+            "approvalMode": r.approval_mode,
+            "prompt": r.prompt_preview,
+            "startedAt": r.started_at,
+            "elapsedMs": r.started_instant.elapsed().as_millis() as u64,
+            "textLength": s.text.len(),
+            "toolEventCount": s.tool_events.len(),
+            "fileCount": s.files.len(),
+            "pendingApprovalCount": s.approvals.len(),
+            "pendingApproval": pending_approval
+        });
+        active_items.push((r.started_at.clone(), item));
     }
+    active_items.sort_by(|a, b| b.0.cmp(&a.0));
+    let runs_json: Vec<Value> = active_items.into_iter().map(|(_, v)| v).collect();
+    HttpResponse::ok_json(&json!({ "runs": runs_json }))
+}
+
+async fn handle_run_reattach_stream(
+    run_id: &str,
+    stream: &mut tokio::net::TcpStream,
+    state: Arc<SharedState>,
+) {
+    let maybe_run = state
+        .runs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(run_id).cloned());
+    let Some(run) = maybe_run else {
+        let _ = HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Run aktif tidak ditemukan atau sudah selesai."}),
+        )
+        .write_to(stream)
+        .await;
+        return;
+    };
+
+    // Subscribe SEBELUM membaca snapshot agar tidak ada event yang hilang di jeda antar-keduanya.
+    let rx = run.tx.subscribe();
+    let (
+        snap_seq,
+        session_id,
+        text,
+        tool_events,
+        improvements,
+        files,
+        pending_approvals,
+        finished,
+        done_frame,
+    ) = {
+        let Ok(s) = run.snap.lock() else {
+            let _ = HttpResponse::json_status(
+                500,
+                "Internal Server Error",
+                &json!({"error": "Gagal membaca status run."}),
+            )
+            .write_to(stream)
+            .await;
+            return;
+        };
+        (
+            s.seq,
+            s.session_id.clone(),
+            s.text.clone(),
+            s.tool_events.clone(),
+            s.improvements.clone(),
+            s.files.clone(),
+            s.approvals
+                .iter()
+                .map(|a| a.payload.clone())
+                .collect::<Vec<_>>(),
+            s.finished,
+            s.done_frame.clone(),
+        )
+    };
+
+    let Ok(mut sse) = SseWriter::start(stream).await else {
+        return;
+    };
+
+    let start_payload = json!({
+        "type": "run_start",
+        "runId": run.run_id,
+        "sessionId": session_id,
+        "commandPreview": "selen web (reattached)",
+        "cwd": run.cwd,
+        "approvalMode": run.approval_mode,
+        "resumedSessionId": session_id,
+        "reattached": true,
+        "prompt": run.prompt_preview,
+        "startedAt": run.started_at,
+        "elapsedMs": run.started_instant.elapsed().as_millis() as u64,
+        "source": "selen"
+    });
+    if sse.send_event("run_start", &start_payload).await.is_err() {
+        return;
+    }
+
+    if !text.is_empty() {
+        let delta_payload = json!({
+            "type": "delta",
+            "runId": run.run_id,
+            "text": text
+        });
+        if sse.send_event("delta", &delta_payload).await.is_err() {
+            return;
+        }
+    }
+    for ev_obj in tool_events {
+        let p = json!({
+            "type": "tool_event",
+            "runId": run.run_id,
+            "event": ev_obj
+        });
+        if sse.send_event("tool_event", &p).await.is_err() {
+            return;
+        }
+    }
+    for item in improvements {
+        let p = json!({
+            "type": "improvement",
+            "runId": run.run_id,
+            "item": item
+        });
+        if sse.send_event("improvement", &p).await.is_err() {
+            return;
+        }
+    }
+    for f in files {
+        let p = json!({
+            "type": "file_ready",
+            "runId": run.run_id,
+            "file": f
+        });
+        if sse.send_event("file_ready", &p).await.is_err() {
+            return;
+        }
+    }
+    for appr in pending_approvals {
+        let p = json!({
+            "type": "approval_required",
+            "runId": run.run_id,
+            "approval": appr
+        });
+        if sse.send_event("approval_required", &p).await.is_err() {
+            return;
+        }
+    }
+
+    if finished {
+        if let Some(df) = done_frame {
+            let _ = sse.send_event(&df.event, &df.payload).await;
+        }
+        let _ = sse.finish().await;
+        return;
+    }
+
+    stream_live_frames_on_sse(rx, snap_seq, &mut sse).await;
+    let _ = sse.finish().await;
 }
 
 #[derive(Deserialize)]
@@ -1816,28 +2493,47 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let popped = state.runs.lock().ok().and_then(|mut runs| {
-        let r = runs.get_mut(run_id)?;
-        if is_approve_all {
-            r.approve_all.store(true, Ordering::SeqCst);
-        }
+    let run = state.runs.lock().ok().and_then(|runs| runs.get(run_id).cloned());
+    let Some(run) = run else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Permintaan approval tidak ditemukan atau sudah selesai."}),
+        );
+    };
+    if is_approve_all {
+        run.approve_all.store(true, Ordering::SeqCst);
+    }
+
+    let popped = run.snap.lock().ok().and_then(|mut s| {
         let idx = match req_aid {
-            Some(wanted) => r.approvals.iter().position(|(id, _)| id == wanted)?,
+            Some(wanted) => s.approvals.iter().position(|e| e.id == wanted)?,
             None => {
-                if r.approvals.is_empty() {
+                if s.approvals.is_empty() {
                     return None;
                 }
                 0
             }
         };
-        let (aid, reply) = r.approvals.remove(idx);
-        let resolved_tx = r.resolved_tx.clone();
-        Some((aid, reply, resolved_tx))
+        let primary = s.approvals.remove(idx);
+        let extra = if is_approve_all {
+            std::mem::take(&mut s.approvals)
+        } else {
+            Vec::new()
+        };
+        Some((primary, extra))
     });
+
     match popped {
-        Some((aid, reply, resolved_tx)) => {
-            let _ = reply.send(approved);
-            let _ = resolved_tx.send((aid.clone(), norm_dec.to_string()));
+        Some((primary, extra)) => {
+            let aid = primary.id;
+            let _ = primary.reply.send(approved);
+            let _ = run.resolved_tx.send((aid.clone(), norm_dec.to_string()));
+            for other in extra {
+                let oid = other.id;
+                let _ = other.reply.send(true);
+                let _ = run.resolved_tx.send((oid, "approve_all".to_string()));
+            }
             HttpResponse::ok_json(&json!({
                 "ok": true,
                 "approved": approved,
@@ -1861,7 +2557,38 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
         .and_then(|mut runs| runs.remove(run_id));
     match removed {
         Some(ar) => {
-            ar.abort.abort();
+            ar.abort_exec.abort();
+            if let Ok(mut g) = ar.abort_coord.lock() {
+                if let Some(h) = g.take() {
+                    h.abort();
+                }
+            }
+            let payload = json!({
+                "type": "error",
+                "runId": ar.run_id,
+                "message": "Dibatalkan oleh pengguna."
+            });
+            let frame = if let Ok(mut s) = ar.snap.lock() {
+                s.seq += 1;
+                s.finished = true;
+                s.approvals.clear();
+                let f = BroadcastFrame {
+                    seq: s.seq,
+                    event: "error".into(),
+                    payload,
+                    terminal: true,
+                };
+                s.done_frame = Some(f.clone());
+                f
+            } else {
+                BroadcastFrame {
+                    seq: 0,
+                    event: "error".into(),
+                    payload,
+                    terminal: true,
+                }
+            };
+            let _ = ar.tx.send(frame);
             HttpResponse::ok_json(&json!({"ok": true, "cancelled": true}))
         }
         None => HttpResponse::json_status(
