@@ -140,6 +140,11 @@ impl ShellSessionManager {
                 "PATHEXT",
                 "WINDIR",
                 "SYSTEMDRIVE",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "PSModulePath",
+                "OS",
+                "COMPUTERNAME",
             ] {
                 if let Ok(val) = std::env::var(key) {
                     cmd.env(key, val);
@@ -287,7 +292,7 @@ impl ShellSessionManager {
 
         #[cfg(windows)]
         let script = format!(
-            "$global:LASTEXITCODE = 0\n{command}\n$__selen_rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}\nWrite-Output (\"{sentinel}:\" + $__selen_rc)\n"
+            "$global:LASTEXITCODE = 0\n{command}\n$__selen_rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}\nWrite-Output (\"{sentinel}:\" + $__selen_rc)\n\n"
         );
         #[cfg(not(windows))]
         let script = format!(
