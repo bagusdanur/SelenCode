@@ -14,7 +14,7 @@ use selencode::agent::context::{
     analyze_token_breakdown, build_system_prompt,
     prune_old_skill_results_with_archive_protecting_turn,
 };
-use selencode::agent::r#loop::run_turn_counted;
+use selencode::agent::run_turn_counted;
 use selencode::agent::plan::TurnMode;
 use selencode::providers::{
     AssistantReply, Block, Message, Provider, Role, StreamEvent, ToolCall, ToolSpec, Usage,
