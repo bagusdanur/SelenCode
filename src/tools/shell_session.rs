@@ -9,7 +9,7 @@
 
 use super::{schema, str_arg, Ctx, Tool};
 use crate::providers::ToolSpec;
-use crate::security::{is_forbidden_command, redact_secrets, safe_path};
+use crate::security::{is_forbidden_command, redact_secrets, resolve_in_sandbox};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -421,7 +421,7 @@ impl Tool for ShellSessionOpen {
             .trim()
             .to_string();
         let target_cwd = match str_arg(&args, "cwd").map(str::trim).filter(|s| !s.is_empty()) {
-            Some(rel) => safe_path(&ctx.cwd, rel)?,
+            Some(rel) => resolve_in_sandbox(&ctx.cwd, std::path::Path::new(rel))?,
             None => ctx.cwd.clone(),
         };
         if !target_cwd.is_dir() {

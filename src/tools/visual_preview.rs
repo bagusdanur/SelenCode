@@ -8,7 +8,7 @@
 
 use super::{run_timed, schema, str_arg, Ctx, Tool};
 use crate::providers::ToolSpec;
-use crate::security::{is_secret_file, safe_path};
+use crate::security::{is_secret_file, resolve_in_sandbox};
 use crate::tools::web::check_url_allowed;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -240,7 +240,7 @@ impl Tool for VisualPreview {
         }
 
         // Berkas lokal di dalam sandbox workspace.
-        let resolved = safe_path(&ctx.cwd, &target_raw)?;
+        let resolved = resolve_in_sandbox(&ctx.cwd, Path::new(&target_raw))?;
         if is_secret_file(&resolved) {
             return Err(anyhow!(
                 "berkas rahasia tidak boleh dirender ke pratinjau visual: {}",
