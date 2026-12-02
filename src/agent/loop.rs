@@ -278,6 +278,7 @@ pub fn is_status_query_blocked_tool(name: &str) -> bool {
             | "delegate"
             | "orchestrate"
             | "manage_cron"
+            | "browser_exec"
     )
 }
 

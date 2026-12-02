@@ -1,5 +1,6 @@
 pub mod ask;
 pub mod bg;
+pub mod browser;
 pub mod cron;
 pub mod delegate;
 pub mod delegation_log;
@@ -64,6 +65,8 @@ pub struct Ctx {
     pub bg_manager: Arc<bg::BgManager>,
     /// Manajer sesi shell persisten bernama (`shell_session_*`, v0.5.52 — menjaga `cwd`/`env`/`venv`).
     pub shell_sessions: Arc<shell_session::ShellSessionManager>,
+    /// Manajer sesi browser headless Chromium via CDP (`browser_exec`, v0.5.61 — adaptasi Hermes).
+    pub browser_sessions: Arc<browser::BrowserSessionManager>,
     /// Manajer LSP hibrida + fallback Tree-sitter (Tahap 4: diagnostics, definition, references, hover, rename).
     pub lsp_manager: Arc<crate::lsp::LspManager>,
     /// Kebijakan Security Sandbox v2 (mode izin, env scrubbing, isolasi OS, & audit log).
@@ -148,6 +151,7 @@ impl Ctx {
             repo_index,
             bg_manager: Arc::new(bg::BgManager::new()),
             shell_sessions: Arc::new(shell_session::ShellSessionManager::new()),
+            browser_sessions: Arc::new(browser::BrowserSessionManager::new()),
             lsp_manager,
             sandbox: Arc::new(crate::sandbox::SandboxController::default()),
             hooks: Arc::new(crate::hooks::HookEngine::default()),
@@ -654,6 +658,7 @@ pub fn default_registry_with_shell(shell_cfg: &ShellCfg) -> Registry {
         .register(Arc::new(shell_session::ShellSessionList))
         .register(Arc::new(shell_session::ShellSessionClose))
         .register(Arc::new(visual_preview::VisualPreview))
+        .register(Arc::new(browser::BrowserExec))
         .register(Arc::new(git::GitStatus))
         .register(Arc::new(git::GitDiff))
         .register(Arc::new(git::GitCommit))

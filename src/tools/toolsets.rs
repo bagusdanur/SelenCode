@@ -106,13 +106,18 @@ pub const EXTENDED_TOOLSETS: &[(&str, &str, &[&str])] = &[
         "screenshot HTML/URL/slide PPTX/PDF ke PNG untuk QA visual",
         &["visual_preview"],
     ),
+    (
+        "browser",
+        "otomasi browser headless Chromium CDP (klik, isi form, snapshot, screenshot)",
+        &["browser_exec"],
+    ),
 ];
 
 /// Spesifikasi meta-tool `activate_toolset` yang sangat ramping.
 pub fn activate_toolset_spec() -> ToolSpec {
     ToolSpec {
         name: ACTIVATE_TOOLSET_NAME.to_string(),
-        description: "Aktifkan toolset opsional: fs_list, git_read, verify, git_write, code_nav, lsp, bg, shell_session, visual_preview, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
+        description: "Aktifkan toolset opsional: fs_list, git_read, verify, git_write, code_nav, lsp, bg, shell_session, visual_preview, browser, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
         parameters: schema(
             json!({
                 "toolsets": {
@@ -447,6 +452,28 @@ pub fn select_initial_toolsets(
     }
 
     if [
+        "browser_exec",
+        "buka di browser",
+        "buka browser",
+        "lewat browser",
+        "pakai browser",
+        "otomasi browser",
+        "headless browser",
+        "playwright",
+        "chromium",
+        "klik tombol",
+        "isi form",
+        "login di web",
+        "interaksi web",
+        "cek halaman di browser",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        set.insert("browser".to_string());
+    }
+
+    if [
         "preferensi",
         "ingat ",
         "simpan ke memori",
@@ -533,6 +560,21 @@ pub fn select_resume_initial_toolsets(
         .any(|kw| lower.contains(kw))
     {
         set.insert("fs_list".to_string());
+    }
+    if [
+        "browser_exec",
+        "buka di browser",
+        "buka browser",
+        "otomasi browser",
+        "playwright",
+        "chromium",
+        "klik tombol",
+        "isi form",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        set.insert("browser".to_string());
     }
     set
 }
