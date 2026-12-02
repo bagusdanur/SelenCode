@@ -370,22 +370,38 @@ pub fn select_initial_toolsets(
     if [
         "kirim berkas",
         "kirim file",
+        "kirim filenya",
         "kirim zip",
         "kirim ppt",
         "kirim pptx",
+        "kirim pptnya",
+        "kirim pdf",
+        "kirim docx",
         "kirim skill",
         "kirim md",
         "kirim hasil",
+        "kirim hasilnya",
         "kirim laporan",
         "kirim gambar",
         "kirim ke chat",
         "kirim ke telegram",
+        "kirim kesini",
+        "kirim ke sini",
+        "kirim sini",
+        "kirim dong",
+        "kirimkan",
+        "kirim aja",
         "unduh file",
         "download file",
+        "downloadnya",
+        "link download",
+        "link unduh",
         "kasih file",
         "lampirkan",
         "send_file",
         "send file",
+        "send here",
+        "send it",
         "attach",
     ]
     .iter()
@@ -519,6 +535,56 @@ pub fn select_resume_initial_toolsets(
         set.insert("fs_list".to_string());
     }
     set
+}
+
+/// Deteksi apakah prompt pengguna menyebut nama skill yang benar-benar terpasang (eksak kebab-case,
+/// versi spasi penuh, atau frasa 2 kata awal >= 7 karakter, mis. `"ppt master"` untuk `ppt-master-builder`)
+/// agar `skills_view` aktif SEBELUM Call #1 tanpa mematahkan prompt cache lewat `activate_toolset` di tengah giliran.
+pub fn prompt_mentions_installed_skill(
+    prompt: &str,
+    installed_skills: &[crate::skills::SkillInfo],
+) -> bool {
+    if installed_skills.is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    let norm_words: String = lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let padded = format!(" {norm_words} ");
+
+    for sk in installed_skills {
+        let name_low = sk.name.trim().to_ascii_lowercase();
+        if name_low.len() < 3 {
+            continue;
+        }
+        if lower.contains(&name_low) {
+            return true;
+        }
+        let parts: Vec<&str> = name_low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let full_spaced = format!(" {} ", parts.join(" "));
+        if full_spaced.len() >= 6 && padded.contains(&full_spaced) {
+            return true;
+        }
+        if parts.len() >= 2 {
+            let two_word = format!(" {} {} ", parts[0], parts[1]);
+            // >= 9 mencakup 2 spasi pinggir + >= 7 karakter konten (mis. "ppt master" = 10 char).
+            if two_word.len() >= 9 && padded.contains(&two_word) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Cek apakah nama tool termasuk dalam paket aktif saat ini (mode normal).

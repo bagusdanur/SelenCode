@@ -248,6 +248,8 @@ pub enum ReviewSkipReason {
     BudgetExceeded,
     /// Snapshot `(session_id, messages.len())` sudah pernah ditinjau tuntas (anti-tembak ganda, Masalah 1 v0.5.25).
     AlreadyReviewed,
+    /// Giliran terakhir berakhir tidak tuntas (terpotong batas output token, respons kosong, atau dibatalkan) — jangan membakar token review di atas giliran patah (v0.5.54).
+    IncompleteTurn,
     /// Bahkan digest minimal sesudah pemangkasan tetap melampaui pagu total request per panggilan (`MAX_REVIEW_CALL_INPUT_TOKENS`, default 9.000).
     DigestOverBudget,
 }
@@ -261,6 +263,7 @@ impl ReviewSkipReason {
             Self::TrivialSession => "trivial_session",
             Self::BudgetExceeded => "budget_exceeded",
             Self::AlreadyReviewed => "already_reviewed",
+            Self::IncompleteTurn => "incomplete_turn",
             Self::DigestOverBudget => "digest_over_budget",
         }
     }
@@ -563,6 +566,26 @@ pub fn record_pending_signal_if_present(
     }
 }
 
+/// Deteksi apakah giliran asisten terakhir berakhir tidak tuntas (terpotong `max_output_tokens`,
+/// respons kosong, atau dibatalkan pengguna) sehingga review latar tidak membakar token sia-sia (v0.5.54).
+pub fn is_last_turn_incomplete(messages: &[Message]) -> bool {
+    let Some(last_asst) = messages.iter().rev().find(|m| m.role == Role::Assistant) else {
+        return false;
+    };
+    let text = last_asst
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.contains(crate::agent::OUTPUT_TRUNCATION_HEADER)
+        || text.contains("[Respons model kosong]")
+        || text.contains("[Giliran dihentikan karena permintaan batal]")
+}
+
 /// Cek semua prasyarat pemicu Selena improvement sebelum memanggil provider.
 /// Setiap alasan lewati dicatat ke `store` (`last_review_skip`) agar terdiagnosis di `/doctor` & `/review status`.
 /// Masalah 1 & 2 (v0.5.25): menolak snapshot yang sudah tercakup (`AlreadyReviewed`) dan selalu
@@ -597,6 +620,13 @@ pub fn check_review_eligibility(
             ),
         );
         return Err(ReviewSkipReason::AlreadyReviewed);
+    }
+    if is_last_turn_incomplete(messages) {
+        let _ = store.set_last_review_skip(
+            ReviewSkipReason::IncompleteTurn.as_str(),
+            "giliran terakhir terpotong batas output token, kosong, atau dibatalkan — menunggu giliran tuntas",
+        );
+        return Err(ReviewSkipReason::IncompleteTurn);
     }
     let in_cooldown = store
         .is_review_in_cooldown(session_id, cfg.review.cooldown_mins)
@@ -2483,9 +2513,22 @@ pub async fn run_background_review(
     let gateway_overhead = provider_base_overhead_tokens(&model_name);
     let review_tools = review_fork_tool_specs();
     let tools_est = estimate_review_request_tokens(&[], &review_tools);
-    let effective_selen_cap = call_cap
+    let raw_available = call_cap
         .saturating_sub(gateway_overhead)
         .saturating_sub(tools_est);
+    // v0.5.54: sisakan ruang napas (headroom) di dalam `call_cap` (9.000 token) agar Call #1
+    // tidak menghabiskan hampir seluruh pagu sehingga Call #2 (`skill_edit`/`memory` + hasil tool)
+    // langsung mentok `"pagu token per panggilan tercapai sebelum perubahan ditulis"`.
+    let call2_headroom: u64 = if raw_available >= 6_500 {
+        2_200
+    } else if raw_available >= 4_200 {
+        1_800
+    } else {
+        (raw_available / 4).min(1_200)
+    };
+    let effective_selen_cap = raw_available
+        .saturating_sub(call2_headroom)
+        .max(raw_available.min(2_200));
     let (sys, user, mut read_skill_paths) = build_pruned_review_prompt_with_reads_for_session(
         cwd,
         store,

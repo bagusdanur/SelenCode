@@ -11,7 +11,7 @@ pub mod run;
 pub use review::{
     apply_staged_proposal, check_review_eligibility, detect_first_class_signal_in_slice,
     discard_staged_proposal, estimate_review_request_tokens, has_recovered_failure,
-    has_skill_activity, has_valuable_review_signal, is_session_substantive,
+    has_skill_activity, has_valuable_review_signal, is_last_turn_incomplete, is_session_substantive,
     record_pending_signal_if_present, review_fork_tool_specs, rollback_direct_review_patch,
     run_background_review, run_self_improvement_review, BgReviewOutcome, ReviewSkipReason,
     ALLOWED_REVIEW_TOOLS, DEFAULT_REVIEW_EVENT_MAX_TOKENS, FROZEN_REVIEW_SYSTEM_PROMPT,
@@ -20,7 +20,8 @@ pub use review::{
 pub use run::{
     build_output_truncation_closing_message, build_time_budget_checkpoint_summary,
     classify_required_skill_for_turn, classify_turn_api_error, compute_convergence_step,
-    enforce_zero_edit_failure_header, format_active_plan_for_injection, has_truncated_tool_call,
+    enforce_zero_edit_failure_header, extract_skill_md_name_from_path,
+    format_active_plan_for_injection, has_truncated_tool_call,
     is_deterministic_empty_streak, is_large_multistage_task, is_output_length_truncated,
     is_status_only_query, is_status_query_blocked_tool, jittered_backoff_ms,
     prompt_explicitly_forbids_skill, prompt_opts_out_of_skill_gate, prompt_requests_file_change,

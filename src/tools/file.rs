@@ -1045,9 +1045,48 @@ fn char_similarity(a: &str, b: &str) -> f32 {
     TextDiff::from_chars(a, b).ratio()
 }
 
+/// Ekstrak token identifier unik (>= 4 char, bukan kata kunci ultra-umum) dari potongan `old`
+/// sebagai jaring pengaman pencocokan jendela ketika kemiripan karakter baris pertama <= 0.30 (v0.5.54).
+fn extract_anchor_tokens(old: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "const", "return", "import", "from", "true", "false", "none", "null", "self", "this",
+        "with", "else", "elif", "function", "async", "await", "export", "default", "class",
+        "struct", "impl", "match", "where", "while", "break", "continue", "public", "private",
+        "string", "number", "bool", "void", "print", "pass", "type", "interface", "let",
+    ];
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in old.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            if cur.len() >= 4
+                && !cur.chars().all(|c| c.is_ascii_digit())
+                && !STOP.contains(&cur.as_str())
+                && !tokens.contains(&cur)
+            {
+                tokens.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 4
+        && !cur.chars().all(|c| c.is_ascii_digit())
+        && !STOP.contains(&cur.as_str())
+        && !tokens.contains(&cur)
+    {
+        tokens.push(cur);
+    }
+    // Utamakan identifier paling spesifik (lebih panjang di depan), maks 16 token.
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()));
+    tokens.truncate(16);
+    tokens
+}
+
 /// Cari hingga `max_results` wilayah baris SEGAR terdekat di `content` terhadap `old`
 /// (port Hermes `tools/fuzzy_match.py::find_closest_lines`, ambang char-level `> 0.30`,
-/// disertai konteks `±2` baris bernomor dan visualisasi tab/spasi `→`/`·`).
+/// disertai konteks `±2` baris bernomor, visualisasi tab/spasi `→`/`·`, serta fallback
+/// jangkar baris terbaik & irisan identifier v0.5.54 agar model langsung melihat konteks asli).
 pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_results: usize) -> Option<String> {
     if old.trim().is_empty() || content.is_empty() {
         return None;
@@ -1065,6 +1104,39 @@ pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_re
     if anchor.is_empty() {
         return None;
     }
+    // v0.5.54: bila baris pertama terlalu singkat/generik (mis. `{`, `else:`, komentar), pilih pula
+    // baris paling khas di `old_lines` agar pencarian tidak bias ke baris generik atau mengembalikan None.
+    let best_anchor = old_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| (idx, l.trim()))
+        .filter(|(_, t)| !t.is_empty())
+        .max_by_key(|(_, t)| {
+            let ident_chars = t
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .count();
+            let comment_penalty = if t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") {
+                0usize
+            } else {
+                100usize
+            };
+            comment_penalty + ident_chars
+        })
+        .unwrap_or((0, anchor));
+    let use_secondary_anchor = best_anchor.1 != anchor && best_anchor.1.len() >= 6;
+
+    let old_trimmed_block = if old_lines.len() >= 2 {
+        Some(
+            old_lines
+                .iter()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        None
+    };
 
     let mut scored: Vec<(f32, usize)> = content_lines
         .iter()
@@ -1075,27 +1147,78 @@ pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_re
                 return None;
             }
             let mut s = char_similarity(anchor, t);
-            // Bonus bila blok multi-baris di posisi ini juga dekat secara karakter.
-            if old_lines.len() >= 2 && i + old_lines.len() <= content_lines.len() {
-                let win_str = content_lines[i..i + old_lines.len()]
-                    .iter()
-                    .map(|l| l.trim())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let old_trimmed = old_lines
-                    .iter()
-                    .map(|l| l.trim())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let block_s = char_similarity(&old_trimmed, &win_str);
-                s = s.max(block_s);
+            let mut mapped_start = i;
+            if use_secondary_anchor {
+                let sec_s = char_similarity(best_anchor.1, t);
+                if sec_s > s {
+                    s = sec_s;
+                    mapped_start = i.saturating_sub(best_anchor.0);
+                }
             }
-            (s > 0.30).then_some((s, i))
+            // Bonus bila blok multi-baris di posisi ini juga dekat secara karakter.
+            if let Some(ref old_trimmed) = old_trimmed_block {
+                if mapped_start + old_lines.len() <= content_lines.len() {
+                    let win_str = content_lines[mapped_start..mapped_start + old_lines.len()]
+                        .iter()
+                        .map(|l| l.trim())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let block_s = char_similarity(old_trimmed, &win_str);
+                    s = s.max(block_s);
+                }
+            }
+            (s > 0.30).then_some((s, mapped_start))
         })
         .collect();
 
     if scored.is_empty() {
-        return None;
+        // v0.5.54 fallback: cocokkan jendela baris berdasarkan irisan token identifier unik
+        // ketika baris pertama diparafrase/berubah sehingga char_similarity <= 0.30.
+        let tokens = extract_anchor_tokens(old);
+        if tokens.is_empty() {
+            return None;
+        }
+        let min_hits = if tokens.len() >= 4 { 2 } else { 1 };
+        let win_len = old_lines.len().clamp(3, 8);
+        let content_low: Vec<String> = content_lines
+            .iter()
+            .map(|l| l.to_ascii_lowercase())
+            .collect();
+        let mut best_win: Option<(usize, usize, Vec<&str>)> = None;
+        for i in 0..content_lines.len() {
+            let end = (i + win_len).min(content_lines.len());
+            let mut matched: Vec<&str> = Vec::new();
+            for tok in &tokens {
+                if content_low[i..end].iter().any(|l| l.contains(tok.as_str())) {
+                    matched.push(tok.as_str());
+                }
+            }
+            if matched.len() >= min_hits {
+                let replace = match &best_win {
+                    None => true,
+                    Some((prev_hits, _, _)) => matched.len() > *prev_hits,
+                };
+                if replace {
+                    best_win = Some((matched.len(), i, matched));
+                }
+            }
+        }
+        let (_, win_idx, matched_toks) = best_win?;
+        let start = win_idx.saturating_sub(context_lines);
+        let end = (win_idx + win_len + context_lines).min(content_lines.len());
+        let snippet = content_lines[start..end]
+            .iter()
+            .enumerate()
+            .map(|(k, l)| format!("{:>4}| {}", start + k + 1, l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let kw_preview = matched_toks.into_iter().take(4).collect::<Vec<_>>().join(", ");
+        return Some(format!(
+            "Maksudmu baris {}-{} (cocok identifier: {kw_preview}, isi berkas SEGAR di disk)?\n{}",
+            start + 1,
+            end,
+            snippet
+        ));
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 

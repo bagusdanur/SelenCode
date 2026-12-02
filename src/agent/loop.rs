@@ -1097,6 +1097,160 @@ pub fn build_output_truncation_closing_message(
     }
 }
 
+/// Ekstrak nama skill (lowercase) bila jalur berkas menunjuk ke `.../skills/<nama>/SKILL.md`
+/// (mis. `.selencode/skills/ppt-master-builder/SKILL.md` atau `~/.selencode/skills/.../SKILL.md`, v0.5.54).
+pub fn extract_skill_md_name_from_path(path: &str) -> Option<String> {
+    let norm = path.trim().replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    if !parts.last()?.eq_ignore_ascii_case("skill.md") {
+        return None;
+    }
+    let skill_name = parts[parts.len() - 2].trim();
+    if skill_name.is_empty() || skill_name.eq_ignore_ascii_case("skills") {
+        return None;
+    }
+    // Pastikan memang berada di bawah folder `skills/` (bukan file sembarang bernama SKILL.md).
+    let has_skills_ancestor = parts[..parts.len() - 2]
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case("skills"));
+    if !has_skills_ancestor {
+        return None;
+    }
+    Some(skill_name.to_ascii_lowercase())
+}
+
+/// Pastikan isi skill `<skill_name_lower>` masih hadir secara utuh (belum dipangkas oleh prune/kompresi)
+/// pada pesan giliran aktif saat ini (`messages[turn_start..]`).
+fn has_active_unpruned_skill_in_turn(
+    messages: &[Message],
+    turn_start: Option<usize>,
+    skill_name_lower: &str,
+) -> bool {
+    let start = turn_start.unwrap_or(0).min(messages.len());
+    let mut matching_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for m in &messages[start..] {
+        if m.role == Role::Assistant {
+            for b in &m.content {
+                if let Block::ToolUse { id, name, args } = b {
+                    let is_match = if name == "skill_view" {
+                        let no_ref = args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true);
+                        no_ref
+                            && args
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|n| n.trim().eq_ignore_ascii_case(skill_name_lower))
+                                .unwrap_or(false)
+                    } else if name == "read_file" {
+                        args.get("path")
+                            .and_then(|v| v.as_str())
+                            .and_then(extract_skill_md_name_from_path)
+                            .as_deref()
+                            == Some(skill_name_lower)
+                    } else {
+                        false
+                    };
+                    if is_match {
+                        matching_ids.insert(id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    if matching_ids.is_empty() {
+        return false;
+    }
+    for m in &messages[start..] {
+        if m.role == Role::Tool {
+            for b in &m.content {
+                if let Block::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                } = b
+                {
+                    if !is_error
+                        && matching_ids.contains(id.as_str())
+                        && content.len() >= 80
+                        && !content.starts_with("[Hasil tool diringkas")
+                        && !content.starts_with("[Konteks lama diringkas")
+                        && !content.starts_with("[skill_view diringkas")
+                        && !content.contains("sudah dimuat")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cegah pemuatan ulang `skill_view(name)` atau `read_file(".../skills/<name>/SKILL.md")` yang
+/// masih hadir utuh pada giliran aktif saat ini (menghemat puluhan ribu karakter konteks, v0.5.54).
+fn check_active_turn_skill_dedup(
+    call_name: &str,
+    call_args: &serde_json::Value,
+    messages: &[Message],
+    turn_start: Option<usize>,
+    loaded_skills: &std::collections::HashSet<String>,
+    loaded_skills_full: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if call_name == "skill_view" {
+        let has_ref_path = call_args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_ref_path {
+            return None;
+        }
+        let sk = call_args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())?;
+        let want_full = call_args
+            .get("full")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if loaded_skills_full.contains(&sk)
+            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
+        {
+            return Some(format!(
+                "[Skill `{sk}` sudah dimuat penuh pada giliran aktif ini — langsung ikuti instruksi skill di atas tanpa memuat ulang.]"
+            ));
+        }
+        if !want_full
+            && loaded_skills.contains(&sk)
+            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
+        {
+            return Some(format!(
+                "[Skill `{sk}` sudah dimuat pada giliran aktif ini — langsung ikuti instruksi skill di atas (tambahkan `full=true` hanya bila benar-benar butuh teks penuh).]"
+            ));
+        }
+        return None;
+    }
+    if call_name == "read_file" {
+        let path = call_args.get("path").and_then(|v| v.as_str())?;
+        let sk = extract_skill_md_name_from_path(path)?;
+        if loaded_skills_full.contains(&sk)
+            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
+        {
+            return Some(format!(
+                "[Skill `{sk}` (`SKILL.md`) sudah dimuat penuh pada giliran aktif ini — langsung ikuti instruksi skill di atas tanpa membaca ulang berkas `SKILL.md`.]"
+            ));
+        }
+    }
+    None
+}
+
 /// Klasifikasi kegagalan panggilan API dalam giliran aktif untuk menentukan jalur pemulihan
 /// (desain internal SelenCode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1300,7 +1454,9 @@ async fn run_turn_inner(
             has_mcp,
             mode,
         );
-        if required_skill.is_some() {
+        if required_skill.is_some()
+            || crate::tools::toolsets::prompt_mentions_installed_skill(user_prompt, &installed_skills)
+        {
             s.insert("skills_view".to_string());
         }
         if large_multistage_turn {
@@ -1621,6 +1777,8 @@ async fn run_turn_inner(
     let mut is_time_budget_checkpoint = false;
     let mut large_plan_reminded = false;
     let mut loaded_skills_in_turn: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut loaded_skills_full_in_turn: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut skill_gate_fired = false;
     // v0.5.17 Masalah 1 (SelenCode `agent/chat_completion_helpers.py`): pelacak rentetan stream macet
@@ -2679,7 +2837,11 @@ async fn run_turn_inner(
                         Err(e) => (redact_secrets(&format!("ERROR: {e}")), true),
                     };
                     if !sv_err {
-                        loaded_skills_in_turn.insert(req_sk.to_string());
+                        let req_low = req_sk.trim().to_ascii_lowercase();
+                        loaded_skills_in_turn.insert(req_low.clone());
+                        if !sv_out.contains("(Salinan kerja ringkas dari ") {
+                            loaded_skills_full_in_turn.insert(req_low);
+                        }
                         sv_out.push_str(
                             "\n\n[Gerbang Skill Harness] Aksi ubah berkas ditahan sebelum skill ini dimuat. \
                              Ikuti prosedur investigasi/tes di atas terlebih dahulu, lalu lanjutkan perubahan berkas.",
@@ -2880,6 +3042,8 @@ async fn run_turn_inner(
             let mut futs = Vec::new();
             let mut fut_indices = Vec::new();
             let mut sim_vendor_reads = vendor_reads_in_turn;
+            let mut batch_seen_skills: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (idx, call) in reply.tool_calls.iter().enumerate() {
                 let vendor_rel = if call.name == "read_file" {
                     call.args
@@ -2890,6 +3054,47 @@ async fn run_turn_inner(
                     None
                 };
                 if ctx.guard.enabled {
+                    if let Some(skill_stub) = check_active_turn_skill_dedup(
+                        &call.name,
+                        &call.args,
+                        messages,
+                        current_turn_start_idx,
+                        &loaded_skills_in_turn,
+                        &loaded_skills_full_in_turn,
+                    ) {
+                        last_step_deduped += 1;
+                        precomputed_parallel[idx] = Some((skill_stub, false, true));
+                        continue;
+                    }
+                    // Cegah duplikat `skill_view(name)` tanpa `path` pada batch paralel yang sama.
+                    if call.name == "skill_view"
+                        && call
+                            .args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true)
+                    {
+                        if let Some(sk) = call
+                            .args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !batch_seen_skills.insert(sk.clone()) {
+                                last_step_deduped += 1;
+                                precomputed_parallel[idx] = Some((
+                                    format!(
+                                        "[Skill `{sk}` sudah dimuat di langkah yang sama — langsung ikuti instruksi skill di atas tanpa memuat ulang.]"
+                                    ),
+                                    false,
+                                    true,
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(doomed_msg) = ctx
                         .env_facts
                         .lock()
@@ -3147,7 +3352,17 @@ async fn run_turn_inner(
                     } else {
                         None
                     };
-                    if let Some(doomed_msg) = ctx
+                    if let Some(skill_stub) = check_active_turn_skill_dedup(
+                        &call.name,
+                        &call.args,
+                        messages,
+                        current_turn_start_idx,
+                        &loaded_skills_in_turn,
+                        &loaded_skills_full_in_turn,
+                    ) {
+                        last_step_deduped += 1;
+                        (skill_stub, false)
+                    } else if let Some(doomed_msg) = ctx
                         .env_facts
                         .lock()
                         .ok()
@@ -3520,15 +3735,61 @@ async fn run_turn_inner(
             // update_plan (Fase 6): checklist ditampilkan ke user setiap
             // berhasil diperbarui — polos dicetak, TUI jadi blok khusus.
             tool_calls_executed += 1;
-            if call.name == "skill_view" && !is_error {
-                if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
-                    loaded_skills_in_turn.insert(sk.trim().to_ascii_lowercase());
+            if call.name == "skill_view" && !is_error && !content.contains("sudah dimuat") {
+                let no_ref = call
+                    .args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if no_ref {
+                    if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
+                        let sk_low = sk.trim().to_ascii_lowercase();
+                        loaded_skills_in_turn.insert(sk_low.clone());
+                        if !content.contains("(Salinan kerja ringkas dari ") {
+                            loaded_skills_full_in_turn.insert(sk_low);
+                        }
+                    }
+                }
+            }
+            if call.name == "read_file" && !is_error && !content.contains("sudah dimuat") {
+                let is_full_range =
+                    call.args.get("start_line").is_none() && call.args.get("end_line").is_none();
+                if is_full_range {
+                    if let Some(sk_low) = call
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .and_then(extract_skill_md_name_from_path)
+                    {
+                        loaded_skills_in_turn.insert(sk_low.clone());
+                        loaded_skills_full_in_turn.insert(sk_low);
+                    }
+                }
+            }
+            if matches!(call.name.as_str(), "write_file" | "edit_file")
+                && !is_error
+                && !content.starts_with("Ditolak user")
+            {
+                if let Some(sk_low) = call
+                    .args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .and_then(extract_skill_md_name_from_path)
+                {
+                    loaded_skills_in_turn.remove(&sk_low);
+                    loaded_skills_full_in_turn.remove(&sk_low);
                 }
             }
             if matches!(call.name.as_str(), "skill_create" | "skill_edit")
                 && !is_error
                 && !content.starts_with("Ditolak user")
             {
+                if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
+                    let sk_low = sk.trim().to_ascii_lowercase();
+                    loaded_skills_in_turn.remove(&sk_low);
+                    loaded_skills_full_in_turn.remove(&sk_low);
+                }
                 skill_touched_in_turn = true;
             }
             if call.name == "manage_skill" && !is_error {
@@ -3538,6 +3799,11 @@ async fn run_turn_inner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if matches!(act, "create" | "patch") {
+                    if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
+                        let sk_low = sk.trim().to_ascii_lowercase();
+                        loaded_skills_in_turn.remove(&sk_low);
+                        loaded_skills_full_in_turn.remove(&sk_low);
+                    }
                     skill_touched_in_turn = true;
                     let short = content
                         .split(" (")
@@ -3906,7 +4172,11 @@ async fn run_turn_inner(
                             Err(e) => (redact_secrets(&format!("ERROR: {e}")), true),
                         };
                         if !sv_err {
-                            loaded_skills_in_turn.insert(req_sk.to_string());
+                            let req_low = req_sk.trim().to_ascii_lowercase();
+                            loaded_skills_in_turn.insert(req_low.clone());
+                            if !sv_out.contains("(Salinan kerja ringkas dari ") {
+                                loaded_skills_full_in_turn.insert(req_low);
+                            }
                             sv_out.push_str(
                                 "\n\n[Gerbang Skill Harness] Skill dimuat otomatis sebelum langkah edit. \
                                  Ikuti prosedur investigasi/verifikasi di atas.",
