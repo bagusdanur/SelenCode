@@ -225,7 +225,7 @@ async fn v0562_web_session_plan_hydration_live_sse_plan_and_interactive_ask_user
 
     // 3. Jalankan chat streaming -> terima `event: plan` & `event: ask_user_required` -> balas via POST /api/runs/:id/ask!
     let chat_resp = client
-        .post(format!("{base}/api/chat"))
+        .post(format!("{base}/api/chat/stream"))
         .json(&json!({
             "message": "Lanjutkan deploy",
             "sessionId": sid,
