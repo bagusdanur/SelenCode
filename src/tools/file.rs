@@ -1944,9 +1944,9 @@ impl Tool for EditFile {
             .get("replace_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let str_arg_any = |v: &Value, keys: &[&str]| -> Option<&str> {
+        fn str_arg_any<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
             keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str()))
-        };
+        }
         const OLD_KEYS: &[&str] = &["old", "old_text", "old_string", "old_str"];
         const NEW_KEYS: &[&str] = &["new", "new_text", "new_string", "new_str"];
         let mut ops: Vec<(String, String, bool)> = Vec::new();
