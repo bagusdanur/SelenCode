@@ -1852,7 +1852,7 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 }));
             }
             match state.store.replace_session_messages(sid, &compacted) {
-                Ok(()) => HttpResponse::ok_json(&json!({
+                Ok(_) => HttpResponse::ok_json(&json!({
                     "ok": true,
                     "command": "/compact",
                     "reloadSession": true,
