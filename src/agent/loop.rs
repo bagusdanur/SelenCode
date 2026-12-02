@@ -462,9 +462,34 @@ pub fn is_continuation_prompt(prompt: &str) -> bool {
         "finish it",
         "do it",
     ];
+    let contains_standalone = |haystack: &str, phrase: &str| -> bool {
+        let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.');
+        let mut start = 0usize;
+        while let Some(pos) = haystack[start..].find(phrase) {
+            let abs = start + pos;
+            let end = abs + phrase.len();
+            let before_ok = abs == 0
+                || !haystack[..abs]
+                    .chars()
+                    .next_back()
+                    .map(is_ident)
+                    .unwrap_or(false);
+            let after_ok = end >= haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .map(is_ident)
+                    .unwrap_or(false);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + phrase.len();
+        }
+        false
+    };
     CONTINUATION_PHRASES
         .iter()
-        .any(|phrase| contains_word_phrase(clean, phrase))
+        .any(|phrase| contains_standalone(clean, phrase))
 }
 
 /// Deteksi apakah pesan pengguna murni meminta pengiriman berkas hasil ke chat saat ini

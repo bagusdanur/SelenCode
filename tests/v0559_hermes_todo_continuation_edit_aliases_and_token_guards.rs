@@ -128,6 +128,8 @@ async fn v0559_hermes_plan_hydrates_across_turns_and_guides_lanjutkan_and_sampai
     assert!(is_continuation_prompt("lanjutkan perbaiki slide 5"));
     assert!(!is_continuation_prompt("Sampai mana?"));
     assert!(!is_continuation_prompt("Ringkas berkas README.md"));
+    assert!(!is_continuation_prompt("Tolong cek catatan KODE-RESUME-991"));
+    assert!(!is_continuation_prompt("Baca resume.pdf"));
 
     let dir = temp_dir("hermes-plan");
     let ctx_plan = Ctx::new(dir.clone(), true);
