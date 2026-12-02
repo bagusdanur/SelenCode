@@ -18,16 +18,18 @@ pub use review::{
     MAX_REVIEW_CALL_INPUT_TOKENS, MAX_REVIEW_FORK_STEPS,
 };
 pub use run::{
-    build_output_truncation_closing_message, build_time_budget_checkpoint_summary,
-    classify_required_skill_for_turn, classify_turn_api_error, compute_convergence_step,
-    enforce_zero_edit_failure_header, extract_skill_md_name_from_path,
-    format_active_plan_for_injection, has_truncated_tool_call, hydrate_plan_state_from_messages,
-    is_continuation_prompt, is_deterministic_empty_streak, is_large_multistage_task,
-    is_output_length_truncated, is_pure_delivery_prompt, is_status_only_query,
-    is_status_query_blocked_tool, jittered_backoff_ms, prompt_explicitly_forbids_skill,
-    prompt_opts_out_of_skill_gate, prompt_requests_file_change, run_turn, run_turn_counted,
+    build_incomplete_todo_nudge, build_output_truncation_closing_message,
+    build_time_budget_checkpoint_summary, classify_required_skill_for_turn,
+    classify_turn_api_error, compute_convergence_step, enforce_zero_edit_failure_header,
+    extract_skill_md_name_from_path, format_active_plan_for_injection, has_truncated_tool_call,
+    hydrate_plan_state_from_messages, is_continuation_prompt, is_deterministic_empty_streak,
+    is_large_multistage_task, is_output_length_truncated, is_pure_delivery_prompt,
+    is_status_only_query, is_status_query_blocked_tool, jittered_backoff_ms,
+    prompt_explicitly_forbids_skill, prompt_opts_out_of_skill_gate, prompt_requests_file_change,
+    prompt_requests_partial_stop, reply_awaits_user_or_blocked, run_turn, run_turn_counted,
     run_turn_counted_with_ui, run_turn_mode, run_turn_ui, run_turn_ui_mode, TurnApiErrorKind,
-    MAX_EMPTY_REPLY_RETRIES, OUTPUT_TRUNCATION_HEADER, SKILL_GATE_SKIPPED_NOTE,
-    STALE_STREAM_GIVEUP_LIMIT, TURN_CHECKPOINT_HEADER, ZERO_EDIT_FAILURE_HEADER,
+    MAX_EMPTY_REPLY_RETRIES, MAX_INCOMPLETE_TODO_NUDGES, OUTPUT_TRUNCATION_HEADER,
+    SKILL_GATE_SKIPPED_NOTE, STALE_STREAM_GIVEUP_LIMIT, TURN_CHECKPOINT_HEADER,
+    ZERO_EDIT_FAILURE_HEADER,
 };
 pub use ui::UiEvent;

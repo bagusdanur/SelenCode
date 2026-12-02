@@ -492,6 +492,108 @@ pub fn is_continuation_prompt(prompt: &str) -> bool {
         .any(|phrase| contains_standalone(clean, phrase))
 }
 
+/// Batas maksimum nudge lanjutan otomatis dalam 1 giliran ketika model berhenti di tengah jalan
+/// padahal masih ada item `update_plan` berstatus `in_progress`/`pending` (adaptasi Hermes todo
+/// continuity, v0.5.60). Mencegah loop tak terbatas sekaligus menuntaskan pekerjaan bertahap.
+pub const MAX_INCOMPLETE_TODO_NUDGES: usize = 2;
+
+/// Deteksi apakah pengguna secara eksplisit meminta agent berhenti di tahap parsial tertentu
+/// (mis. "selesaikan tahap 1 saja dulu lalu berhenti"). Bila `true`, auto-nudge todo TIDAK aktif.
+pub fn prompt_requests_partial_stop(prompt: &str) -> bool {
+    let norm = normalize_ws_ascii_lower(prompt);
+    if norm.is_empty() {
+        return false;
+    }
+    const PARTIAL_STOP_CUES: &[&str] = &[
+        "saja dulu",
+        "aja dulu",
+        "lalu berhenti",
+        "terus berhenti",
+        "kemudian berhenti",
+        "berhenti dulu",
+        "berhenti di sini",
+        "berhenti setelah",
+        "stop dulu",
+        "stop after",
+        "stop here",
+        "stop at ",
+        "hanya tahap",
+        "cuma tahap",
+        "cukup tahap",
+        "satu tahap dulu",
+        "1 tahap dulu",
+        "only stage",
+        "only step",
+        "jangan lanjut",
+        "do not continue",
+        "don't continue",
+    ];
+    PARTIAL_STOP_CUES.iter().any(|kw| norm.contains(kw))
+}
+
+/// Deteksi apakah balasan asisten saat berhenti sedang menunggu klarifikasi/konfirmasi pengguna
+/// atau melaporkan hambatan nyata (blocker), sehingga harness tidak boleh memaksa lanjut otomatis.
+pub fn reply_awaits_user_or_blocked(reply_text: &str) -> bool {
+    let trimmed = reply_text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let norm = normalize_ws_ascii_lower(trimmed);
+    const WAIT_OR_BLOCK_CUES: &[&str] = &[
+        "apakah anda ingin",
+        "apakah kamu ingin",
+        "mau saya lanjut",
+        "ingin saya lanjut",
+        "silakan pilih",
+        "pilih salah satu",
+        "mohon konfirmasi",
+        "butuh konfirmasi",
+        "mohon klarifikasi",
+        "butuh izin",
+        "diminta berhenti",
+        "please confirm",
+        "would you like",
+        "which option",
+        "let me know if",
+        "permission denied",
+        "tidak memiliki akses",
+        "tidak dapat dilanjutkan",
+        "cannot proceed",
+        "blocked by",
+    ];
+    WAIT_OR_BLOCK_CUES.iter().any(|kw| norm.contains(kw))
+}
+
+/// Susun pesan nudge lanjutan ringkas (adaptasi Hermes todo continuity, v0.5.60) ketika masih ada
+/// langkah `update_plan` berstatus `in_progress`/`pending`. Mengembalikan `None` bila semua `done`.
+pub fn build_incomplete_todo_nudge(steps: &[crate::tools::plan::PlanStep]) -> Option<String> {
+    let remaining: Vec<&crate::tools::plan::PlanStep> =
+        steps.iter().filter(|s| s.status != "done").collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    let total = steps.len();
+    let rem_count = remaining.len();
+    let mut out = format!(
+        "[LANJUTKAN TODO BELUM SELESAI] Masih ada {rem_count}/{total} tahap rencana yang belum selesai:"
+    );
+    for s in remaining.iter().take(6) {
+        out.push_str(&format!("\n{} {}", s.marker(), s.text));
+    }
+    if rem_count > 6 {
+        out.push_str(&format!("\n... (+{} tahap lainnya)", rem_count - 6));
+    }
+    out.push_str(
+        "\nLanjutkan eksekusi dan verifikasi tahap tersisa sekarang, lalu perbarui status tiap tahap \
+         menjadi `done` lewat `update_plan` sebelum menutup jawaban (berhenti lebih awal hanya bila \
+         butuh keputusan pengguna atau menemui hambatan nyata).",
+    );
+    Some(out)
+}
+
 /// Deteksi apakah pesan pengguna murni meminta pengiriman berkas hasil ke chat saat ini
 /// (mis. "Mana kirim kesini", "Kirim filenya") tanpa meminta edit/kode baru (v0.5.59).
 /// Menghindari suntikan ulang puluhan KB berkas kode lama ke `Role::System` saat hanya mengirim file.
@@ -2011,6 +2113,9 @@ async fn run_turn_inner(
     };
     let mut budget_checkpoint_injected = false;
     let mut convergence_notice_injected = false;
+    let mut incomplete_todo_nudges: usize = 0;
+    let mut last_todo_nudge_tool_calls: usize = 0;
+    let turn_requests_partial_stop = prompt_requests_partial_stop(user_prompt);
     let turn_requests_edit = mode == TurnMode::Execute && prompt_requests_file_change(user_prompt);
     // v0.5.49: bekukan blok rencana & direktif multi-tahap di awal giliran agar panggilan
     // `update_plan` di tengah giliran TIDAK memutasi `Role::System` (pesan #0) yang selama ini
@@ -3137,6 +3242,65 @@ async fn run_turn_inner(
         }
 
         if reply.tool_calls.is_empty() {
+            // v0.5.60 (adaptasi Hermes incomplete-todo continuity):
+            // Bila model berhenti di tengah jalan SETELAH melakukan aksi (`tool_calls_executed > 0`)
+            // sementara masih ada tahap `update_plan` berstatus `[>]`/`[ ]`, sisipkan nudge lanjutan
+            // terarah (maksimal `MAX_INCOMPLETE_TODO_NUDGES = 2` per giliran, dengan syarat ada progres
+            // tool baru di antara nudge, tidak aktif pada pertanyaan status/delivery/stop parsial/blocker,
+            // dan tidak memutasi `snapshot[0]` sehingga prompt cache tetap ~95% utuh!).
+            let near_deadline = ctx.turn_deadline.is_some_and(|dl| {
+                dl.saturating_duration_since(std::time::Instant::now())
+                    <= std::time::Duration::from_secs(ctx.turn_wrapup_window_secs.saturating_add(15))
+            });
+            let near_step_cap = has_step_cap && step + 1 >= max_steps;
+            let made_progress_since_nudge =
+                incomplete_todo_nudges == 0 || tool_calls_executed > last_todo_nudge_tool_calls;
+            if mode == TurnMode::Execute
+                && ctx.guard.enabled
+                && !status_only_turn
+                && !pure_delivery_turn
+                && !turn_requests_partial_stop
+                && tool_calls_executed > 0
+                && incomplete_todo_nudges < MAX_INCOMPLETE_TODO_NUDGES
+                && made_progress_since_nudge
+                && !near_deadline
+                && !near_step_cap
+                && !reply_awaits_user_or_blocked(&reply.text)
+            {
+                let maybe_nudge = ctx
+                    .plan_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| build_incomplete_todo_nudge(&st));
+                if let Some(nudge_text) = maybe_nudge {
+                    incomplete_todo_nudges += 1;
+                    last_todo_nudge_tool_calls = tool_calls_executed;
+                    if registry.get("update_plan").is_some()
+                        && active_toolsets.insert("plan".to_string())
+                    {
+                        tools = crate::tools::toolsets::active_tool_specs_for_turn(
+                            registry,
+                            &active_toolsets,
+                            &loaded_mcp_tools,
+                            mode,
+                            lean_resume,
+                        );
+                    }
+                    let info_note = format!(
+                        "✦ Masih ada tahap rencana belum selesai — melanjutkan otomatis ({incomplete_todo_nudges}/{MAX_INCOMPLETE_TODO_NUDGES})…"
+                    );
+                    match &ui {
+                        Some(tx) => {
+                            let _ = tx.send(UiEvent::Info(info_note)).await;
+                        }
+                        None => eprintln!("[selen] {info_note}"),
+                    }
+                    let nudge_msg = Message::text(Role::User, nudge_text);
+                    persist_message(ctx, &nudge_msg);
+                    messages.push(nudge_msg);
+                    continue;
+                }
+            }
             // Gerbang verifikasi deterministik (v0.5.24 — putaran refleksi self-correction DIHAPUS):
             // tempelkan baris status faktual penutup secara programatis tanpa pernah memicu putaran
             // model tambahan di dalam giliran yang sama. Jawaban akhir dikirim tepat satu kali.
