@@ -206,6 +206,19 @@ pub fn parse_openai_usage(u: &Value) -> Usage {
 pub fn effective_openai_max_output_tokens(model: &str, configured: u32) -> u32 {
     let m = model.trim().to_ascii_lowercase();
     let is_high_output_reasoning = m.contains("thinking")
+        || m.contains("reasoner")
+        || m.contains("deepseek")
+        || m.contains("-r1")
+        || m.contains("/r1")
+        || m.contains("step-3")
+        || m.contains("stepfun")
+        || m.contains("qwen3")
+        || m.contains("qwq")
+        || m.contains("kimi")
+        || m.contains("glm-4")
+        || m.contains("glm-5")
+        || m.contains("longcat")
+        || m.contains("minimax")
         || m.contains("neon")
         || m.contains("hydrogen")
         || m.contains("gemini-2.5")
@@ -216,6 +229,8 @@ pub fn effective_openai_max_output_tokens(model: &str, configured: u32) -> u32 {
         || m.contains("claude-opus-5")
         || m.contains("claude-4")
         || m.contains("claude-5")
+        || m.contains("sonnet")
+        || m.contains("opus")
         || m.contains("gpt-5")
         || m.contains("o3")
         || m.contains("o4");

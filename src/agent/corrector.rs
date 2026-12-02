@@ -1150,7 +1150,23 @@ fn is_single_verification_shell_cmd(part: &str) -> bool {
         }
     }
     // Skrip repro / eksekusi tes langsung (`python repro.py`, `python -c "assert ..."`, `node hitung_total.js`, dll.)
+    // v0.5.53: kecualikan probe lingkungan baca-saja (`python3 -c "import pptx"`, `node -e "require(...)"` tanpa
+    // `assert`/`test`/`exit`/`unittest`/`pytest`, serta loop `for ... command -v`) agar tidak memicu false-positive
+    // `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]`.
+    if lower.contains("command -v") || lower.starts_with("for ") {
+        return false;
+    }
     if matches!(head, "python" | "node") {
+        let is_pure_import_probe = (lower.contains(" -c ") || lower.contains(" -e "))
+            && (lower.contains("import ") || lower.contains("require("))
+            && !lower.contains("assert")
+            && !lower.contains("unittest")
+            && !lower.contains("pytest")
+            && !lower.contains("test")
+            && !lower.contains("exit(");
+        if is_pure_import_probe {
+            return false;
+        }
         let runs_script_or_eval = lower.contains(".py")
             || lower.contains(".js")
             || lower.contains(".mjs")

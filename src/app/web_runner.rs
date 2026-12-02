@@ -107,7 +107,13 @@ impl WebChatExecutor for NativeWebExecutor {
                 if let Some(syn) = sanitize_interrupted_messages(&mut loaded) {
                     let _ = self.store.save_message(existing, &syn);
                 }
-                (existing.to_string(), loaded, true)
+                // v0.5.53: jangan perlakukan setiap pesan lanjutan aktif di Web UI (mis. "Lanjutkan"
+                // atau "Kirim kesini") sebagai sesi dingin `is_resumed_session = true`, karena itu
+                // mengaktifkan `lean_resume` yang meringkas hasil tool/skill baru saja & memecah cache!
+                // Hanya aktifkan mode cold-resume bila riwayat memang sudah besar (>60 pesan atau >28k token).
+                let cold_resume = loaded.len() > 60
+                    || selencode::agent::context::estimate_tokens(&loaded) > 28_000;
+                (existing.to_string(), loaded, cold_resume)
             }
             None => {
                 let title = selencode::store::summarize_prompt_title(&req.message);

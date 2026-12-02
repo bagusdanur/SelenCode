@@ -1882,6 +1882,8 @@ async fn run_turn_inner(
         let mut empty_reply_retries: usize = 0;
         let mut empty_retry_nudge = false;
         let mut empty_retry_slow_drop = false;
+        let mut length_truncation_retries: usize = 0;
+        let mut length_retry_nudge = false;
         let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
         let empty_retry_limit = ctx.guard.empty_reply_max_retries;
         let mut call_reasoning: Option<(String, Option<String>)> = None;
@@ -2038,6 +2040,15 @@ async fn run_turn_inner(
                      Berikan jawaban langsung yang ringkas atau panggil tool yang diperlukan untuk melangkah maju."
                 };
                 snapshot.push(Message::text(Role::User, nudge_text.to_string()));
+            } else if length_retry_nudge {
+                snapshot.push(Message::text(
+                    Role::User,
+                    "[Lanjutkan — Terpotong Batas Token Keluaran (length)] Respons sebelumnya menyentuh batas \
+                     `max_output_tokens` (`finish_reason=length`) sehingga terpotong sebelum selesai. \
+                     JANGAN menulis seluruh berkas/skrip panjang atau jawaban raksasa sekaligus dalam satu panggilan; \
+                     pecah menjadi beberapa berkas/modul kecil (maks ~100–120 baris per `write_file`) dan kerjakan satu bagian kecil dulu."
+                        .to_string(),
+                ));
             }
             // Tahap 0 — Instrumentasi rincian estimasi token per komponen dari snapshot AKTUAL yang dikirim!
             let breakdown = analyze_token_breakdown(&snapshot, &tools, registry.names().len());
@@ -2256,6 +2267,58 @@ async fn run_turn_inner(
                                 },
                             );
                         }
+                    }
+                    // v0.5.53: Auto-recovery 1x untuk `finish_reason=length` / tool call terpotong `_raw`
+                    // agar model reasoning yang mencoba menulis 1 skrip raksasa langsung diarahkan memecah
+                    // jadi modul kecil di dalam giliran yang sama tanpa memutus sesi ke user.
+                    let is_len_cut = has_truncated_tool_call(&r)
+                        || (r.tool_calls.is_empty()
+                            && is_output_length_truncated(r.finish_reason.as_deref()));
+                    if is_len_cut && length_truncation_retries < 1 {
+                        length_truncation_retries += 1;
+                        length_retry_nudge = true;
+                        let (act_in, act_out) = r
+                            .usage
+                            .map(|u| (u.input_tokens, u.output_tokens))
+                            .unwrap_or((0, 0));
+                        let fr_str = r.finish_reason.clone().unwrap_or_else(|| "length".into());
+                        if let Some(u) = r.usage {
+                            turn_usage.input_tokens += u.input_tokens;
+                            turn_usage.output_tokens += u.output_tokens;
+                            turn_usage.cache_read_tokens += u.cache_read_tokens;
+                            turn_usage.cache_write_tokens += u.cache_write_tokens;
+                            have_usage = true;
+                        }
+                        persist_usage_kind(ctx, provider.model_name(), r.usage, "main");
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let _ = store.record_assistant_attempt(
+                                &crate::store::AssistantAttemptRecord {
+                                    id: 0,
+                                    session_id: sid.clone(),
+                                    step_idx: step + 1,
+                                    attempt_idx: length_truncation_retries,
+                                    model: provider.model_name().to_string(),
+                                    finish_reason: fr_str,
+                                    input_tokens: act_in,
+                                    output_tokens: act_out,
+                                    outcome: "length_retry".to_string(),
+                                    backoff_ms: 0,
+                                    detail: "auto-recovery: pecah jadi modul kecil setelah finish_reason=length".to_string(),
+                                    created_at: String::new(),
+                                },
+                            );
+                        }
+                        let note = format!(
+                            "✦ Respons menyentuh batas token keluaran (langkah {}) — memecah jadi langkah lebih kecil otomatis (1/1)…",
+                            step + 1
+                        );
+                        match &ui {
+                            Some(tx) => {
+                                let _ = tx.send(UiEvent::Info(note)).await;
+                            }
+                            None => eprintln!("[selen] {note}"),
+                        }
+                        continue;
                     }
                     break (r, breakdown);
                 }

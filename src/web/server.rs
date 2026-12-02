@@ -588,6 +588,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .with_header("Set-Cookie", build_logout_cookie())
         }
         ("GET", "/api/status") => handle_status(req, state),
+        ("POST", "/api/command") => handle_web_command(req, state),
         ("POST", "/api/models") => handle_post_models(req, state),
         ("GET", "/api/providers") => handle_get_providers(state),
         ("POST", "/api/providers") => handle_post_providers(req, state),
@@ -1273,6 +1274,333 @@ fn handle_login(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         .with_header("Set-Cookie", build_login_cookie(expected, is_https))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebCommandBody {
+    command: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    cache_rem_secs: Option<u64>,
+}
+
+/// Tangani slash command `/` di Web UI tanpa memanggil LLM (0 token, ala Telegram/TUI, v0.5.53):
+/// `/help`, `/think [auto|low|medium|high|off]`, `/rewind [n]`, `/fork [judul]`,
+/// `/model [nama]`, `/usage`, `/status` / `/cache`, `/new`, `/plan`.
+fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let body: WebCommandBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Body JSON perintah tidak valid."}),
+            );
+        }
+    };
+    let raw = body.command.trim();
+    if !raw.starts_with('/') {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Perintah harus diawali '/'."}),
+        );
+    }
+    let mut parts = raw.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("").to_ascii_lowercase();
+    let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let clean_sid = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("draft-"));
+
+    match head.as_str() {
+        "/help" | "/?" => {
+            let reply = "\
+**Perintah Web UI SelenCode (`/`):**
+- `/think [auto|low|medium|high|off]` — atur tingkat penalaran model reasoning
+- `/rewind [n]` — mundurkan `n` giliran terakhir pada sesi aktif (default `1`)
+- `/fork [judul]` — buat cabang sesi baru dari titik percakapan saat ini
+- `/model [id_atau_nomor]` — lihat daftar model tersimpan atau ganti model aktif
+- `/usage` — ringkasan pemakaian token & cache sesi ini
+- `/status` atau `/cache` — status model aktif, `reasoning_effort`, & sisa jendela cache (TTL 300 dtk)
+- `/plan` — aktifkan / matikan mode Plan (baca-saja)
+- `/new` — mulai sesi percakapan baru yang bersih";
+            HttpResponse::ok_json(&json!({ "ok": true, "command": "/help", "reply": reply }))
+        }
+        "/think" | "/reasoning" => {
+            let Ok(mut cfg) = state.app_config.lock() else {
+                return HttpResponse::json_status(500, "Internal Server Error", &json!({"error": "Config lock gagal"}));
+            };
+            if let Some(a) = arg {
+                let low = a.to_ascii_lowercase();
+                let next = match low.as_str() {
+                    "auto" | "default" | "off" | "none" | "reset" => None,
+                    "low" | "l" => Some("low".to_string()),
+                    "medium" | "med" | "m" => Some("medium".to_string()),
+                    "high" | "h" => Some("high".to_string()),
+                    _ => {
+                        return HttpResponse::ok_json(&json!({
+                            "ok": false,
+                            "command": "/think",
+                            "reply": format!("Nilai `/think` tidak dikenal: `{a}`. Gunakan: `auto`, `low`, `medium`, `high`, atau `off`.")
+                        }));
+                    }
+                };
+                cfg.agent.reasoning_effort = next.clone();
+                let _ = persist_app_config(state, &cfg);
+                let eff_label = next.as_deref().unwrap_or("auto");
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/think",
+                    "reasoningEffort": eff_label,
+                    "reply": format!("Tingkat penalaran (`reasoning_effort`) diubah ke **`{eff_label}`** (tersimpan & langsung aktif untuk giliran berikutnya).")
+                }))
+            } else {
+                let cur = cfg.agent.reasoning_effort.as_deref().unwrap_or("auto");
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/think",
+                    "reasoningEffort": cur,
+                    "reply": format!("Tingkat penalaran aktif: **`{cur}`**.\nUbah lewat `/think low`, `/think medium`, `/think high`, atau `/think auto`.")
+                }))
+            }
+        }
+        "/rewind" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rewind",
+                    "reply": "Belum ada sesi tersimpan untuk dimundurkan."
+                }));
+            };
+            let steps: usize = match arg {
+                None => 1,
+                Some(s) => match s.parse::<usize>().ok().filter(|&n| n >= 1) {
+                    Some(n) => n,
+                    None => {
+                        return HttpResponse::ok_json(&json!({
+                            "ok": false,
+                            "command": "/rewind",
+                            "reply": "Argumen `/rewind` harus bilangan bulat >= 1 (mis. `/rewind 1` atau `/rewind 2`)."
+                        }));
+                    }
+                },
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rewind",
+                    "reply": "Sesi tidak ditemukan."
+                }));
+            };
+            if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+            }
+            match state.store.rewind_session(sid, steps) {
+                Ok(out) if out.removed_messages == 0 => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/rewind",
+                    "reply": "Tidak ada giliran percakapan untuk dimundurkan."
+                })),
+                Ok(out) => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/rewind",
+                    "reloadSession": true,
+                    "refreshSessions": true,
+                    "reply": format!(
+                        "Percakapan dimundurkan **{} giliran** ({} pesan dihapus, sisa {} giliran).",
+                        out.removed_turns, out.removed_messages, out.remaining_turns
+                    )
+                })),
+                Err(e) => HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rewind",
+                    "reply": format!("Gagal memundurkan sesi: {e}")
+                })),
+            }
+        }
+        "/fork" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/fork",
+                    "reply": "Kirim minimal 1 pesan dulu sebelum membuat cabang sesi (`/fork`)."
+                }));
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/fork",
+                    "reply": "Sesi sumber tidak ditemukan."
+                }));
+            };
+            if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+            }
+            match state.store.fork_session(sid, None, arg) {
+                Ok((new_id, count, title)) => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/fork",
+                    "switchSessionId": new_id,
+                    "refreshSessions": true,
+                    "reply": format!("Cabang sesi baru dibuat: **{title}** (`{count}` pesan disalin, sesi sumber tetap utuh).")
+                })),
+                Err(e) => HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/fork",
+                    "reply": format!("Gagal membuat cabang sesi: {e}")
+                })),
+            }
+        }
+        "/model" => {
+            let Ok(mut cfg) = state.app_config.lock() else {
+                return HttpResponse::json_status(500, "Internal Server Error", &json!({"error": "Config lock gagal"}));
+            };
+            let prov = cfg.default_provider.clone();
+            let Some(pcfg) = cfg.providers.get_mut(&prov) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/model",
+                    "reply": "Provider aktif belum dikonfigurasi."
+                }));
+            };
+            let mut list = pcfg.models.clone();
+            if !pcfg.model.trim().is_empty() && !list.iter().any(|m| m == &pcfg.model) {
+                list.insert(0, pcfg.model.clone());
+            }
+            if let Some(target) = arg {
+                let picked = if let Ok(idx) = target.parse::<usize>() {
+                    if idx >= 1 && idx <= list.len() {
+                        Some(list[idx - 1].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    list.iter()
+                        .find(|m| m.eq_ignore_ascii_case(target))
+                        .or_else(|| {
+                            let low = target.to_ascii_lowercase();
+                            list.iter().find(|m| m.to_ascii_lowercase().contains(&low))
+                        })
+                        .cloned()
+                };
+                if let Some(model_id) = picked {
+                    pcfg.model = model_id.clone();
+                    let _ = persist_app_config(state, &cfg);
+                    let snap = build_models_snapshot_json(&cfg, Some(&prov), None, None, None);
+                    HttpResponse::ok_json(&json!({
+                        "ok": true,
+                        "command": "/model",
+                        "syncModels": snap,
+                        "reply": format!("Model aktif diubah ke **`{model_id}`** (provider `{prov}`).")
+                    }))
+                } else {
+                    HttpResponse::ok_json(&json!({
+                        "ok": false,
+                        "command": "/model",
+                        "reply": format!("Model `{target}` tidak ditemukan di daftar tersimpan `{prov}`. Ketik `/model` untuk melihat nomor & daftar model.")
+                    }))
+                }
+            } else {
+                let mut lines = vec![format!("**Model aktif (`{prov}`):** `{}`", pcfg.model)];
+                for (i, m) in list.iter().enumerate() {
+                    let mark = if *m == pcfg.model { " *(aktif)*" } else { "" };
+                    lines.push(format!("{}. `{m}`{mark}", i + 1));
+                }
+                lines.push("Ganti cepat: `/model <nomor>` atau `/model <nama>`.".to_string());
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/model",
+                    "reply": lines.join("\n")
+                }))
+            }
+        }
+        "/usage" => {
+            let sid = clean_sid.unwrap_or("");
+            let (sin, sout) = if !sid.is_empty() {
+                state.store.total_usage(sid).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let (cr, cw) = if !sid.is_empty() {
+                state.store.total_cache_usage(sid).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let hit_pct = if sin > 0 {
+                (cr as f64 * 100.0) / (sin as f64)
+            } else {
+                0.0
+            };
+            let reply = if sid.is_empty() {
+                "Belum ada pemakaian token pada sesi draft ini.".to_string()
+            } else {
+                format!(
+                    "**Pemakaian Token Sesi Ini:**\n- Input: `{sin}` token\n- Output: `{sout}` token\n- Cache Read: `{cr}` token ({hit_pct:.1}%)\n- Cache Write: `{cw}` token"
+                )
+            };
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/usage",
+                "reply": reply
+            }))
+        }
+        "/status" | "/cache" => {
+            let cfg = state
+                .app_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| Config::empty());
+            let prov = cfg.default_provider.clone();
+            let model = cfg
+                .providers
+                .get(&prov)
+                .map(|p| p.model.clone())
+                .unwrap_or_else(|| state.cfg.active_model.clone());
+            let eff = cfg.agent.reasoning_effort.as_deref().unwrap_or("auto");
+            let cache_str = match body.cache_rem_secs {
+                Some(rem) if rem > 0 => format!("hangat — sisa {}m {:02}s (TTL 300 dtk)", rem / 60, rem % 60),
+                _ => "dingin / belum disentuh di tab ini (TTL 300 dtk)".to_string(),
+            };
+            let cwd_disp = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let reply = format!(
+                "**Status SelenCode v{}:**\n- Provider / Model: `{prov}` / `{model}`\n- Reasoning Effort (`/think`): `{eff}`\n- Prompt Cache: {cache_str}\n- Workspace: `{cwd_disp}`",
+                env!("CARGO_PKG_VERSION")
+            );
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/status",
+                "reply": reply
+            }))
+        }
+        "/new" | "/clear" => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "command": "/new",
+            "newSession": true,
+            "reply": "Memulai sesi percakapan baru yang bersih."
+        })),
+        "/plan" => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "command": "/plan",
+            "togglePlan": true,
+            "reply": "Mode Plan diubah."
+        })),
+        other => HttpResponse::ok_json(&json!({
+            "ok": false,
+            "command": other,
+            "reply": format!("Perintah `{other}` tidak dikenal di Web UI. Ketik `/help` untuk melihat daftar perintah yang tersedia.")
+        })),
+    }
+}
+
 fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
     let auth = build_auth_status(
         req.peer_addr.ip(),
@@ -1372,7 +1700,8 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "reasoningControl": true,
             "sessionFork": true,
             "sessionRewind": true,
-            "cacheTtlClock": true
+            "cacheTtlClock": true,
+            "slashCommands": true
         }
     }))
 }
@@ -1662,7 +1991,7 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
         return HttpResponse::not_found();
     };
     let raw_msgs = state.store.load_messages(&info.id).unwrap_or_default();
-    let messages = project_messages_for_web(&raw_msgs, &info.created_at);
+    let messages = project_messages_for_web(&raw_msgs, &info.created_at, &info.cwd);
     let mut improvements: Vec<Value> = Vec::new();
     if let Ok(rows) = state.store.list_session_improvements(&info.id) {
         for (idx, (rid, report, ts)) in rows.into_iter().enumerate() {
@@ -1701,9 +2030,64 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
     }))
 }
 
-fn project_messages_for_web(raw: &[Message], fallback_ts: &str) -> Vec<Value> {
+fn project_messages_for_web(raw: &[Message], fallback_ts: &str, session_cwd: &str) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut pending_files: Vec<Value> = Vec::new();
+    let cwd_path = PathBuf::from(session_cwd);
+    let data_root = selen_data_root();
+    let mut file_seq = 0usize;
+
     for (idx, m) in raw.iter().enumerate() {
+        // Kumpulkan berkas yang dikirim via tool `send_file` agar kartu unduh tetap tampil
+        // meski halaman Web UI di-refresh atau sesi lama dibuka ulang (v0.5.53).
+        if m.role == Role::Assistant {
+            for b in &m.content {
+                if let Block::ToolUse { name, args, .. } = b {
+                    if name == "send_file" {
+                        if let Some(raw_p) = args.get("path").and_then(|v| v.as_str()) {
+                            let caption = args
+                                .get("caption")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            if let Ok((canon, size_bytes, is_image)) =
+                                validate_send_file_target_in_workspaces(
+                                    raw_p,
+                                    &cwd_path,
+                                    &[],
+                                    &data_root,
+                                    TELEGRAM_MAX_FILE_BYTES,
+                                )
+                            {
+                                file_seq += 1;
+                                let fname = canon
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("berkas")
+                                    .to_string();
+                                let mime = guess_download_mime(&canon).to_string();
+                                let dl_url = format!(
+                                    "/api/files/download?path={}&cwd={}",
+                                    percent_encode_simple(raw_p),
+                                    percent_encode_simple(session_cwd)
+                                );
+                                pending_files.push(json!({
+                                    "id": format!("hist-file-{idx}-{file_seq}"),
+                                    "name": fname,
+                                    "sizeBytes": size_bytes,
+                                    "mimeType": mime,
+                                    "isImage": is_image,
+                                    "downloadUrl": dl_url,
+                                    "caption": caption
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let role = match m.role {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -1721,12 +2105,16 @@ fn project_messages_for_web(raw: &[Message], fallback_ts: &str) -> Vec<Value> {
         if text.trim().is_empty() {
             continue;
         }
-        out.push(json!({
+        let mut msg_obj = json!({
             "id": format!("m-{idx}"),
             "role": role,
             "content": text,
             "timestamp": fallback_ts
-        }));
+        });
+        if role == "assistant" && !pending_files.is_empty() {
+            msg_obj["files"] = Value::Array(std::mem::take(&mut pending_files));
+        }
+        out.push(msg_obj);
     }
     out
 }
