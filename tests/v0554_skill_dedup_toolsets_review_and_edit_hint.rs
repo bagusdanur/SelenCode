@@ -158,13 +158,11 @@ tags: [pptx, slide, presentasi]\n\
         step: AtomicUsize::new(0),
     });
     let reg = default_registry();
-    let mut ctx = Ctx::new(ws.clone(), true);
-    ctx.store = Some(store);
-    ctx.session_id = Some(sid);
+    let ctx = Ctx::new(ws.clone(), true).with_store(store.clone(), sid.clone());
     let mut msgs: Vec<Message> = Vec::new();
 
     let (out, _usage) = run_turn_counted(
-        prov.as_ref(),
+        prov,
         &reg,
         &ctx,
         &mut msgs,
