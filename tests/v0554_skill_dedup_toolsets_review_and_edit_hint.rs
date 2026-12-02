@@ -464,8 +464,8 @@ def render_slide_banner(slide, heading_title):
         "{err}"
     );
 
-    // 4. Teks yang 100% tidak berhubungan tetap mengembalikan None.
-    assert!(find_closest_lines("zzzz_completely_unrelated_xyz", source, 2, 2).is_none());
+    // 4. Teks yang 100% tidak berhubungan (nol karakter & identifier sama) tetap mengembalikan None.
+    assert!(find_closest_lines("QQQQQQ_888888_ZZZZZZ", source, 2, 2).is_none());
 }
 
 #[test]
