@@ -2171,9 +2171,22 @@ fn submit(
             );
         }
         SlashCommand::Unknown(name) => {
-            app.error(format!(
-                "Perintah /{name} tidak dikenal. Ketik /help atau / untuk melihat daftar perintah."
-            ));
+            if let Some(exp) =
+                crate::custom_commands::expand_custom_command(std::path::Path::new(&app.cwd), &text)
+            {
+                app.info(format!("Menjalankan perintah kustom /{} ({})", exp.name, exp.scope));
+                app.push_user(&text);
+                if app.plan_next {
+                    app.plan_next = false;
+                    send_cmd(app, cmd_tx, TuiCommand::PromptPlan(exp.prompt));
+                } else {
+                    send_cmd(app, cmd_tx, TuiCommand::Prompt(exp.prompt));
+                }
+            } else {
+                app.error(format!(
+                    "Perintah /{name} tidak dikenal. Ketik /help atau / untuk melihat daftar perintah."
+                ));
+            }
         }
         SlashCommand::NotCommand => {
             // Interupsi mulus ala SelenCode: saat Selena sibuk, mengirim pesan

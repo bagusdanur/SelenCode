@@ -1633,6 +1633,7 @@ async fn handle_telegram_chat_message(
         return Ok(());
     }
 
+    let mut text = text;
     match parse_slash_command(&text) {
         SlashCommand::Help => {
             tg.send_menu_markup(chat_id, &help_menu_markup()).await?;
@@ -2166,12 +2167,18 @@ async fn handle_telegram_chat_message(
             return Ok(());
         }
         SlashCommand::Unknown(name) => {
-            tg.send_message(
-                chat_id,
-                &format!("Perintah /{name} tidak dikenal. Ketik /help untuk daftar perintah."),
-            )
-            .await?;
-            return Ok(());
+            if let Some(exp) =
+                selencode::custom_commands::expand_custom_command(&s.ctx.cwd, &text)
+            {
+                text = exp.prompt;
+            } else {
+                tg.send_message(
+                    chat_id,
+                    &format!("Perintah /{name} tidak dikenal. Ketik /help untuk daftar perintah."),
+                )
+                .await?;
+                return Ok(());
+            }
         }
         SlashCommand::NotCommand => {}
     }

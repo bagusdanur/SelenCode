@@ -592,6 +592,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .with_header("Set-Cookie", build_logout_cookie())
         }
         ("GET", "/api/status") => handle_status(req, state),
+        ("GET", "/api/commands") => handle_list_custom_commands(req, state),
         ("POST", "/api/command") => handle_web_command(req, state),
         ("POST", "/api/models") => handle_post_models(req, state),
         ("GET", "/api/providers") => handle_get_providers(state),
@@ -599,8 +600,34 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         ("POST", "/api/uploads") => handle_post_upload(req, state),
         ("GET", "/api/files/download") => handle_file_download(req, state),
         ("GET", "/api/runs/active") => handle_active_runs(req, state),
+        ("GET", "/api/sessions/search") => handle_search_sessions(req, state),
         ("GET", "/api/sessions") => handle_list_sessions(req, state),
         ("POST", "/api/sessions/new") => handle_new_session(req, state),
+        ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/rename") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/rename")
+                .trim();
+            handle_rename_session(req, id, state)
+        }
+        ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/delete") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/delete")
+                .trim();
+            handle_delete_session(id, state)
+        }
+        ("DELETE", p) if p.starts_with("/api/sessions/") => {
+            let id = p.trim_start_matches("/api/sessions/").trim();
+            handle_delete_session(id, state)
+        }
+        ("GET", p) if p.starts_with("/api/sessions/") && p.ends_with("/export") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/export")
+                .trim();
+            handle_export_session_md(id, state)
+        }
         ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/fork") => {
             let id = p
                 .trim_start_matches("/api/sessions/")
@@ -1329,10 +1356,13 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
 - `/undo` — pulihkan berkas disk dari checkpoint giliran terakhir (0 token)
 - `/rewind [n]` — mundurkan `n` giliran terakhir pada riwayat chat (default `1`)
 - `/fork [judul]` — buat cabang sesi baru dari titik percakapan saat ini
+- `/rename <judul>` — ubah judul sesi aktif saat ini (0 token)
+- `/export` — unduh transkrip sesi aktif sebagai berkas Markdown `.md`
 - `/diff` — lihat ringkasan `git diff` & perubahan berkas di workspace aktif
 - `/compact` — kompres konteks sesi secara deterministik untuk hemat token (0 token)
 - `/skills` — lihat daftar skill terpasang di workspace & direktori pengguna
 - `/memory` — lihat catatan memori & profil persisten yang tersimpan
+- `/commands` — lihat daftar perintah kustom (`.selencode/commands/*.md`)
 - `/model [id_atau_nomor]` — lihat daftar model tersimpan atau ganti model aktif
 - `/usage` — ringkasan token, Cache Hit %, dan rincian per model sesi ini
 - `/status` atau `/cache` — status model, `reasoning_effort`, checkpoint `/undo`, & TTL cache
@@ -1916,11 +1946,136 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "togglePlan": true,
             "reply": "Mode Plan diubah."
         })),
-        other => HttpResponse::ok_json(&json!({
-            "ok": false,
-            "command": other,
-            "reply": format!("Perintah `{other}` tidak dikenal di Web UI. Ketik `/help` untuk melihat daftar perintah yang tersedia.")
-        })),
+        "/rename" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rename",
+                    "reply": "Belum ada sesi tersimpan untuk diubah judulnya."
+                }));
+            };
+            let Some(new_title) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rename",
+                    "reply": "Sertakan judul baru, contoh: `/rename Audit API Pembayaran`."
+                }));
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rename",
+                    "reply": "Sesi tidak ditemukan."
+                }));
+            };
+            if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+            }
+            let clipped: String = new_title.chars().take(120).collect();
+            match state.store.update_session_title(sid, &clipped) {
+                Ok(()) => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/rename",
+                    "refreshSessions": true,
+                    "renamedTitle": clipped,
+                    "reply": format!("Judul sesi diubah menjadi **{clipped}**.")
+                })),
+                Err(e) => HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/rename",
+                    "reply": format!("Gagal mengubah judul sesi: {e}")
+                })),
+            }
+        }
+        "/export" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/export",
+                    "reply": "Belum ada sesi tersimpan untuk diekspor ke Markdown."
+                }));
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/export",
+                    "reply": "Sesi tidak ditemukan."
+                }));
+            };
+            if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+            }
+            let url = format!("/api/sessions/{sid}/export");
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/export",
+                "exportUrl": url,
+                "reply": format!("Transkrip Markdown siap diunduh: [Unduh Markdown]({url}).")
+            }))
+        }
+        "/commands" => {
+            let ws_raw = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    clean_sid
+                        .and_then(|sid| state.store.session_by_id(sid).ok().flatten())
+                        .map(|s| s.cwd)
+                })
+                .unwrap_or_else(|| state.cfg.default_workspace.to_string_lossy().to_string());
+            let allowed_ws = match resolve_allowed_workspace(&ws_raw, &state.allowed_workspaces) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                }
+            };
+            let cmds = crate::custom_commands::list_custom_commands(&allowed_ws);
+            let reply = if cmds.is_empty() {
+                "Belum ada perintah kustom.\nBuat file Markdown di `.selencode/commands/<nama>.md` (atau `~/.selencode/commands/<nama>.md`), lalu panggil dengan `/<nama> [argumen]`.".to_string()
+            } else {
+                let mut lines = vec![format!("**Perintah Kustom ({}):**", cmds.len())];
+                for c in cmds.iter().take(40) {
+                    let arg_hint = if c.takes_args { " [argumen]" } else { "" };
+                    lines.push(format!("- `/{}{}` *({})* — {}", c.name, arg_hint, c.scope, c.description));
+                }
+                lines.join("\n")
+            };
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/commands",
+                "reply": reply
+            }))
+        }
+        other => {
+            let ws_raw = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    clean_sid
+                        .and_then(|sid| state.store.session_by_id(sid).ok().flatten())
+                        .map(|s| s.cwd)
+                })
+                .unwrap_or_else(|| state.cfg.default_workspace.to_string_lossy().to_string());
+            if let Ok(allowed_ws) = resolve_allowed_workspace(&ws_raw, &state.allowed_workspaces) {
+                if let Some(exp) = crate::custom_commands::expand_custom_command(&allowed_ws, raw) {
+                    return HttpResponse::ok_json(&json!({
+                        "ok": true,
+                        "command": format!("/{}", exp.name),
+                        "runPrompt": exp.prompt,
+                        "reply": format!("Menjalankan perintah kustom `/{}` *({})*.", exp.name, exp.scope)
+                    }));
+                }
+            }
+            HttpResponse::ok_json(&json!({
+                "ok": false,
+                "command": other,
+                "reply": format!("Perintah `{other}` tidak dikenal di Web UI. Ketik `/help` atau `/commands` untuk melihat daftar perintah yang tersedia.")
+            }))
+        }
     }
 }
 
@@ -2024,7 +2179,10 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "sessionFork": true,
             "sessionRewind": true,
             "cacheTtlClock": true,
-            "slashCommands": true
+            "slashCommands": true,
+            "sessionSearch": true,
+            "sessionManage": true,
+            "customCommands": true
         }
     }))
 }
@@ -2307,6 +2465,338 @@ fn handle_rewind_session(req: &HttpRequest, session_id: &str, state: &SharedStat
             &json!({"error": format!("Gagal memundurkan sesi: {e}")}),
         ),
     }
+}
+
+#[derive(Deserialize)]
+struct RenameSessionBody {
+    title: String,
+}
+
+fn handle_list_custom_commands(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let ws_raw = req
+        .query
+        .get("cwd")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.cfg.default_workspace.to_string_lossy().to_string());
+    let allowed_ws = match resolve_allowed_workspace(&ws_raw, &state.allowed_workspaces) {
+        Ok(p) => p,
+        Err(_) => state.cfg.default_workspace.clone(),
+    };
+    let cmds = crate::custom_commands::list_custom_commands(&allowed_ws);
+    let items: Vec<Value> = cmds
+        .into_iter()
+        .map(|c| {
+            json!({
+                "cmd": format!("/{}", c.name),
+                "name": c.name,
+                "args": if c.takes_args { "[argumen]" } else { "" },
+                "desc": c.description,
+                "scope": c.scope,
+                "autoSubmit": !c.takes_args,
+                "custom": true
+            })
+        })
+        .collect();
+    HttpResponse::ok_json(&json!({ "commands": items }))
+}
+
+fn handle_search_sessions(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let q = req
+        .query
+        .get("q")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if q.is_empty() {
+        return HttpResponse::ok_json(&json!({ "query": "", "results": [] }));
+    }
+    let scope = req
+        .query
+        .get("scope")
+        .map(|s| s.as_str())
+        .unwrap_or("all");
+    let cwd_filter = if scope == "sandbox" {
+        let req_cwd = req
+            .query
+            .get("cwd")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        req_cwd
+    } else {
+        None
+    };
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    // 1. Cari isi pesan lintas sesi dengan FTS5 (0 token LLM)
+    if let Ok(hits) = state.store.search_sessions_fts(q, None, 10) {
+        for h in hits {
+            if let Ok(Some(info)) = state.store.session_by_id(&h.session_id) {
+                if resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces).is_err() {
+                    continue;
+                }
+                if let Some(ref cf) = cwd_filter {
+                    let norm_cf = normalize_sandbox_path(Path::new(cf))
+                        .to_string_lossy()
+                        .to_string();
+                    if !paths_match_workspace(&info.cwd, &norm_cf) {
+                        continue;
+                    }
+                }
+                if seen_ids.insert(info.id.clone()) {
+                    results.push(json!({
+                        "id": info.id,
+                        "title": info.title,
+                        "cwd": info.cwd,
+                        "provider": info.provider,
+                        "model": info.model,
+                        "createdAt": info.created_at,
+                        "snippet": h.snippet,
+                        "matchedRole": h.role
+                    }));
+                }
+            }
+        }
+    }
+
+    // 2. Lengkapi dengan kecocokan judul sesi agar pencarian 1-2 kata pendek tetap responsif
+    let q_low = q.to_ascii_lowercase();
+    if results.len() < 15 {
+        if let Ok(all) = state.store.list_all_sessions_with_counts(200) {
+            for (info, msg_count, _) in all {
+                if results.len() >= 15 {
+                    break;
+                }
+                if seen_ids.contains(&info.id) {
+                    continue;
+                }
+                if resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces).is_err() {
+                    continue;
+                }
+                if let Some(ref cf) = cwd_filter {
+                    let norm_cf = normalize_sandbox_path(Path::new(cf))
+                        .to_string_lossy()
+                        .to_string();
+                    if !paths_match_workspace(&info.cwd, &norm_cf) {
+                        continue;
+                    }
+                }
+                if info.title.to_ascii_lowercase().contains(&q_low)
+                    || info.model.to_ascii_lowercase().contains(&q_low)
+                {
+                    seen_ids.insert(info.id.clone());
+                    results.push(json!({
+                        "id": info.id,
+                        "title": info.title,
+                        "cwd": info.cwd,
+                        "provider": info.provider,
+                        "model": info.model,
+                        "createdAt": info.created_at,
+                        "messageCount": msg_count,
+                        "snippet": "",
+                        "matchedRole": "title"
+                    }));
+                }
+            }
+        }
+    }
+
+    HttpResponse::ok_json(&json!({ "query": q, "results": results }))
+}
+
+fn handle_rename_session(req: &HttpRequest, session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "ID sesi wajib diisi."}),
+        );
+    }
+    let body: RenameSessionBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Body JSON rename tidak valid."}),
+            );
+        }
+    };
+    let clean_title: String = body.title.trim().chars().take(120).collect();
+    if clean_title.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "Judul sesi tidak boleh kosong."}),
+        );
+    }
+    let Ok(Some(info)) = state.store.session_by_id(session_id) else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Sesi tidak ditemukan."}),
+        );
+    };
+    if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+        );
+    }
+    match state.store.update_session_title(session_id, &clean_title) {
+        Ok(()) => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "id": session_id,
+            "title": clean_title
+        })),
+        Err(e) => HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal mengubah judul sesi: {e}")}),
+        ),
+    }
+}
+
+fn handle_delete_session(session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({"error": "ID sesi wajib diisi."}),
+        );
+    }
+    let Ok(Some(info)) = state.store.session_by_id(session_id) else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Sesi tidak ditemukan."}),
+        );
+    };
+    if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+        );
+    }
+    // Jangan hapus sesi yang sedang aktif streaming agar tidak memutus run berjalan.
+    if let Ok(runs) = state.runs.lock() {
+        let is_running = runs.values().any(|r| {
+            r.snap
+                .lock()
+                .map(|s| !s.finished && s.session_id.as_deref() == Some(session_id))
+                .unwrap_or(false)
+        });
+        if is_running {
+            return HttpResponse::json_status(
+                409,
+                "Conflict",
+                &json!({"error": "Sesi sedang aktif berjalan — hentikan giliran terlebih dahulu sebelum menghapus."}),
+            );
+        }
+    }
+    match state.store.delete_session(session_id) {
+        Ok(deleted) => HttpResponse::ok_json(&json!({
+            "ok": true,
+            "id": session_id,
+            "deleted": deleted
+        })),
+        Err(e) => HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal menghapus sesi: {e}")}),
+        ),
+    }
+}
+
+fn handle_export_session_md(session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.is_empty() {
+        return HttpResponse::not_found();
+    }
+    let Ok(Some(info)) = state.store.session_by_id(session_id) else {
+        return HttpResponse::not_found();
+    };
+    if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({"error": msg, "code": "WORKSPACE_NOT_ALLOWED"}),
+        );
+    }
+    let msgs = state.store.load_messages(&info.id).unwrap_or_default();
+    let mut md = String::new();
+    md.push_str(&format!("# {}\n\n", info.title.trim()));
+    md.push_str(&format!("- **Session ID:** `{}`\n", info.id));
+    md.push_str(&format!("- **Provider / Model:** `{}` / `{}`\n", info.provider, info.model));
+    md.push_str(&format!("- **Workspace:** `{}`\n", info.cwd));
+    md.push_str(&format!("- **Dibuat:** `{}`\n\n---\n\n", info.created_at));
+
+    for m in &msgs {
+        match m.role {
+            Role::System => continue,
+            Role::User => {
+                let text: String = m
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text(t) if !t.trim().is_empty() => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !text.trim().is_empty() {
+                    md.push_str("## User\n\n");
+                    md.push_str(&crate::security::redact_secrets(text.trim()));
+                    md.push_str("\n\n");
+                }
+            }
+            Role::Assistant => {
+                let mut text_parts = Vec::new();
+                let mut tools_used = Vec::new();
+                for b in &m.content {
+                    match b {
+                        Block::Text(t) if !t.trim().is_empty() => text_parts.push(t.trim()),
+                        Block::ToolUse { name, .. } => tools_used.push(name.as_str()),
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() || !tools_used.is_empty() {
+                    md.push_str("## Selena\n\n");
+                    if !tools_used.is_empty() {
+                        md.push_str(&format!("_Tools: `{}`_\n\n", tools_used.join("`, `")));
+                    }
+                    if !text_parts.is_empty() {
+                        md.push_str(&crate::security::redact_secrets(&text_parts.join("\n\n")));
+                        md.push_str("\n\n");
+                    }
+                }
+            }
+            Role::Tool => continue,
+        }
+    }
+
+    let short_id: String = info
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(12)
+        .collect();
+    let filename = if short_id.is_empty() {
+        "selen-session.md".to_string()
+    } else {
+        format!("selen-{short_id}.md")
+    };
+    HttpResponse::ok_bytes(
+        "text/markdown; charset=utf-8",
+        md.into_bytes(),
+        "no-store",
+    )
+    .with_header(
+        "Content-Disposition",
+        format!("attachment; filename=\"{filename}\""),
+    )
 }
 
 fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse {

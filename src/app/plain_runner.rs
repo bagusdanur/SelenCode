@@ -458,9 +458,50 @@ pub(crate) async fn interactive_plain(
                 println!("{}", strip_menu_markup(&help_menu_markup()));
             }
             SlashCommand::Unknown(name) => {
-                eprintln!(
-                    "Perintah /{name} tidak dikenal. Ketik /help untuk daftar semua perintah."
-                );
+                if let Some(exp) =
+                    selencode::custom_commands::expand_custom_command(&s.ctx.cwd, line)
+                {
+                    println!("[perintah kustom /{} ({})]", exp.name, exp.scope);
+                    let cwd_str = s.ctx.cwd.to_string_lossy().to_string();
+                    let _ = s.store.set_cli_last_session(&cwd_str, &s.session_id);
+                    if plan_next {
+                        plan_next = false;
+                        match run_turn_mode(
+                            s.provider.clone(),
+                            &s.registry,
+                            &s.ctx,
+                            &mut s.messages,
+                            &exp.prompt,
+                            s.cfg.agent.max_steps,
+                            TurnMode::Plan,
+                        )
+                        .await
+                        {
+                            Ok(reply) => {
+                                if let Some(plan) = extract_plan(&reply) {
+                                    pending_plan = Some(plan);
+                                    println!("\nJalankan rencana ini? [y/n]");
+                                }
+                            }
+                            Err(e) => eprintln!("Error: {e}"),
+                        }
+                    } else if let Err(e) = run_turn(
+                        s.provider.clone(),
+                        &s.registry,
+                        &s.ctx,
+                        &mut s.messages,
+                        &exp.prompt,
+                        s.cfg.agent.max_steps,
+                    )
+                    .await
+                    {
+                        eprintln!("Error: {e}");
+                    }
+                } else {
+                    eprintln!(
+                        "Perintah /{name} tidak dikenal. Ketik /help untuk daftar semua perintah."
+                    );
+                }
             }
             SlashCommand::NotCommand => {
                 let cwd_str = s.ctx.cwd.to_string_lossy().to_string();

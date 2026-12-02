@@ -4,6 +4,7 @@ pub mod builtin_skills;
 pub mod config;
 pub mod context_index;
 pub mod cron;
+pub mod custom_commands;
 pub mod doctor;
 pub mod gateway_health;
 pub mod hooks;
