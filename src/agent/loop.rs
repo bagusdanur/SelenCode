@@ -2272,7 +2272,7 @@ async fn run_turn_inner(
                     // agar model reasoning yang mencoba menulis 1 skrip raksasa langsung diarahkan memecah
                     // jadi modul kecil di dalam giliran yang sama tanpa memutus sesi ke user.
                     let is_len_cut = has_truncated_tool_call(&r)
-                        || (r.tool_calls.is_empty()
+                        || (!r.text.trim().is_empty()
                             && is_output_length_truncated(r.finish_reason.as_deref()));
                     if is_len_cut && length_truncation_retries < 1 {
                         length_truncation_retries += 1;
