@@ -316,15 +316,26 @@ async fn v0563_review_final_step_hint_injects_on_penultimate_budget_and_commits_
         );
     }
 
+    let tool_result_text = |msg: &Message| -> String {
+        msg.content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     // Call #2 belum boleh memiliki hint karena masih punya ruang untuk Call #3
-    let call2_last = calls[1].last().unwrap().plain_text();
+    let call2_last = tool_result_text(calls[1].last().unwrap());
     assert!(
         !call2_last.contains(REVIEW_FINAL_STEP_BUDGET_HINT),
         "Call #2 belum sempit, tidak boleh ada hint: {call2_last}"
     );
 
     // Call #3 WAJIB menerima REVIEW_FINAL_STEP_BUDGET_HINT di hasil tool terakhir!
-    let call3_last = calls[2].last().unwrap().plain_text();
+    let call3_last = tool_result_text(calls[2].last().unwrap());
     assert!(
         call3_last.contains(REVIEW_FINAL_STEP_BUDGET_HINT),
         "Call #3 wajib menerima hint langkah terakhir: {call3_last}"
