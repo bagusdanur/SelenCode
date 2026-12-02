@@ -315,8 +315,8 @@ async fn v0562_web_session_plan_hydration_live_sse_plan_and_interactive_ask_user
 
 #[test]
 fn v0562_slash_todo_embedded_spa_ui_and_lean_token_budget() {
-    assert_eq!(parse_slash_command("/todo"), Some(SlashCommand::Todo));
-    assert_eq!(parse_slash_command("/plan"), Some(SlashCommand::Plan));
+    assert_eq!(parse_slash_command("/todo"), SlashCommand::Todo);
+    assert_eq!(parse_slash_command("/plan"), SlashCommand::Plan);
 
     // Pastikan bundel SPA tertanam memuat markup Live Todo Panel & kartu ask_user
     let all_assets: String = ui_assets::embedded_paths()
