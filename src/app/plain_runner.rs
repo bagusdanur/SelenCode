@@ -472,15 +472,33 @@ pub(crate) async fn interactive_plain(
                             &s.ctx,
                             &mut s.messages,
                             &exp.prompt,
-                            s.cfg.agent.max_steps,
+                            0,
                             TurnMode::Plan,
                         )
                         .await
                         {
-                            Ok(reply) => {
-                                if let Some(plan) = extract_plan(&reply) {
-                                    pending_plan = Some(plan);
-                                    println!("\nJalankan rencana ini? [y/n]");
+                            Ok(text) => {
+                                println!("[{}]", s.usage_line());
+                                if let Some(plan) = extract_plan(&text) {
+                                    print!("\nJalankan rencana ini? [y/N] ");
+                                    std::io::stdout().flush()?;
+                                    let mut ans = String::new();
+                                    let _ = stdin.read_line(&mut ans);
+                                    if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes") {
+                                        let exec_prompt = approved_plan_prompt(&plan);
+                                        if let Err(e) = run_turn(
+                                            s.provider.clone(),
+                                            &s.registry,
+                                            &s.ctx,
+                                            &mut s.messages,
+                                            &exec_prompt,
+                                            0,
+                                        )
+                                        .await
+                                        {
+                                            eprintln!("Error: {e}");
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => eprintln!("Error: {e}"),
@@ -491,11 +509,13 @@ pub(crate) async fn interactive_plain(
                         &s.ctx,
                         &mut s.messages,
                         &exp.prompt,
-                        s.cfg.agent.max_steps,
+                        0,
                     )
                     .await
                     {
                         eprintln!("Error: {e}");
+                    } else {
+                        println!("[{}]", s.usage_line());
                     }
                 } else {
                     eprintln!(
