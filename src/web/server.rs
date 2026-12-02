@@ -2869,6 +2869,11 @@ fn hydrate_session_plan_for_web(
             }
         }
     }
+    // v0.5.63: bila seluruh tahap pada rencana lama sudah `done` (100% tuntas), jangan
+    // tampilkan lagi sebagai todo aktif saat sesi dibuka ulang atau berpindah topik baru.
+    if !steps.is_empty() && steps.iter().all(|s| s.status == "done") {
+        return Vec::new();
+    }
     steps
 }
 

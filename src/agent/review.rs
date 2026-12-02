@@ -42,6 +42,34 @@ pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 9_000;
 pub const DEFAULT_REVIEW_EVENT_MAX_TOKENS: u64 = 27_000;
 /// Batas langkah maksimum fork review berperkakas dalam satu peristiwa review (v0.5.36).
 pub const MAX_REVIEW_FORK_STEPS: usize = 6;
+
+/// Penanda deterministik pada panggilan terakhir review yang masih muat dalam pagu `max_tokens`
+/// agar model langsung menulis perubahan (`memory`/`skill_manage`) atau menutup bersih
+/// tanpa menghabiskan seluruh anggaran untuk membaca saja (v0.5.63).
+pub const REVIEW_FINAL_STEP_BUDGET_HINT: &str =
+    "[SISA ANGGARAN REVIEW: 1 PANGGILAN TERAKHIR] Jangan memanggil tool baca lagi. Bila ada pelajaran/koreksi bernilai, LANGSUNG tulis sekarang lewat `memory` atau `skill_manage` pada panggilan ini; bila tidak ada yang layak disimpan, tutup langsung tanpa memanggil tool.";
+
+/// Tentukan secara deterministik apakah panggilan fork review berikutnya (`step + 1`) adalah
+/// panggilan terakhir yang masih muat di dalam pagu `max_tokens` (memperhitungkan pertumbuhan
+/// konteks ~10% untuk panggilan sesudahnya, v0.5.63).
+pub fn should_inject_review_final_step_hint(
+    spent_tokens: u64,
+    next_call_est: u64,
+    max_tokens: u64,
+    completed_step: usize,
+    has_applied_change: bool,
+) -> bool {
+    if has_applied_change {
+        return false;
+    }
+    if completed_step + 2 >= MAX_REVIEW_FORK_STEPS {
+        return true;
+    }
+    let after_next = spent_tokens.saturating_add(next_call_est);
+    let remaining_after_next = max_tokens.saturating_sub(after_next);
+    let projected_following_call = next_call_est.saturating_mul(11) / 10;
+    remaining_after_next < projected_following_call.max(1)
+}
 /// Daftar whitelist tool yang diizinkan di dalam fork review (dispatch-side enforcement).
 pub const ALLOWED_REVIEW_TOOLS: &[&str] = &[
     "read_session_transcript",
@@ -2685,6 +2713,31 @@ pub async fn run_background_review(
                     content: out,
                     is_error: is_err,
                 });
+            }
+            // v0.5.63: bila panggilan berikutnya adalah panggilan terakhir yang masih muat dalam
+            // pagu `max_tokens` dan belum ada perubahan yang ditulis, tempelkan sinyal 1 baris
+            // pada hasil tool terakhir (tanpa memutasi prefiks sistem -> prompt cache tetap utuh!)
+            // agar model langsung menulis `memory`/`skill_edit`/`skill_create` atau menutup bersih.
+            let next_est_for_hint = {
+                let mut probe = fork_msgs.clone();
+                probe.push(Message {
+                    role: Role::Tool,
+                    content: res_blocks.clone(),
+                });
+                estimate_review_request_tokens(&probe, &review_tools)
+                    .saturating_add(gateway_overhead)
+            };
+            if should_inject_review_final_step_hint(
+                in_tok.saturating_add(out_tok),
+                next_est_for_hint,
+                max_tokens,
+                step,
+                !applied.is_empty(),
+            ) {
+                if let Some(Block::ToolResult { content, .. }) = res_blocks.last_mut() {
+                    content.push_str("\n\n");
+                    content.push_str(REVIEW_FINAL_STEP_BUDGET_HINT);
+                }
             }
             fork_msgs.push(Message {
                 role: Role::Tool,

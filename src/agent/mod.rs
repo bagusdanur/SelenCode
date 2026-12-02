@@ -13,9 +13,10 @@ pub use review::{
     discard_staged_proposal, estimate_review_request_tokens, has_recovered_failure,
     has_skill_activity, has_valuable_review_signal, is_last_turn_incomplete, is_session_substantive,
     record_pending_signal_if_present, review_fork_tool_specs, rollback_direct_review_patch,
-    run_background_review, run_self_improvement_review, BgReviewOutcome, ReviewSkipReason,
-    ALLOWED_REVIEW_TOOLS, DEFAULT_REVIEW_EVENT_MAX_TOKENS, FROZEN_REVIEW_SYSTEM_PROMPT,
-    MAX_REVIEW_CALL_INPUT_TOKENS, MAX_REVIEW_FORK_STEPS,
+    run_background_review, run_self_improvement_review, should_inject_review_final_step_hint,
+    BgReviewOutcome, ReviewSkipReason, ALLOWED_REVIEW_TOOLS, DEFAULT_REVIEW_EVENT_MAX_TOKENS,
+    FROZEN_REVIEW_SYSTEM_PROMPT, MAX_REVIEW_CALL_INPUT_TOKENS, MAX_REVIEW_FORK_STEPS,
+    REVIEW_FINAL_STEP_BUDGET_HINT,
 };
 pub use run::{
     build_incomplete_todo_nudge, build_output_truncation_closing_message,

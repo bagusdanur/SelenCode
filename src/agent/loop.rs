@@ -1698,7 +1698,9 @@ async fn run_turn_inner(
             .ok()
             .map(|st| st.clone())
             .unwrap_or_default();
-        if !snap_steps.is_empty() {
+        // Hanya pancarkan todo terhidrasi di awal giliran bila masih ada tahap yang belum `done`
+        // (todo lama yang sudah 100% selesai tidak dimunculkan ulang pada topik baru, v0.5.63).
+        if snap_steps.iter().any(|s| s.status != "done") {
             let _ = tx.send(UiEvent::PlanSteps(snap_steps)).await;
         }
     }
