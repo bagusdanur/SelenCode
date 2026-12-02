@@ -1138,6 +1138,7 @@ pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_re
         None
     };
 
+    let tokens = extract_anchor_tokens(old);
     let mut scored: Vec<(f32, usize)> = content_lines
         .iter()
         .enumerate()
@@ -1167,14 +1168,26 @@ pub fn find_closest_lines(old: &str, content: &str, context_lines: usize, max_re
                     s = s.max(block_s);
                 }
             }
-            (s > 0.30).then_some((s, mapped_start))
+            if s > 0.30 {
+                // Tie-breaker halus agar baris yang benar-benar memuat identifier khas dari `old`
+                // selalu mengungguli kemiripan huruf/tanda baca kebetulan.
+                if !tokens.is_empty() {
+                    let t_low = t.to_ascii_lowercase();
+                    let hits = tokens.iter().filter(|tok| t_low.contains(tok.as_str())).count();
+                    if hits > 0 {
+                        s = (s + 0.15 * (hits as f32 / tokens.len() as f32)).min(0.99);
+                    }
+                }
+                Some((s, mapped_start))
+            } else {
+                None
+            }
         })
         .collect();
 
     if scored.is_empty() {
         // v0.5.54 fallback: cocokkan jendela baris berdasarkan irisan token identifier unik
         // ketika baris pertama diparafrase/berubah sehingga char_similarity <= 0.30.
-        let tokens = extract_anchor_tokens(old);
         if tokens.is_empty() {
             return None;
         }

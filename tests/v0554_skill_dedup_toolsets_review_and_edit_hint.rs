@@ -442,13 +442,16 @@ def render_slide_banner(slide, heading_title):
         "{hint1}"
     );
 
-    // 2. Blok terparafrase (char_similarity <= 0.30) namun berbagi identifier unik `PRIMARY_ACCENT_HEX` & `render_slide_banner`
-    //    -> fallback irisan identifier wajib mengembalikan cuplikan bernomor segar!
-    let paraphrased_old = "cfg = build(color=PRIMARY_ACCENT_HEX, fn=render_slide_banner, mode='wide_16x9_ultra_hd')";
-    let hint2 = find_closest_lines(paraphrased_old, source, 1, 2)
+    // 2. Blok terparafrase panjang (char_similarity <= 0.30 terhadap semua baris) namun berbagi
+    //    identifier unik `PRIMARY_ACCENT_HEX` & `render_slide_banner` -> fallback irisan identifier
+    //    wajib mengembalikan cuplikan bernomor segar!
+    let paraphrased_old = "QUUX_Z999_ALPHA_0001_BETA_0002_GAMMA_0003_DELTA_0004_EPSILON_0005(PRIMARY_ACCENT_HEX, render_slide_banner, 999888777666555444333222111)";
+    let hint2 = find_closest_lines(paraphrased_old, source, 2, 2)
         .expect("fallback identifier overlap wajib menemukan wilayah PRIMARY_ACCENT_HEX/render_slide_banner");
     assert!(
-        hint2.contains("Maksudmu baris") && hint2.contains("PRIMARY_ACCENT_HEX"),
+        hint2.contains("Maksudmu baris")
+            && hint2.contains("PRIMARY_ACCENT_HEX")
+            && hint2.contains("render_slide_banner"),
         "{hint2}"
     );
 
