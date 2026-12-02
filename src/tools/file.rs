@@ -1944,19 +1944,20 @@ impl Tool for EditFile {
             .get("replace_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let str_arg_any = |v: &Value, keys: &[&str]| -> Option<&str> {
+            keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        };
+        const OLD_KEYS: &[&str] = &["old", "old_text", "old_string", "old_str"];
+        const NEW_KEYS: &[&str] = &["new", "new_text", "new_string", "new_str"];
         let mut ops: Vec<(String, String, bool)> = Vec::new();
         if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
             if arr.is_empty() {
                 return Err(anyhow!("'edits' tidak boleh kosong"));
             }
             for (idx, item) in arr.iter().enumerate() {
-                let o = item
-                    .get("old")
-                    .and_then(|v| v.as_str())
+                let o = str_arg_any(item, OLD_KEYS)
                     .ok_or_else(|| anyhow!("edits[{idx}].old wajib"))?;
-                let n = item
-                    .get("new")
-                    .and_then(|v| v.as_str())
+                let n = str_arg_any(item, NEW_KEYS)
                     .ok_or_else(|| anyhow!("edits[{idx}].new wajib"))?;
                 let rep_all = item
                     .get("replace_all")
@@ -1965,8 +1966,10 @@ impl Tool for EditFile {
                 ops.push((o.to_string(), n.to_string(), rep_all));
             }
         } else {
-            let old_s = str_arg(&args, "old").ok_or_else(|| anyhow!("argumen 'old' wajib"))?;
-            let new_s = str_arg(&args, "new").ok_or_else(|| anyhow!("argumen 'new' wajib"))?;
+            let old_s =
+                str_arg_any(&args, OLD_KEYS).ok_or_else(|| anyhow!("argumen 'old' wajib"))?;
+            let new_s =
+                str_arg_any(&args, NEW_KEYS).ok_or_else(|| anyhow!("argumen 'new' wajib"))?;
             ops.push((old_s.to_string(), new_s.to_string(), top_replace_all));
         }
         let p = ctx.resolve_path(std::path::Path::new(rel))?;

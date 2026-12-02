@@ -706,7 +706,7 @@ fn serve_spa_route(ui_dir: Option<&Path>, path: &str) -> HttpResponse {
             return HttpResponse::ok_bytes(
                 "text/html; charset=utf-8",
                 index_bytes.to_vec(),
-                "no-cache",
+                "no-cache, no-store, must-revalidate",
             );
         }
         return HttpResponse::ok_html(ui_assets::FALLBACK_INDEX_HTML);
@@ -4244,10 +4244,10 @@ fn guess_mime_and_cache(path: &str) -> (&'static str, &'static str) {
         "public, max-age=3600"
     };
     if low.ends_with(".html") {
-        ("text/html; charset=utf-8", "no-cache")
+        ("text/html; charset=utf-8", "no-cache, no-store, must-revalidate")
     } else if low.ends_with(".js") || low.ends_with(".mjs") {
         if low.ends_with("/sw.js") || low == "sw.js" {
-            ("text/javascript; charset=utf-8", "no-cache")
+            ("text/javascript; charset=utf-8", "no-cache, no-store, must-revalidate")
         } else {
             ("text/javascript; charset=utf-8", static_cache)
         }

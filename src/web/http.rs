@@ -73,7 +73,7 @@ impl HttpResponse {
         Self::ok_bytes(
             "text/html; charset=utf-8",
             html.as_bytes().to_vec(),
-            "no-cache",
+            "no-cache, no-store, must-revalidate",
         )
     }
 

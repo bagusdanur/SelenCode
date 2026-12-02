@@ -379,6 +379,129 @@ pub fn format_active_plan_for_injection(
     Some(lines.join("\n"))
 }
 
+/// Hidrasi daftar todo/rencana aktif (`PlanStep`) dari riwayat `messages` sesi (diadaptasi dari
+/// Hermes `TodoStore` / `tools/todo_tool.py`, v0.5.59) dengan menelusuri panggilan `update_plan`
+/// terbaru secara mundur. Mengembalikan vektor kosong bila belum ada rencana di riwayat.
+pub fn hydrate_plan_state_from_messages(
+    messages: &[Message],
+) -> Vec<crate::tools::plan::PlanStep> {
+    for msg in messages.iter().rev() {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for blk in msg.content.iter().rev() {
+            if let Block::ToolUse { name, args, .. } = blk {
+                if name == "update_plan" || name == "todo" {
+                    if let Ok(steps) = crate::tools::plan::parse_plan_steps_from_value(args) {
+                        if !steps.is_empty() {
+                            return steps;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Deteksi deterministik apakah prompt adalah perintah lanjutan singkat ("Lanjutkan", "Kerjakan",
+/// "Teruskan", "Continue", "Resume", dll.) pada sesi yang sudah memiliki riwayat pekerjaan (v0.5.59).
+pub fn is_continuation_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || is_status_only_query(trimmed) {
+        return false;
+    }
+    let norm = normalize_ws_ascii_lower(trimmed);
+    let clean = norm
+        .trim_end_matches(|c: char| matches!(c, '!' | '.' | ',' | '?' | '…' | '~'))
+        .trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let char_len = clean.chars().count();
+    const LEAD_PREFIXES: &[&str] = &[
+        "lanjutkan ",
+        "lanjutin ",
+        "lanjut ",
+        "teruskan ",
+        "terusin ",
+        "sambungkan ",
+        "sambung ",
+        "continue ",
+        "resume ",
+        "proceed ",
+    ];
+    if char_len <= 180 && LEAD_PREFIXES.iter().any(|p| clean.starts_with(p)) {
+        return true;
+    }
+    if char_len > 100 {
+        return false;
+    }
+    const CONTINUATION_PHRASES: &[&str] = &[
+        "lanjutkan",
+        "lanjutin",
+        "lanjut",
+        "teruskan",
+        "terusin",
+        "sambung",
+        "sambungkan",
+        "kerjakan",
+        "kerjain",
+        "selesaikan",
+        "bereskan",
+        "eksekusi",
+        "gas",
+        "gasin",
+        "gaskeun",
+        "continue",
+        "proceed",
+        "resume",
+        "go ahead",
+        "keep going",
+        "carry on",
+        "finish it",
+        "do it",
+    ];
+    CONTINUATION_PHRASES
+        .iter()
+        .any(|phrase| contains_word_phrase(clean, phrase))
+}
+
+/// Deteksi apakah pesan pengguna murni meminta pengiriman berkas hasil ke chat saat ini
+/// (mis. "Mana kirim kesini", "Kirim filenya") tanpa meminta edit/kode baru (v0.5.59).
+/// Menghindari suntikan ulang puluhan KB berkas kode lama ke `Role::System` saat hanya mengirim file.
+pub fn is_pure_delivery_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    if prompt_requests_file_change(trimmed) {
+        return false;
+    }
+    let norm = normalize_ws_ascii_lower(trimmed);
+    const DELIVERY_CUES: &[&str] = &[
+        "kirim kesini",
+        "kirim ke sini",
+        "kirim sini",
+        "kirim filenya",
+        "kirim file nya",
+        "kirim berkasnya",
+        "kirim pptnya",
+        "kirim ppt nya",
+        "kirim pdfnya",
+        "kirim pdf nya",
+        "kirim hasil",
+        "mana kirim",
+        "mana filenya",
+        "mana file nya",
+        "send here",
+        "send it here",
+        "send the file",
+        "send file",
+    ];
+    DELIVERY_CUES.iter().any(|kw| norm.contains(kw))
+}
+
 /// Bangun ringkasan checkpoint deterministik saat giliran ditutup aman menjelang batas waktu
 /// (fallback bila panggilan ringkasan model gagal/habis waktu, v0.5.37 — Masalah 1).
 pub fn build_time_budget_checkpoint_summary(
@@ -1418,9 +1541,36 @@ async fn run_turn_inner(
         None
     };
 
-    // Klasifikasi disiplin melapor-dulu (Masalah 3b) & pemecahan bertahap wajib (Masalah 2).
+    // v0.5.59 (adaptasi Hermes `TodoStore` persistence): hidrasi `ctx.plan_state` dari riwayat
+    // `messages` (panggilan `update_plan` terakhir) atau `pending_checkpoint.plan_json` bila memori
+    // rencana di Ctx masih kosong (mis. pasca restart Termux, `/resume`, atau request Web UI baru).
+    if let Ok(mut plan) = ctx.plan_state.lock() {
+        if plan.is_empty() {
+            let mut hydrated = hydrate_plan_state_from_messages(messages);
+            if hydrated.is_empty() {
+                if let Some(ref cp) = pending_checkpoint {
+                    if let Ok(cp_steps) =
+                        serde_json::from_str::<Vec<crate::tools::plan::PlanStep>>(&cp.plan_json)
+                    {
+                        if !cp_steps.is_empty() {
+                            hydrated = cp_steps;
+                        }
+                    }
+                }
+            }
+            if !hydrated.is_empty() {
+                *plan = hydrated;
+            }
+        }
+    }
+
+    // Klasifikasi disiplin melapor-dulu (Masalah 3b), lanjutan pekerjaan lama (Hermes v0.5.59),
+    // & pemecahan bertahap wajib (Masalah 2).
     // `large_multistage_turn` hanya aktif bila registry memiliki `update_plan` (agent induk, bukan subagent/worker).
     let status_only_turn = mode == TurnMode::Execute && is_status_only_query(user_prompt);
+    let pure_delivery_turn = mode == TurnMode::Execute && is_pure_delivery_prompt(user_prompt);
+    let continuation_turn =
+        mode == TurnMode::Execute && !messages.is_empty() && is_continuation_prompt(user_prompt);
     let large_multistage_turn = mode == TurnMode::Execute
         && !status_only_turn
         && registry.get("update_plan").is_some()
@@ -1462,7 +1612,9 @@ async fn run_turn_inner(
         {
             s.insert("skills_view".to_string());
         }
-        if large_multistage_turn {
+        if large_multistage_turn
+            || (continuation_turn && registry.get("update_plan").is_some())
+        {
             s.insert("plan".to_string());
         }
         if skill_gate_opted_out {
@@ -1475,7 +1627,9 @@ async fn run_turn_inner(
         if !installed_skills.is_empty() && !skill_gate_opted_out {
             s.insert("skills_view".to_string());
         }
-        if large_multistage_turn {
+        if large_multistage_turn
+            || (continuation_turn && registry.get("update_plan").is_some())
+        {
             s.insert("plan".to_string());
         }
         if skill_gate_opted_out {
@@ -1700,24 +1854,36 @@ async fn run_turn_inner(
         LoopGuard::new()
     };
     let mut dedup = ToolDedupCache::new();
-    // v0.5.32 + v0.5.33 + v0.5.35: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages`,
-    // lalu periksa & segarkan secara deterministik isi berkas terlacak yang berubah di disk
-    // (dengan pagu per berkas `file_read_max_chars` & pagu total `MAX_TOTAL_REFRESH_INJECT_CHARS`).
-    // Berkas tak berubah tidak disentuh sama sekali (0 suntikan, 0 anotasi).
-    let refresh_per_file_cap = if ctx.tool_budget.file_read_max_chars > 0 {
+    // v0.5.32 + v0.5.33 + v0.5.35 + v0.5.59: hidrasi pelacak bacaan berkas dari SQLite + riwayat `messages`,
+    // lalu periksa & segarkan secara deterministik isi berkas terlacak yang berubah di disk.
+    // Disiplin anggaran v0.5.59:
+    // - `pure_delivery_turn` ("Mana kirim kesini"): lewati suntikan berkas kode (0 token tambahan!).
+    // - `status_only_turn` ("Sampai mana"): pagu ketat 1.500/file & 2.000 total (berkas status kecil
+    //   tetap segar, tetapi berkas kode 29 KB tidak lagi meledakkan System Prompt +8.000 token!).
+    // - `lean_resume`: pagu ramping 4.000/file & 6.000 total agar sesi lanjut tetap hemat.
+    let base_per_file_cap = if ctx.tool_budget.file_read_max_chars > 0 {
         ctx.tool_budget
             .file_read_max_chars
             .min(crate::tools::read_tracker::DEFAULT_REFRESH_PER_FILE_MAX_CHARS)
     } else {
         crate::tools::read_tracker::DEFAULT_REFRESH_PER_FILE_MAX_CHARS
     };
-    let refresh_total_cap = crate::tools::read_tracker::MAX_TOTAL_REFRESH_INJECT_CHARS;
+    let (refresh_per_file_cap, refresh_total_cap) = if status_only_turn {
+        (base_per_file_cap.min(1_500), 2_000usize)
+    } else if lean_resume {
+        (base_per_file_cap.min(4_000), 6_000usize)
+    } else {
+        (
+            base_per_file_cap,
+            crate::tools::read_tracker::MAX_TOTAL_REFRESH_INJECT_CHARS,
+        )
+    };
     let freshness = if let Ok(mut tracker) = ctx.read_tracker.lock() {
         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
             tracker.hydrate_from_store(store, sid);
         }
         tracker.hydrate_from_messages(&ctx.cwd, messages);
-        if had_prior_messages {
+        if had_prior_messages && !pure_delivery_turn {
             tracker.check_and_refresh_tracked_files(
                 &ctx.cwd,
                 ctx.store.as_deref(),
@@ -1887,7 +2053,8 @@ async fn run_turn_inner(
         //   per-langkah yang dulu mematahkan prompt cache di setiap ronde >= 7 (cache hit jatuh ke ~32%!)
         //   dan serahkan sepenuhnya ke prune proaktif bergelombang di bawah yang memiliki landasan
         //   histeresis `proactive_prune_rearm_tokens` (menjaga prefiks 100% byte-identik -> cache hit ~85–95%!).
-        let protect_resume_reads = turn_requests_edit || !corrector.edited_files.is_empty();
+        let protect_resume_reads =
+            turn_requests_edit || continuation_turn || !corrector.edited_files.is_empty();
         let pruned_resume_readonly = if lean_resume && step >= 2 && !protect_resume_reads {
             prune_old_tool_results_with_archive_protecting_turn(
                 messages,
@@ -2122,7 +2289,22 @@ async fn run_turn_inner(
                     .and_then(|st| format_active_plan_for_injection(&st));
             }
             if let Some(ref plan_block) = turn_frozen_plan_block {
-                cond_sections.push(format!("--- Rencana Tahap Aktif ---\n{plan_block}"));
+                let mut sec = format!("--- Rencana Tahap Aktif ---\n{plan_block}");
+                if continuation_turn {
+                    sec.push_str(
+                        "\n[LANJUTKAN DARI TODO] Teruskan langsung dari tahap [>]/[ ] berikutnya \
+                         tanpa mengulang tahap [x] yang sudah selesai; perbarui status lewat `update_plan`.",
+                    );
+                }
+                cond_sections.push(sec);
+            } else if continuation_turn && pending_checkpoint.is_none() {
+                cond_sections.push(
+                    "[LANJUTKAN PEKERJAAN SEBELUMNYA] Pengguna meminta melanjutkan pekerjaan \
+                     terakhir di sesi ini. Rujuk riwayat/berkas yang sudah ada, catat sisa langkah \
+                     konkret lewat `update_plan` bila masih multi-langkah, lalu lanjutkan eksekusi \
+                     langsung tanpa mengulang bagian yang sudah selesai."
+                        .to_string(),
+                );
             }
             if let Some(ref cp) = pending_checkpoint {
                 let cp_clip: String = cp.summary.chars().take(1200).collect();

@@ -37,6 +37,44 @@ pub fn render_plan(steps: &[PlanStep]) -> String {
     out
 }
 
+/// Parse daftar `PlanStep` dari argumen JSON tool `update_plan` (mendukung alias Hermes `content`
+/// untuk `text` dan `completed`/`cancelled` -> `done`, v0.5.59).
+pub fn parse_plan_steps_from_value(args: &Value) -> Result<Vec<PlanStep>> {
+    let arr = args
+        .get("steps")
+        .or_else(|| args.get("todos"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("argumen 'steps' wajib berupa array"))?;
+    let mut steps: Vec<PlanStep> = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let text = item
+            .get("text")
+            .or_else(|| item.get("content"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("steps[{i}].text wajib string non-kosong"))?;
+        let raw_status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase();
+        let status = match raw_status.as_str() {
+            "pending" => "pending".to_string(),
+            "in_progress" => "in_progress".to_string(),
+            "done" | "completed" | "cancelled" => "done".to_string(),
+            other => {
+                return Err(anyhow!(
+                    "steps[{i}].status tidak valid: '{other}' (pilihan: pending, in_progress, done)"
+                ));
+            }
+        };
+        steps.push(PlanStep { text, status });
+    }
+    Ok(steps)
+}
+
 pub struct UpdatePlan;
 
 #[async_trait]
@@ -62,30 +100,7 @@ steps menggantikan daftar sebelumnya secara penuh."
         }
     }
     async fn run(&self, args: Value, ctx: &Ctx) -> Result<String> {
-        let arr = args
-            .get("steps")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("argumen 'steps' wajib berupa array"))?;
-        let mut steps: Vec<PlanStep> = Vec::new();
-        for (i, item) in arr.iter().enumerate() {
-            let text = item
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("steps[{i}].text wajib string non-kosong"))?;
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("pending")
-                .to_string();
-            if !matches!(status.as_str(), "pending" | "in_progress" | "done") {
-                return Err(anyhow!(
-                    "steps[{i}].status tidak valid: '{status}' (pilihan: pending, in_progress, done)"
-                ));
-            }
-            steps.push(PlanStep { text, status });
-        }
+        let steps = parse_plan_steps_from_value(&args)?;
         let rendered = render_plan(&steps);
         *ctx.plan_state.lock().unwrap() = steps;
         Ok(rendered)

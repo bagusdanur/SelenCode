@@ -702,13 +702,20 @@ fn strip_frontmatter(raw: &str) -> &str {
 }
 
 /// Taksiran overhead token tetap yang ditambahkan relay/gateway tertentu (mis. rute `ag/*` di 9Router
-/// menyuntikkan ~2.086 token system prompt dasar tersembunyi ke setiap request — terukur empiris 2.096
-/// token untuk payload 10 token). Menyisihkan overhead ini menjaga `review_runs.input_tokens` aktual
-/// tetap ketat `<= 5.000` token/panggilan (Masalah 3 v0.5.25).
+/// menyuntikkan ~2.086 token system prompt dasar tersembunyi ke setiap request, serta gateway `nous/*`
+/// & `oc/*` membawa overhead framing/schema ~1.800 token). Menyisihkan overhead ini menjaga
+/// `review_runs.input_tokens` aktual Call #1 tetap nyaman di bawah pagu sehingga masih menyisakan ruang
+/// untuk Call #2 (Masalah 3 v0.5.25 & v0.5.59).
 pub fn provider_base_overhead_tokens(model_name: &str) -> u64 {
     let low = model_name.trim().to_ascii_lowercase();
     if low.starts_with("ag/") || low.contains("/ag/") {
         2_150
+    } else if low.starts_with("nous/")
+        || low.contains("/nous/")
+        || low.starts_with("oc/")
+        || low.contains("/oc/")
+    {
+        1_800
     } else {
         0
     }
