@@ -155,12 +155,12 @@ async fn v0561_browser_exec_batch_actions_over_real_rfc6455_cdp_ws() {
                 "Page.captureScreenshot" => json!({ "data": fake_png_b64 }),
                 "Runtime.evaluate" => {
                     let expr = v["params"]["expression"].as_str().unwrap_or("");
-                    if expr.contains("document.readyState") {
+                    if expr.contains("Elemen interaktif") {
+                        json!({ "result": { "value": "Title: Selen Demo App\nURL: http://127.0.0.1:4320/\nElemen interaktif (2):\n[1] <input:text> sel=\"#q\" \"Cari...\"\n[2] <button> sel=\"#go\" \"Submit\"" } })
+                    } else if expr.contains("document.readyState") {
                         json!({ "result": { "value": "complete" } })
                     } else if expr.contains("document.title || ''") {
                         json!({ "result": { "value": "Selen Demo App" } })
-                    } else if expr.contains("Elemen interaktif") {
-                        json!({ "result": { "value": "Title: Selen Demo App\nURL: http://127.0.0.1:4320/\nElemen interaktif (2):\n[1] <input:text> sel=\"#q\" \"Cari...\"\n[2] <button> sel=\"#go\" \"Submit\"" } })
                     } else if expr.contains("el.click()") {
                         json!({ "result": { "value": "OK: klik button \"Submit\"" } })
                     } else if expr.contains("setter.call") {
