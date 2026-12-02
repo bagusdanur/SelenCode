@@ -2717,15 +2717,19 @@ pub async fn run_background_review(
             // v0.5.63: bila panggilan berikutnya adalah panggilan terakhir yang masih muat dalam
             // pagu `max_tokens` dan belum ada perubahan yang ditulis, tempelkan sinyal 1 baris
             // pada hasil tool terakhir (tanpa memutasi prefiks sistem -> prompt cache tetap utuh!)
-            // agar model langsung menulis `memory`/`skill_edit`/`skill_create` atau menutup bersih.
+            // agar model langsung menulis `memory`/`skill_manage` atau menutup bersih.
+            // Kalibrasi estimasi langkah berikut memakai `usage.input_tokens` aktual panggilan ini
+            // ditambah delta lokal agar tidak under-estimate pada gateway (`oc/*`/`ag/*`/`nous/*`).
             let next_est_for_hint = {
                 let mut probe = fork_msgs.clone();
                 probe.push(Message {
                     role: Role::Tool,
                     content: res_blocks.clone(),
                 });
-                estimate_review_request_tokens(&probe, &review_tools)
-                    .saturating_add(gateway_overhead)
+                let local_next_est = estimate_review_request_tokens(&probe, &review_tools)
+                    .saturating_add(gateway_overhead);
+                let delta_est = local_next_est.saturating_sub(call_est);
+                local_next_est.max(usage.input_tokens.saturating_add(delta_est))
             };
             if should_inject_review_final_step_hint(
                 in_tok.saturating_add(out_tok),
