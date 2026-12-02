@@ -178,7 +178,7 @@ impl WebChatExecutor for NativeWebExecutor {
         ctx.steer_rx = req.steer_rx;
         if let Some(ask_tx) = req.ask_tx {
             let timeout = cfg_snap.ask.timeout_secs.max(10);
-            ctx.asker = Arc::new(crate::tools::ask::UserAsker::channel(ask_tx));
+            ctx.asker = Arc::new(selencode::tools::ask::UserAsker::channel(ask_tx));
             ctx.ask_timeout_secs = timeout;
         }
         let forward_events = events.clone();

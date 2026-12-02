@@ -2255,7 +2255,7 @@ async fn handle_telegram_chat_message(
                         }
                         UiEvent::PlanSteps(steps) => {
                             stall_tracker.record_progress(Instant::now());
-                            let rendered = crate::tools::plan::render_plan(&steps);
+                            let rendered = selencode::tools::plan::render_plan(&steps);
                             active_plan_stage = extract_active_plan_stage(&rendered);
                             changed = true;
                         }

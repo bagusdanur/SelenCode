@@ -585,13 +585,13 @@ impl Session {
             .map(|st| st.clone())
             .unwrap_or_default();
         if steps.is_empty() {
-            steps = crate::agent::hydrate_plan_state_from_messages(&self.messages);
+            steps = selencode::agent::hydrate_plan_state_from_messages(&self.messages);
         }
         if steps.is_empty() {
             if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
                 if let Ok(Some(cp)) = store.latest_unconsumed_checkpoint(sid) {
                     if let Ok(cp_steps) =
-                        serde_json::from_str::<Vec<crate::tools::plan::PlanStep>>(&cp.plan_json)
+                        serde_json::from_str::<Vec<selencode::tools::plan::PlanStep>>(&cp.plan_json)
                     {
                         steps = cp_steps;
                     }
