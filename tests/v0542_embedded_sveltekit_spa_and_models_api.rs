@@ -67,6 +67,36 @@ async fn embedded_sveltekit_spa_serves_lunar_slate_icons_and_public_login_chunks
     assert!(ui_assets::lookup_embedded("/icons/icon-512.png").is_some());
     assert!(ui_assets::lookup_embedded("/icons/icon-maskable-512.png").is_some());
 
+    // v0.5.58: penjaga anti-404 SPA murni — pastikan `/index.html` menunjuk ke `start.*.js` &
+    // `app.*.js` yang benar-benar ada di bundel, DAN `entry/app.*.js` TIDAK memuat route server-load
+    // negatif (`[-3]`/`[-4]`) yang akan memicu request `/__data.json` 404 pada server Rust statis!
+    let index_html = String::from_utf8(
+        ui_assets::lookup_embedded("/index.html")
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let app_prefix = "/_app/immutable/entry/app.";
+    let app_start = index_html
+        .find(app_prefix)
+        .expect("index.html wajib memuat entry/app.*.js");
+    let app_end = index_html[app_start..]
+        .find('"')
+        .map(|i| app_start + i)
+        .unwrap();
+    let app_path = &index_html[app_start..app_end];
+    let app_bytes = ui_assets::lookup_embedded(app_path)
+        .unwrap_or_else(|| panic!("aset {app_path} wajib tersedia di webui-spa.bin"));
+    let app_js = String::from_utf8_lossy(app_bytes);
+    assert!(
+        app_js.contains("\"/\":[2]") && app_js.contains("\"/login\":[3]"),
+        "entry app.js wajib memakai route SPA murni (\"/\":[2], \"/login\":[3]) tanpa server_loads"
+    );
+    assert!(
+        !app_js.contains("\"/\":[-") && !app_js.contains("\"/login\":[-"),
+        "entry app.js tidak boleh mengandung route server-load negatif yang memicu /__data.json 404"
+    );
+
     let root = temp_dir("spa_assets");
     let ws = root.join("sandbox");
     std::fs::create_dir_all(&ws).unwrap();
