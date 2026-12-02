@@ -76,6 +76,8 @@ pub enum UiEvent {
     /// Checklist update_plan diperbarui (Fase 6) — dirender sebagai blok
     /// khusus di transkrip.
     PlanUpdated(String),
+    /// Snapshot terstruktur daftar langkah `update_plan` (v0.5.62) untuk Live Todo Panel Web UI.
+    PlanSteps(Vec<crate::tools::plan::PlanStep>),
     /// Giliran plan selesai & rencana diekstrak (Fase 6): UI menyimpan
     /// rencana ini sebagai menunggu konfirmasi y/n dari user.
     PlanReady(String),

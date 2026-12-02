@@ -240,6 +240,9 @@ pub(crate) async fn interactive_plain(
                 Ok(card) => println!("{}", strip_menu_markup(&card)),
                 Err(e) => eprintln!("[error] {e}"),
             },
+            SlashCommand::Todo => {
+                println!("{}", strip_menu_markup(&s.handle_todo()));
+            }
             SlashCommand::Redo => match s.handle_redo() {
                 Ok(card) => println!("{}", strip_menu_markup(&card)),
                 Err(e) => eprintln!("[error] {e}"),

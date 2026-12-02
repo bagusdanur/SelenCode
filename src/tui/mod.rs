@@ -87,6 +87,7 @@ pub enum TuiCommand {
     /// /telegram [setup|allow|rm|approve|off]: kelola koneksi Telegram Gateway.
     Telegram(Option<String>),
     Undo,
+    Todo,
     Redo,
     Checkpoint(Option<String>),
     Rollback(Option<String>),
@@ -2015,6 +2016,9 @@ fn submit(
         }
         SlashCommand::Undo => {
             send_cmd(app, cmd_tx, TuiCommand::Undo);
+        }
+        SlashCommand::Todo => {
+            send_cmd(app, cmd_tx, TuiCommand::Todo);
         }
         SlashCommand::Redo => {
             send_cmd(app, cmd_tx, TuiCommand::Redo);

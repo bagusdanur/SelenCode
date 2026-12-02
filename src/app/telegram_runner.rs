@@ -1944,6 +1944,11 @@ async fn handle_telegram_chat_message(
             tg.send_menu_markup(chat_id, &reply).await?;
             return Ok(());
         }
+        SlashCommand::Todo => {
+            let reply = s.handle_todo();
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
         SlashCommand::Redo => {
             let reply = s.handle_redo()?;
             tg.send_menu_markup(chat_id, &reply).await?;
@@ -2245,6 +2250,12 @@ async fn handle_telegram_chat_message(
                         }
                         UiEvent::PlanUpdated(rendered) => {
                             stall_tracker.record_progress(Instant::now());
+                            active_plan_stage = extract_active_plan_stage(&rendered);
+                            changed = true;
+                        }
+                        UiEvent::PlanSteps(steps) => {
+                            stall_tracker.record_progress(Instant::now());
+                            let rendered = crate::tools::plan::render_plan(&steps);
                             active_plan_stage = extract_active_plan_stage(&rendered);
                             changed = true;
                         }

@@ -576,6 +576,39 @@ impl Session {
         Ok(card)
     }
 
+    pub(crate) fn handle_todo(&self) -> String {
+        let mut steps = self
+            .ctx
+            .plan_state
+            .lock()
+            .ok()
+            .map(|st| st.clone())
+            .unwrap_or_default();
+        if steps.is_empty() {
+            steps = crate::agent::hydrate_plan_state_from_messages(&self.messages);
+        }
+        if steps.is_empty() {
+            if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
+                if let Ok(Some(cp)) = store.latest_unconsumed_checkpoint(sid) {
+                    if let Ok(cp_steps) =
+                        serde_json::from_str::<Vec<crate::tools::plan::PlanStep>>(&cp.plan_json)
+                    {
+                        steps = cp_steps;
+                    }
+                }
+            }
+        }
+        if steps.is_empty() {
+            return "# Daftar Todo Sesi\n* Belum ada daftar todo/rencana aktif pada sesi ini.".to_string();
+        }
+        let done = steps.iter().filter(|s| s.status == "done").count();
+        let mut out = format!("# Daftar Todo Sesi ({done}/{} selesai)", steps.len());
+        for s in &steps {
+            out.push_str(&format!("\n* {} {}", s.marker(), s.text));
+        }
+        out
+    }
+
     pub(crate) fn handle_undo(&self) -> Result<String> {
         self.ctx.sandbox.check_write_allowed("undo", "workspace")?;
         let mut stack = self.ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());

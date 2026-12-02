@@ -58,4 +58,9 @@ pub fn embedded_file_count() -> usize {
     spa_map().len()
 }
 
+/// Daftar seluruh path berkas aset SPA yang tertanam di binary.
+pub fn embedded_paths() -> Vec<String> {
+    spa_map().keys().cloned().collect()
+}
+
 pub const FALLBACK_INDEX_HTML: &str = "<!doctype html><html><head><title>Selen Agent</title></head><body><h1>Selen Agent</h1></body></html>";

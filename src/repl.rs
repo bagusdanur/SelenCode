@@ -91,6 +91,8 @@ pub enum SlashCommand {
     Resume(Option<String>),
     /// /plan (giliran berikutnya plan mode baca-saja)
     Plan,
+    /// /todo — tampilkan checklist todo/rencana aktif sesi ini secara instan (0 token LLM, v0.5.62).
+    Todo,
     /// /new atau /clear (mulai sesi percakapan baru yang bersih)
     New,
     /// /compact (ringkas riwayat konteks secara manual)
@@ -432,6 +434,7 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
         "/setup" | "/onboard" => SlashCommand::Setup,
         "/telegram" | "/tg" => SlashCommand::Telegram(rest),
         "/undo" => SlashCommand::Undo,
+        "/todo" => SlashCommand::Todo,
         "/redo" => SlashCommand::Redo,
         "/checkpoint" | "/cp" => SlashCommand::Checkpoint(rest),
         "/rollback" => SlashCommand::Rollback(rest),

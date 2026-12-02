@@ -1119,6 +1119,7 @@ impl App {
                 self.lines
                     .push(TranscriptLine::simple(LineKind::Plan, checklist));
             }
+            UiEvent::PlanSteps(_) => {}
             UiEvent::PlanReady(plan) => {
                 self.streaming = false;
                 self.busy = false;

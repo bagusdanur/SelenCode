@@ -57,6 +57,7 @@ pub struct WebChatRequest {
     pub plan_mode: bool,
     pub auto_approve: bool,
     pub steer_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
+    pub ask_tx: Option<mpsc::Sender<crate::tools::ask::AskUserRequest>>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,9 @@ pub enum WebStreamEvent {
     },
     Reasoning {
         text: String,
+    },
+    Plan {
+        steps: Vec<crate::tools::plan::PlanStep>,
     },
     ToolEvent {
         name: String,
@@ -188,15 +192,23 @@ struct PendingApprovalEntry {
     reply: oneshot::Sender<bool>,
 }
 
+struct PendingAskEntry {
+    id: String,
+    payload: Value,
+    reply: oneshot::Sender<crate::tools::ask::AskUserAnswer>,
+}
+
 struct RunSnapshot {
     seq: u64,
     session_id: Option<String>,
     text: String,
     reasoning: String,
+    plan_steps: Vec<Value>,
     tool_events: Vec<Value>,
     improvements: Vec<Value>,
     files: Vec<Value>,
     approvals: Vec<PendingApprovalEntry>,
+    asks: Vec<PendingAskEntry>,
     finished: bool,
     done_frame: Option<BroadcastFrame>,
 }
@@ -215,6 +227,7 @@ struct ActiveRun {
     abort_coord: Mutex<Option<tokio::task::AbortHandle>>,
     approve_all: Arc<AtomicBool>,
     resolved_tx: mpsc::UnboundedSender<(String, String)>,
+    ask_resolved_tx: mpsc::UnboundedSender<(String, String)>,
     steer_tx: mpsc::UnboundedSender<String>,
     tx: broadcast::Sender<BroadcastFrame>,
     snap: Mutex<RunSnapshot>,
@@ -651,6 +664,12 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .trim_start_matches("/api/runs/")
                 .trim_end_matches("/approve");
             handle_approve(req, run_id, state)
+        }
+        ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/ask") => {
+            let run_id = p
+                .trim_start_matches("/api/runs/")
+                .trim_end_matches("/ask");
+            handle_ask_answer(req, run_id, state)
         }
         ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/steer") => {
             let run_id = p
@@ -1367,6 +1386,7 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
 - `/usage` — ringkasan token, Cache Hit %, dan rincian per model sesi ini
 - `/status` atau `/cache` — status model, `reasoning_effort`, checkpoint `/undo`, & TTL cache
 - `/plan` — aktifkan / matikan mode Plan (baca-saja)
+- `/todo` — lihat progres checklist rencana aktif sesi ini secara instan (0 token LLM)
 - `/new` — mulai sesi percakapan baru yang bersih";
             HttpResponse::ok_json(&json!({ "ok": true, "command": "/help", "reply": reply }))
         }
@@ -1940,6 +1960,39 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "newSession": true,
             "reply": "Memulai sesi percakapan baru yang bersih."
         })),
+        "/todo" => {
+            let steps = clean_sid
+                .map(|sid| {
+                    let raw_msgs = state.store.load_messages(sid).unwrap_or_default();
+                    hydrate_session_plan_for_web(&state.store, sid, &raw_msgs)
+                })
+                .unwrap_or_default();
+            let done_cnt = steps.iter().filter(|s| s.status == "done").count();
+            let plan_json: Vec<Value> = steps
+                .iter()
+                .map(|s| json!({ "text": s.text, "status": s.status }))
+                .collect();
+            let reply = if steps.is_empty() {
+                "Belum ada daftar todo/rencana aktif pada sesi ini.".to_string()
+            } else {
+                let mut lines = vec![format!(
+                    "**Daftar Todo Aktif ({done_cnt}/{} selesai):**",
+                    steps.len()
+                )];
+                for s in &steps {
+                    lines.push(format!("- `{}` {}", s.marker(), s.text));
+                }
+                lines.join("\n")
+            };
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/todo",
+                "plan": plan_json,
+                "done": done_cnt,
+                "total": steps.len(),
+                "reply": reply
+            }))
+        }
         "/plan" => HttpResponse::ok_json(&json!({
             "ok": true,
             "command": "/plan",
@@ -2801,12 +2854,34 @@ fn handle_export_session_md(session_id: &str, state: &SharedState) -> HttpRespon
     )
 }
 
+fn hydrate_session_plan_for_web(
+    store: &Store,
+    session_id: &str,
+    raw_msgs: &[Message],
+) -> Vec<crate::tools::plan::PlanStep> {
+    let mut steps = crate::agent::hydrate_plan_state_from_messages(raw_msgs);
+    if steps.is_empty() {
+        if let Ok(Some(cp)) = store.latest_unconsumed_checkpoint(session_id) {
+            if let Ok(cp_steps) =
+                serde_json::from_str::<Vec<crate::tools::plan::PlanStep>>(&cp.plan_json)
+            {
+                steps = cp_steps;
+            }
+        }
+    }
+    steps
+}
+
 fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse {
     let Ok(Some(info)) = state.store.session_by_id(session_id) else {
         return HttpResponse::not_found();
     };
     let raw_msgs = state.store.load_messages(&info.id).unwrap_or_default();
     let messages = project_messages_for_web(&raw_msgs, &info.created_at, &info.cwd);
+    let plan_steps: Vec<Value> = hydrate_session_plan_for_web(&state.store, &info.id, &raw_msgs)
+        .into_iter()
+        .map(|s| json!({ "text": s.text, "status": s.status }))
+        .collect();
     let mut improvements: Vec<Value> = Vec::new();
     if let Ok(rows) = state.store.list_session_improvements(&info.id) {
         for (idx, (rid, report, ts)) in rows.into_iter().enumerate() {
@@ -2839,6 +2914,7 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
             "inSandbox": in_allowed,
             "resumable": in_allowed,
             "messages": messages,
+            "plan": plan_steps,
             "toolEvents": [],
             "improvements": improvements
         }
@@ -3283,6 +3359,7 @@ async fn handle_chat_stream(
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<WebStreamEvent>(128);
     let (app_tx, mut app_rx) = mpsc::channel::<ApprovalRequest>(16);
+    let (ask_tx, mut ask_rx) = mpsc::channel::<crate::tools::ask::AskUserRequest>(8);
     let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
 
     let clean_sid = body
@@ -3300,6 +3377,7 @@ async fn handle_chat_stream(
         plan_mode: body.plan_mode,
         auto_approve,
         steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
+        ask_tx: Some(ask_tx),
     };
 
     let exec = Arc::clone(&state.executor);
@@ -3309,6 +3387,7 @@ async fn handle_chat_stream(
     let abort_exec = join.abort_handle();
     let approve_all_flag = Arc::new(AtomicBool::new(auto_approve));
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (ask_resolved_tx, mut ask_resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
 
     let run = Arc::new(ActiveRun {
@@ -3325,6 +3404,7 @@ async fn handle_chat_stream(
         abort_coord: Mutex::new(None),
         approve_all: Arc::clone(&approve_all_flag),
         resolved_tx,
+        ask_resolved_tx,
         steer_tx,
         tx,
         snap: Mutex::new(RunSnapshot {
@@ -3332,10 +3412,12 @@ async fn handle_chat_stream(
             session_id: clean_sid.clone(),
             text: String::new(),
             reasoning: String::new(),
+            plan_steps: Vec::new(),
             tool_events: Vec::new(),
             improvements: Vec::new(),
             files: Vec::new(),
             approvals: Vec::new(),
+            asks: Vec::new(),
             finished: false,
             done_frame: None,
         }),
@@ -3364,10 +3446,11 @@ async fn handle_chat_stream(
     let coord_handle = tokio::spawn(async move {
         let mut ev_closed = false;
         let mut app_closed = false;
+        let mut ask_closed = false;
         let mut tool_seq = 0usize;
         let mut emitted_terminal = false;
 
-        while !(ev_closed && app_closed) {
+        while !(ev_closed && app_closed && ask_closed) {
             tokio::select! {
                 ev = ev_rx.recv(), if !ev_closed => {
                     match ev {
@@ -3438,6 +3521,34 @@ async fn handle_chat_stream(
                             let _ = coord_run.tx.send(BroadcastFrame {
                                 seq,
                                 event: "reasoning".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::Plan { steps }) => {
+                            let done_cnt = steps.iter().filter(|s| s.status == "done").count();
+                            let total_cnt = steps.len();
+                            let step_vals: Vec<Value> = steps
+                                .iter()
+                                .map(|s| json!({ "text": s.text, "status": s.status }))
+                                .collect();
+                            let payload = json!({
+                                "type": "plan",
+                                "runId": coord_run.run_id,
+                                "steps": step_vals,
+                                "done": done_cnt,
+                                "total": total_cnt
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.plan_steps = step_vals;
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "plan".into(),
                                 payload,
                                 terminal: false,
                             });
@@ -3578,6 +3689,7 @@ async fn handle_chat_stream(
                                 }
                                 s.finished = true;
                                 s.approvals.clear();
+                s.asks.clear();
                                 let f = BroadcastFrame {
                                     seq: s.seq,
                                     event: "done".into(),
@@ -3608,6 +3720,7 @@ async fn handle_chat_stream(
                                 s.seq += 1;
                                 s.finished = true;
                                 s.approvals.clear();
+                s.asks.clear();
                                 let f = BroadcastFrame {
                                     seq: s.seq,
                                     event: "error".into(),
@@ -3705,6 +3818,68 @@ async fn handle_chat_stream(
                         terminal: false,
                     });
                 }
+                req_opt = ask_rx.recv(), if !ask_closed => {
+                    match req_opt {
+                        Some(req) => {
+                            let aid = format!("ask-{}", uuid::Uuid::new_v4().simple());
+                            let ask_obj = json!({
+                                "id": aid,
+                                "runId": coord_run.run_id,
+                                "question": req.question,
+                                "choices": req.choices,
+                                "context": req.context,
+                                "timeoutSecs": req.timeout_secs,
+                                "createdAt": chrono::Utc::now().to_rfc3339(),
+                            });
+                            let payload = json!({
+                                "type": "ask_user_required",
+                                "runId": coord_run.run_id,
+                                "ask": ask_obj
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.asks.push(PendingAskEntry {
+                                    id: aid,
+                                    payload: ask_obj,
+                                    reply: req.reply,
+                                });
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "ask_user_required".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        None => {
+                            ask_closed = true;
+                        }
+                    }
+                }
+                Some((aid, resp_txt)) = ask_resolved_rx.recv() => {
+                    let payload = json!({
+                        "type": "ask_user_resolved",
+                        "runId": coord_run.run_id,
+                        "askId": aid,
+                        "response": resp_txt,
+                        "resolvedAt": chrono::Utc::now().to_rfc3339()
+                    });
+                    let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                        s.seq += 1;
+                        s.seq
+                    } else {
+                        0
+                    };
+                    let _ = coord_run.tx.send(BroadcastFrame {
+                        seq,
+                        event: "ask_user_resolved".into(),
+                        payload,
+                        terminal: false,
+                    });
+                }
             }
         }
 
@@ -3712,6 +3887,7 @@ async fn handle_chat_stream(
             if let Ok(mut s) = coord_run.snap.lock() {
                 s.finished = true;
                 s.approvals.clear();
+                s.asks.clear();
             }
         }
 
@@ -3863,10 +4039,12 @@ async fn handle_run_reattach_stream(
         session_id,
         text,
         reasoning,
+        plan_steps,
         tool_events,
         improvements,
         files,
         pending_approvals,
+        pending_asks,
         finished,
         done_frame,
     ) = {
@@ -3885,10 +4063,15 @@ async fn handle_run_reattach_stream(
             s.session_id.clone(),
             s.text.clone(),
             s.reasoning.clone(),
+            s.plan_steps.clone(),
             s.tool_events.clone(),
             s.improvements.clone(),
             s.files.clone(),
             s.approvals
+                .iter()
+                .map(|a| a.payload.clone())
+                .collect::<Vec<_>>(),
+            s.asks
                 .iter()
                 .map(|a| a.payload.clone())
                 .collect::<Vec<_>>(),
@@ -3926,6 +4109,22 @@ async fn handle_run_reattach_stream(
             "text": reasoning
         });
         if sse.send_event("reasoning", &reasoning_payload).await.is_err() {
+            return;
+        }
+    }
+    if !plan_steps.is_empty() {
+        let done_cnt = plan_steps
+            .iter()
+            .filter(|v| v.get("status").and_then(|s| s.as_str()) == Some("done"))
+            .count();
+        let plan_payload = json!({
+            "type": "plan",
+            "runId": run.run_id,
+            "steps": plan_steps,
+            "done": done_cnt,
+            "total": plan_steps.len()
+        });
+        if sse.send_event("plan", &plan_payload).await.is_err() {
             return;
         }
     }
@@ -3976,6 +4175,16 @@ async fn handle_run_reattach_stream(
             "approval": appr
         });
         if sse.send_event("approval_required", &p).await.is_err() {
+            return;
+        }
+    }
+    for ask_obj in pending_asks {
+        let p = json!({
+            "type": "ask_user_required",
+            "runId": run.run_id,
+            "ask": ask_obj
+        });
+        if sse.send_event("ask_user_required", &p).await.is_err() {
             return;
         }
     }
@@ -4075,6 +4284,84 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
             404,
             "Not Found",
             &json!({"error": "Permintaan approval tidak ditemukan atau sudah selesai."}),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskAnswerBody {
+    #[serde(default)]
+    ask_id: Option<String>,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    cancel: bool,
+}
+
+fn handle_ask_answer(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpResponse {
+    let body: AskAnswerBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json_status(
+                400,
+                "Bad Request",
+                &json!({"error": "Body JSON jawaban klarifikasi tidak valid."}),
+            );
+        }
+    };
+    let req_aid = body
+        .ask_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let answer_text = if body.cancel {
+        String::new()
+    } else {
+        body.response.unwrap_or_default().trim().to_string()
+    };
+
+    let run = state.runs.lock().ok().and_then(|runs| runs.get(run_id).cloned());
+    let Some(run) = run else {
+        return HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Pertanyaan klarifikasi tidak ditemukan atau sudah selesai."}),
+        );
+    };
+
+    let popped = run.snap.lock().ok().and_then(|mut s| {
+        let idx = match req_aid {
+            Some(wanted) => s.asks.iter().position(|e| e.id == wanted)?,
+            None => {
+                if s.asks.is_empty() {
+                    return None;
+                }
+                0
+            }
+        };
+        Some(s.asks.remove(idx))
+    });
+
+    match popped {
+        Some(entry) => {
+            let aid = entry.id;
+            let _ = entry.reply.send(crate::tools::ask::AskUserAnswer {
+                response: answer_text.clone(),
+                timed_out: false,
+                non_interactive: false,
+            });
+            let _ = run.ask_resolved_tx.send((aid.clone(), answer_text.clone()));
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "askId": aid,
+                "response": answer_text
+            }))
+        }
+        None => HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({"error": "Pertanyaan klarifikasi tidak ditemukan atau sudah selesai."}),
         ),
     }
 }
@@ -4190,6 +4477,7 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                 s.seq += 1;
                 s.finished = true;
                 s.approvals.clear();
+                s.asks.clear();
                 let f = BroadcastFrame {
                     seq: s.seq,
                     event: "error".into(),

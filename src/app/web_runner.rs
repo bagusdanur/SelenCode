@@ -176,6 +176,11 @@ impl WebChatExecutor for NativeWebExecutor {
         ctx.ui_tx = Some(ui_tx.clone());
         ctx.web_file_tx = Some(file_tx);
         ctx.steer_rx = req.steer_rx;
+        if let Some(ask_tx) = req.ask_tx {
+            let timeout = cfg_snap.ask.timeout_secs.max(10);
+            ctx.asker = Arc::new(crate::tools::ask::UserAsker::channel(ask_tx));
+            ctx.ask_timeout_secs = timeout;
+        }
         let forward_events = events.clone();
         let fwd_task = tokio::spawn(async move {
             let mut ui_done = false;
@@ -189,6 +194,9 @@ impl WebChatExecutor for NativeWebExecutor {
                             }
                             Some(UiEvent::ReasoningDelta(t)) => {
                                 let _ = forward_events.send(WebStreamEvent::Reasoning { text: t }).await;
+                            }
+                            Some(UiEvent::PlanSteps(steps)) => {
+                                let _ = forward_events.send(WebStreamEvent::Plan { steps }).await;
                             }
                             Some(UiEvent::ToolStart { name, args }) => {
                                 let _ = forward_events

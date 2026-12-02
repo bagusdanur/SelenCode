@@ -1691,6 +1691,17 @@ async fn run_turn_inner(
             }
         }
     }
+    if let Some(tx) = &ui {
+        let snap_steps = ctx
+            .plan_state
+            .lock()
+            .ok()
+            .map(|st| st.clone())
+            .unwrap_or_default();
+        if !snap_steps.is_empty() {
+            let _ = tx.send(UiEvent::PlanSteps(snap_steps)).await;
+        }
+    }
 
     // Klasifikasi disiplin melapor-dulu (Masalah 3b), lanjutan pekerjaan lama (Hermes v0.5.59),
     // & pemecahan bertahap wajib (Masalah 2).
@@ -4204,9 +4215,16 @@ async fn run_turn_inner(
                 }
             }
             if call.name == "update_plan" && !is_error {
+                let snap_steps = ctx
+                    .plan_state
+                    .lock()
+                    .ok()
+                    .map(|st| st.clone())
+                    .unwrap_or_default();
                 match &ui {
                     Some(tx) => {
                         let _ = tx.send(UiEvent::PlanUpdated(content.clone())).await;
+                        let _ = tx.send(UiEvent::PlanSteps(snap_steps)).await;
                     }
                     None => println!("\n{content}"),
                 }
