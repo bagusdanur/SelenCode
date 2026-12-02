@@ -39,6 +39,18 @@ const MAX_TOTAL_OUTPUT_CHARS: usize = 8_000;
 const DEFAULT_VIEWPORT_W: u32 = 1280;
 const DEFAULT_VIEWPORT_H: u32 = 800;
 
+/// Cek cepat berbasis fakta mesin (bukan tebakan kata): apakah browser CDP siap dipakai
+/// (`SELEN_BROWSER_CDP_URL` terisi oleh pemilik atau biner Chromium/Chrome/Edge tersedia di host).
+/// Dipakai `inactive_toolsets_hint` agar Termux tanpa Chromium tidak memicu `activate_toolset(["browser"])`
+/// yang memutasi `tools[]` & memecah prompt cache puluhan ribu token hanya untuk langsung error (v0.5.62).
+pub fn browser_is_available() -> bool {
+    let has_cdp_env = std::env::var("SELEN_BROWSER_CDP_URL")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    has_cdp_env || detect_preview_capabilities().browser_bin.is_some()
+}
+
 /// Validasi URL target browser: hanya `http://`/`https://`.
 /// `localhost`/`127.0.0.1`/`[::1]` diizinkan untuk menguji dev server lokal,
 /// sedangkan semua host non-localhost wajib lolos cek SSRF `check_url_allowed`

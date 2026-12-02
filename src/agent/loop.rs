@@ -2138,6 +2138,14 @@ async fn run_turn_inner(
         .lock()
         .ok()
         .and_then(|st| format_active_plan_for_injection(&st));
+    // v0.5.62 (Hermes prefix immutability): bekukan snapshot `env_facts` di awal giliran agar
+    // penemuan fakta baru di konteks panjang (>= 12K token, mis. `missing_cmd:perl` di 41K token)
+    // TIDAK menyisipkan blok baru di `snapshot[1]` yang memecah 39K+ token prompt cache!
+    let mut turn_frozen_env_facts: Option<String> = ctx
+        .env_facts
+        .lock()
+        .ok()
+        .and_then(|ef| ef.format_for_snapshot());
     let turn_inject_multistage_directive =
         large_multistage_turn && turn_frozen_plan_block.is_none();
 
@@ -2181,41 +2189,15 @@ async fn run_turn_inner(
             2,
             current_turn_start_idx,
         );
-        // Tahap 1 & Perbaikan 1 (v0.5.11) + Masalah 2 (v0.5.19):
-        // - Pada giliran resume (`lean_resume && step >= 2`), tetap pangkas hasil tool besar di luar
-        //   2 pesan terakhir agar resume E tetap ramping (<= 7.500 token).
-        // - Pada sesi biasa (non-resume), JANGAN menjalankan prune bergeser per langkah di setiap
-        //   pesan > 20! Mutasi prefiks bergeser setiap langkah mematahkan prompt cache prefiks provider
-        //   (Gemini/OpenAI/Anthropic) pada panggilan #11..#77; pemangkasan konteks sesi biasa kini
-        //   sepenuhnya ditangani prune proaktif bergelombang dengan landasan histeresis (rearm runway).
-        // v0.5.39 + v0.5.41 (port eksak Hermes `reanchor_current_turn_user_idx` + episodic prune):
-        // - Pada giliran resume BACA-SAJA (`!protect_resume_reads`, mis. Resume E), tetap pangkas
-        //   hasil tool besar di luar 2 pesan terakhir agar resume ringan tetap <= 7.500 token.
-        // - Pada giliran resume EDIT/CODING (`protect_resume_reads == true`), HENTIKAN sliding prune
-        //   per-langkah yang dulu mematahkan prompt cache di setiap ronde >= 7 (cache hit jatuh ke ~32%!)
-        //   dan serahkan sepenuhnya ke prune proaktif bergelombang di bawah yang memiliki landasan
-        //   histeresis `proactive_prune_rearm_tokens` (menjaga prefiks 100% byte-identik -> cache hit ~85–95%!).
-        let protect_resume_reads =
-            turn_requests_edit || continuation_turn || !corrector.edited_files.is_empty();
-        let pruned_resume_readonly = if lean_resume && step >= 2 && !protect_resume_reads {
-            prune_old_tool_results_with_archive_protecting_turn(
-                messages,
-                &prune_dir,
-                2,
-                None,
-            )
-        } else {
-            0
-        };
-        let mut pruned_now = pruned_skills + pruned_resume_readonly;
-        // v0.5.41: hanya reset dedup/read_tracker bila hasil tool nyata dipangkas (bukan sekadar `skill_view`),
-        // agar model tidak membaca ulang berkas utuh yang masih ada di konteks!
-        if pruned_resume_readonly > 0 {
-            dedup.clear_file_reads();
-            if let Ok(mut tracker) = ctx.read_tracker.lock() {
-                tracker.reset_generation();
-            }
-        }
+        // v0.5.62 (Hermes pure append-only prefix immutability — hapus sliding prune per-langkah!):
+        // Pemangkasan per-langkah (`pruned_resume_readonly`) berbasis daftar kata manual DIHAPUS TOTAL
+        // karena selalu jebol saat pengguna memakai frasa baru (mis. "redesign" -> 18× prun=1..2,
+        // baca ulang berkas 6×, cache hit anjlok ke 38%!).
+        // Riwayat pra-resume sudah diringkas deterministik 1× di `build_resume_snapshot_with_read_status`,
+        // sementara pemangkasan giliran aktif ditangani sepenuhnya oleh 1 mesin terpadu Hermes
+        // (prune proaktif episodik berbasis ambang token + landasan histeresis `proactive_prune_rearm_tokens`)
+        // sehingga prefiks 100% byte-identik untuk SEMUA jenis prompt tanpa ketergantungan keyword!
+        let mut pruned_now = pruned_skills;
         // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 + v0.5.38–v0.5.39 (port Hermes `reanchor_current_turn_user_idx`
         // + `_LEAN_TAIL_KEEP_TOOL_ROUNDS = 6` + `_LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500`):
         // Pemangkasan proaktif 3-pass berdasarkan tekanan token riil, hanya menyala saat melewati
@@ -2413,22 +2395,33 @@ async fn run_turn_inner(
                     list.join(", ")
                 ));
             }
-            if let Some(ef_block) = ctx
-                .env_facts
-                .lock()
-                .ok()
-                .and_then(|ef| ef.format_for_snapshot())
-            {
-                volatile_sections.push(format!(
-                    "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
-                ));
-            }
             if overflow_compactions > 0 {
                 turn_frozen_plan_block = ctx
                     .plan_state
                     .lock()
                     .ok()
                     .and_then(|st| format_active_plan_for_injection(&st));
+                turn_frozen_env_facts = ctx
+                    .env_facts
+                    .lock()
+                    .ok()
+                    .and_then(|ef| ef.format_for_snapshot());
+            }
+            // Pada konteks panjang (>= 12K token), gunakan `turn_frozen_env_facts` agar penemuan
+            // fakta baru di tengah giliran tidak menyisipkan `snapshot[1]` yang memecah 39K+ token
+            // prompt cache riwayat (fakta baru tetap tersimpan di SQLite untuk giliran berikut).
+            let ef_block_for_call = if estimate_tokens(&snapshot) >= 12_000 {
+                turn_frozen_env_facts.clone()
+            } else {
+                ctx.env_facts
+                    .lock()
+                    .ok()
+                    .and_then(|ef| ef.format_for_snapshot())
+            };
+            if let Some(ef_block) = ef_block_for_call {
+                volatile_sections.push(format!(
+                    "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
+                ));
             }
             if let Some(ref plan_block) = turn_frozen_plan_block {
                 let mut sec = format!("--- Rencana Tahap Aktif ---\n{plan_block}");

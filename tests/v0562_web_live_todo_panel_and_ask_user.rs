@@ -10,14 +10,16 @@
 use async_trait::async_trait;
 use selencode::agent::context::{analyze_token_breakdown, build_system_prompt};
 use selencode::agent::plan::TurnMode;
-use selencode::providers::{Block, Message, Role};
+use selencode::agent::run_turn_counted;
+use selencode::context_index::RepoIndex;
+use selencode::providers::{AssistantReply, Block, Message, Provider, Role, StreamEvent, ToolCall, ToolSpec};
 use selencode::repl::{parse_slash_command, SlashCommand};
 use selencode::security::ApprovalRequest;
 use selencode::store::Store;
 use selencode::tools::ask::AskUserRequest;
 use selencode::tools::plan::PlanStep;
 use selencode::tools::toolsets::{active_tool_specs_for_turn, select_initial_toolsets};
-use selencode::tools::default_registry;
+use selencode::tools::{default_registry, Ctx};
 use selencode::web::server::{
     start_web_server, WebChatExecutor, WebChatRequest, WebModelOption, WebServerConfig,
     WebStreamEvent,
@@ -242,13 +244,12 @@ async fn v0562_web_session_plan_hydration_live_sse_plan_and_interactive_ask_user
     let mut saw_ask_resolved = false;
     let mut saw_final_answer = false;
 
-    while let Ok(Some(chunk)) = tokio::time::timeout(
+    while let Ok(Ok(Some(bytes))) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         stream.chunk(),
     )
     .await
     {
-        let Ok(bytes) = chunk else { break };
         sse_buf.push_str(&String::from_utf8_lossy(&bytes));
 
         while let Some(sep) = sse_buf.find("\n\n") {
@@ -350,5 +351,121 @@ fn v0562_slash_todo_embedded_spa_ui_and_lean_token_budget() {
         bd.total_tokens() < 2_000,
         "prompt awal wajib tetap < 2.000 token, dapat {}",
         bd.total_tokens()
+    );
+}
+
+#[tokio::test]
+async fn v0562_hermes_prefix_immutability_without_keywords_and_repo_index_skips_build_artifacts() {
+    let dir = temp_dir("prefix-immutability");
+    let big_css = "body { color: #111; background: #fff; }\n".repeat(120);
+    std::fs::write(dir.join("app.css"), &big_css).unwrap();
+    std::fs::write(dir.join("page.svelte"), "<main>KasKu</main>\n".repeat(120)).unwrap();
+
+    // 1. Uji RepoIndex (Smart Index): abaikan .svelte-kit/output & .local/share/selencode!
+    let build_dir = dir.join(".svelte-kit").join("output").join("client");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::write(
+        build_dir.join("chunk.js"),
+        "export function is_skipped_minified_unique_xyz() { return 1; }\n",
+    )
+    .unwrap();
+    let local_skill_dir = dir.join(".local").join("share").join("selencode").join("skills");
+    std::fs::create_dir_all(&local_skill_dir).unwrap();
+    std::fs::write(
+        local_skill_dir.join("SKILL.md"),
+        "frontend_design_internal_unique_xyz\n",
+    )
+    .unwrap();
+    let mut idx = RepoIndex::new(dir.clone());
+    let hits_build = idx.query("is_skipped_minified_unique_xyz", 5, 2048);
+    assert!(
+        hits_build.is_empty(),
+        "RepoIndex dilarang mengindeks .svelte-kit/output: {hits_build:?}"
+    );
+    let hits_local = idx.query("frontend_design_internal_unique_xyz", 5, 2048);
+    assert!(
+        hits_local.is_empty(),
+        "RepoIndex dilarang mengindeks .local/share/selencode: {hits_local:?}"
+    );
+
+    // 2. Uji Hermes prefix immutability pada `lean_resume` TANPA bergantung daftar kata manual:
+    // prompt arbitrer ("poles biar estetik") dilarang memicu sliding prune per-langkah di step >= 2!
+    struct ArbitraryPromptReadsProv {
+        calls: std::sync::atomic::AtomicUsize,
+        saw_pruned: Arc<std::sync::Mutex<bool>>,
+    }
+    #[async_trait]
+    impl Provider for ArbitraryPromptReadsProv {
+        fn model_name(&self) -> &str {
+            "mock-v0562-prefix"
+        }
+        async fn stream_chat(
+            &self,
+            msgs: &[Message],
+            _tools: &[ToolSpec],
+            _tx: mpsc::Sender<StreamEvent>,
+        ) -> anyhow::Result<AssistantReply> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Ok(AssistantReply {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        args: json!({"path": "app.css"}),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                });
+            }
+            if n == 1 {
+                return Ok(AssistantReply {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "c2".into(),
+                        name: "read_file".into(),
+                        args: json!({"path": "page.svelte"}),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                });
+            }
+            // Pada Call #3 (step == 2), isi `app.css` dari step 0 WAJIB masih utuh 100%!
+            for m in msgs {
+                for b in &m.content {
+                    if let Block::ToolResult { id, content, .. } = b {
+                        if id == "c1" && !content.contains("background: #fff") {
+                            *self.saw_pruned.lock().unwrap() = true;
+                        }
+                    }
+                }
+            }
+            Ok(AssistantReply {
+                text: "Selesai membaca tanpa prune bergeser.".into(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+    }
+
+    let saw_pruned = Arc::new(std::sync::Mutex::new(false));
+    let prov: Arc<dyn Provider> = Arc::new(ArbitraryPromptReadsProv {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        saw_pruned: saw_pruned.clone(),
+    });
+    let reg = default_registry();
+    let ctx = Ctx::new(dir.clone(), true).with_resumed_session(true);
+    let mut msgs = vec![
+        Message::text(Role::System, "sys lama"),
+        Message::text(Role::User, "Halo"),
+        Message::text(Role::Assistant, "Halo!"),
+    ];
+    let _ = run_turn_counted(prov, &reg, &ctx, &mut msgs, "poles biar estetik", 5)
+        .await
+        .unwrap();
+    assert!(
+        !*saw_pruned.lock().unwrap(),
+        "giliran resume dilarang melakukan sliding prune per-langkah untuk prompt apa pun (tanpa daftar kata manual)!"
     );
 }

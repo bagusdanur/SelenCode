@@ -798,6 +798,9 @@ pub fn inactive_toolsets_hint(registry: &Registry, active_toolsets: &HashSet<Str
     let reg_names = registry.names();
     let mut avail = Vec::new();
     for (name, _, members) in EXTENDED_TOOLSETS {
+        if *name == "browser" && !crate::tools::browser::browser_is_available() {
+            continue;
+        }
         if !active_toolsets.contains(*name)
             && members.iter().any(|m| reg_names.iter().any(|r| r == m))
         {
