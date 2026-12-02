@@ -1401,6 +1401,9 @@ async fn run_turn_inner(
     // dapat meneruskan progres live ke induk/Telegram tanpa mengubah tanda tangan fungsi (Masalah 3 & 6).
     let run_ctx = ctx.clone().with_ui_tx(ui.clone());
     let ctx = &run_ctx;
+    // v0.5.57: tahan Android wake-lock secara otomatis hanya saat berjalan di Termux (0 biaya di OS lain).
+    let _termux_wakelock = crate::termux_api::TermuxWakeLockGuard::acquire();
+    let turn_wall_start = std::time::Instant::now();
 
     // Hidrasi fakta lingkungan terverifikasi dari SQLite (Masalah 9 — selamat dari `/resume`).
     if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
@@ -3020,6 +3023,10 @@ async fn run_turn_inner(
                     })
                     .await;
             }
+            crate::termux_api::maybe_notify_turn_done(
+                turn_wall_start.elapsed().as_secs(),
+                &last_text,
+            );
             return Ok((last_text, have_usage.then_some(turn_usage)));
         }
 
@@ -4519,7 +4526,7 @@ fn shape_tool_output(
     turn_budget: usize,
 ) -> String {
     let char_len = redacted.chars().count();
-    if tool_name == "run_shell" {
+    if matches!(tool_name, "run_shell" | "shell_session_exec") {
         let cap = budget.shell_cap_chars.max(1_000);
         if char_len > budget.spillover_chars && budget.spillover_chars > 0 {
             if let Some(spilled) = spillover_with_preview(
@@ -4541,7 +4548,7 @@ fn shape_tool_output(
                 *turn_tool_chars_used += spilled.chars().count();
                 return spilled;
             }
-            let cut = head_tail_truncate(&redacted, cap);
+            let cut = crate::agent::context::compact_shell_output_error_aware(&redacted, cap);
             *turn_tool_chars_used += cut.chars().count();
             return cut;
         }
@@ -4566,8 +4573,11 @@ fn shape_tool_output(
             return spilled;
         }
     }
-    let shaped = if tool_name == "run_shell" {
-        head_tail_truncate(&redacted, budget.shell_cap_chars.max(1_000))
+    let shaped = if matches!(tool_name, "run_shell" | "shell_session_exec") {
+        crate::agent::context::compact_shell_output_error_aware(
+            &redacted,
+            budget.shell_cap_chars.max(1_000),
+        )
     } else {
         truncate(redacted)
     };

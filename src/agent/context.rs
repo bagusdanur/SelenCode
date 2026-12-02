@@ -1213,6 +1213,173 @@ pub fn session_archive_dir(kind: &str, session_id: &str) -> std::path::PathBuf {
     base.join("selencode").join(kind).join(safe_sid)
 }
 
+/// Deteksi apakah satu baris keluaran shell memuat sinyal diagnostik error/traceback/gagal uji
+/// yang wajib dipertahankan saat keluaran panjang diringkas (v0.5.57).
+pub fn is_shell_diagnostic_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if [
+        "error[",
+        "error:",
+        "panicked at",
+        "test result: FAILED",
+        "Traceback (most recent call last)",
+        "SyntaxError:",
+        "TypeError:",
+        "ValueError:",
+        "ImportError:",
+        "ModuleNotFoundError:",
+        "AttributeError:",
+        "KeyError:",
+        "NameError:",
+        "AssertionError",
+        "ReferenceError:",
+        "RangeError:",
+        "RollupError",
+        "Build failed",
+        "Segmentation fault",
+        "Permission denied",
+        "command not found",
+        "No such file or directory",
+        "ERR!",
+        "FATAL",
+        "fatal:",
+        "Exception:",
+    ]
+    .iter()
+    .any(|kw| t.contains(kw))
+    {
+        return true;
+    }
+    if t.starts_with("FAIL ") || t.starts_with("FAILED ") || t.ends_with("... FAILED") {
+        return true;
+    }
+    // Deteksi galat TypeScript (`error TS2304:` / `TS1005:`)
+    if let Some(pos) = t.find("TS") {
+        let rest = &t[pos + 2..];
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 4 && rest.as_bytes().get(4) == Some(&b':') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kompresi keluaran `run_shell` / `shell_session_exec` yang sadar-error (v0.5.57):
+/// - Selalu mempertahankan baris `exit code:` dan cuplikan kepala/ekor.
+/// - Bila terdapat baris error/traceback/FAILED di bagian TENGAH keluaran panjang, otomatis mengekstrak
+///   jendela konteks di sekitar baris error bernomor agar model langsung melihat akar masalah tanpa perlu
+///   panggilan `read_file` tambahan pada file spillover (menghemat token & putaran LLM).
+/// - Bila tidak ada error di bagian tengah, mundur mulus ke `head_tail_truncate`.
+pub fn compact_shell_output_error_aware(text: &str, max_chars: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars || max_chars < 220 {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 12 {
+        return head_tail_truncate(text, max_chars);
+    }
+
+    let head_budget = (max_chars * 18 / 100).max(120);
+    let tail_budget = (max_chars * 30 / 100).max(180);
+    let diag_budget = max_chars.saturating_sub(head_budget + tail_budget + 180);
+
+    // Kumpulkan indeks baris kepala dan ekor yang tercakup oleh anggaran head/tail.
+    let mut head_lines_out = String::new();
+    let mut head_end_idx = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let clipped: String = line.chars().take(240).collect();
+        let next_len = head_lines_out.chars().count() + clipped.chars().count() + 1;
+        if idx > 0 && next_len > head_budget {
+            break;
+        }
+        if !head_lines_out.is_empty() {
+            head_lines_out.push('\n');
+        }
+        head_lines_out.push_str(&clipped);
+        head_end_idx = idx + 1;
+    }
+
+    let mut tail_rev: Vec<String> = Vec::new();
+    let mut tail_chars = 0usize;
+    let mut tail_start_idx = lines.len();
+    for idx in (head_end_idx..lines.len()).rev() {
+        let clipped: String = lines[idx].chars().take(240).collect();
+        let add = clipped.chars().count() + 1;
+        if !tail_rev.is_empty() && tail_chars + add > tail_budget {
+            break;
+        }
+        tail_rev.push(clipped);
+        tail_chars += add;
+        tail_start_idx = idx;
+    }
+    tail_rev.reverse();
+
+    if head_end_idx >= tail_start_idx || diag_budget < 120 {
+        return head_tail_truncate(text, max_chars);
+    }
+
+    // Cari baris diagnostik di wilayah TENGAH (`head_end_idx .. tail_start_idx`).
+    let mid_anchors: Vec<usize> = (head_end_idx..tail_start_idx)
+        .filter(|&i| is_shell_diagnostic_line(lines[i]))
+        .collect();
+    if mid_anchors.is_empty() {
+        return head_tail_truncate(text, max_chars);
+    }
+
+    // Perluas setiap jangkar menjadi jendela `[i-1 ..= i+2]` di dalam wilayah tengah & gabungkan rentang tumpang-tindih.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for a in mid_anchors {
+        let s = a.saturating_sub(1).max(head_end_idx);
+        let e = (a + 3).min(tail_start_idx);
+        if let Some(last) = ranges.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        ranges.push((s, e));
+    }
+
+    let mut diag_out = String::new();
+    let mut kept_diag_lines = 0usize;
+    'outer: for (r_idx, (s, e)) in ranges.into_iter().enumerate() {
+        if r_idx > 0 && !diag_out.is_empty() {
+            let sep = "\n---";
+            if diag_out.chars().count() + sep.chars().count() > diag_budget {
+                break;
+            }
+            diag_out.push_str(sep);
+        }
+        for i in s..e {
+            let clipped: String = lines[i].chars().take(240).collect();
+            let row = format!("L{}: {clipped}", i + 1);
+            let add = row.chars().count() + usize::from(!diag_out.is_empty());
+            if diag_out.chars().count() + add > diag_budget {
+                break 'outer;
+            }
+            if !diag_out.is_empty() {
+                diag_out.push('\n');
+            }
+            diag_out.push_str(&row);
+            kept_diag_lines += 1;
+        }
+    }
+
+    if diag_out.is_empty() {
+        return head_tail_truncate(text, max_chars);
+    }
+
+    let tail_joined = tail_rev.join("\n");
+    format!(
+        "{head_lines_out}\n\n... [ekstraksi diagnostik error-aware: {kept_diag_lines} baris error tengah dipertahankan dari {} total baris] ...\n{diag_out}\n... [akhir ekstraksi diagnostik] ...\n\n{tail_joined}",
+        lines.len()
+    )
+}
+
 /// Pemotongan 40% kepala + 60% ekor untuk output shell/command panjang (Tahap 4),
 /// menjaga error/ringkasan di bagian akhir tetap utuh.
 pub fn head_tail_truncate(text: &str, max_chars: usize) -> String {
@@ -1259,7 +1426,11 @@ pub fn spillover_with_preview(
     );
     let path = dir.join(file_name);
     let _ = std::fs::write(&path, redacted_content);
-    let preview = head_tail_truncate(redacted_content, preview_chars.max(400));
+    let preview = if matches!(tool_name, "run_shell" | "shell_session_exec") {
+        compact_shell_output_error_aware(redacted_content, preview_chars.max(400))
+    } else {
+        head_tail_truncate(redacted_content, preview_chars.max(400))
+    };
     Some(format!(
         "[Spillover `{tool_name}` ({total} char) — arsip penuh: {}]\n\
          (Catatan: bagian tengah tidak ditampilkan; gunakan `search_text` atau `read_file` dengan `start_line`/`end_line` pada file asli/arsip bila mencari detail tertentu.)\n\
