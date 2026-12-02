@@ -242,9 +242,13 @@ async fn p1_resume_followup_calls_stay_lean_and_lazy_toolsets_work() {
         tcounts[2], 7,
         "setelah activate_toolset(['history']), session_search langsung aktif di giliran yang sama"
     );
+    // v0.5.62 (Hermes prefix immutability): sliding prune per-langkah di `step == 2` sengaja dihapus
+    // karena mematahkan prompt cache prefiks & memaksa `read_file` ulang. Pemangkasan kini sepenuhnya
+    // episodik berdasarkan ambang `proactive_prune_tokens` + landasan histeresis, sehingga pada step 2
+    // di bawah ambang tekanan token hasil bacaan tetap utuh byte-identik.
     assert!(
-        *big_pruned.lock().unwrap(),
-        "hasil tool besar pada langkah awal giliran resume wajib ter-prune pada langkah lanjutan"
+        !*big_pruned.lock().unwrap(),
+        "v0.5.62: hasil bacaan giliran resume dilarang dipangkas sliding prune per-langkah di bawah ambang proaktif"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
