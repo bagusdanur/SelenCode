@@ -2056,7 +2056,7 @@ fn project_messages_for_web(raw: &[Message], fallback_ts: &str, session_cwd: &st
                                     raw_p,
                                     &cwd_path,
                                     &[],
-                                    &data_root,
+                                    data_root.as_deref(),
                                     TELEGRAM_MAX_FILE_BYTES,
                                 )
                             {
