@@ -446,13 +446,13 @@ async fn v0563_web_session_autoclears_all_done_plan_while_keeping_unfinished_pla
 
 #[test]
 fn v0563_embedded_spa_has_dismiss_button_initial_sessions_pure_spa_and_lean_prompt_under_2000() {
-    let paths = ui_assets::list_paths();
+    let paths = ui_assets::embedded_paths();
     let mut saw_dismiss = false;
     let mut saw_initial_sessions_hydration = false;
     let mut saw_pure_spa_routes = false;
     for path in &paths {
-        if let Some((bytes, _)) = ui_assets::get_asset(path) {
-            let text = String::from_utf8_lossy(&bytes);
+        if let Some(bytes) = ui_assets::lookup_embedded(path) {
+            let text = String::from_utf8_lossy(bytes);
             if text.contains("live-plan-dismiss") {
                 saw_dismiss = true;
             }
