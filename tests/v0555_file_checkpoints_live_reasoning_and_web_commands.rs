@@ -52,7 +52,7 @@ async fn persistent_file_checkpoints_record_and_undo_restores_disk_state() {
 
     // Giliran 1: user meminta edit berkas lama & buat berkas baru
     store
-        .append_message(&sid, &Message::text(Role::User, "Ubah app.txt dan buat new.txt"))
+        .save_messages(&sid, &[Message::text(Role::User, "Ubah app.txt dan buat new.txt")])
         .unwrap();
 
     let reg = default_registry();
@@ -210,20 +210,21 @@ async fn web_api_streams_reasoning_sse_and_serves_new_zero_token_commands() {
         .unwrap();
 
     // Isi riwayat 10 pesan + usage dengan cache hit + 1 file checkpoint
+    let mut seed_msgs = Vec::new();
     for i in 0..5 {
-        store
-            .append_message(&sid, &Message::text(Role::User, format!("Langkah user #{i}: {}", "detail ".repeat(40))))
-            .unwrap();
-        store
-            .append_message(
-                &sid,
-                &Message {
-                    role: Role::Assistant,
-                    content: vec![Block::Text(format!("Balasan asisten #{i}: {}", "penjelasan ".repeat(40)))],
-                },
-            )
-            .unwrap();
+        seed_msgs.push(Message::text(
+            Role::User,
+            format!("Langkah user #{i}: {}", "detail ".repeat(40)),
+        ));
+        seed_msgs.push(Message {
+            role: Role::Assistant,
+            content: vec![Block::Text(format!(
+                "Balasan asisten #{i}: {}",
+                "penjelasan ".repeat(40)
+            ))],
+        });
     }
+    store.save_messages(&sid, &seed_msgs).unwrap();
     store
         .record_usage_full(
             &sid,
@@ -234,6 +235,7 @@ async fn web_api_streams_reasoning_sse_and_serves_new_zero_token_commands() {
                 cache_read_tokens: 8_500,
                 cache_write_tokens: 1_500,
             },
+            "main",
         )
         .unwrap();
 
@@ -251,7 +253,7 @@ async fn web_api_streams_reasoning_sse_and_serves_new_zero_token_commands() {
             &self,
             req: WebChatRequest,
             events: mpsc::Sender<WebStreamEvent>,
-            _approval_tx: mpsc::UnboundedSender<(ApprovalRequest, tokio::sync::oneshot::Sender<bool>)>,
+            _approvals: mpsc::Sender<ApprovalRequest>,
         ) {
             let sid_out = req.session_id.unwrap_or_else(|| "sess-mock".into());
             let _ = events
