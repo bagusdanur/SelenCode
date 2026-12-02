@@ -2140,6 +2140,29 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             .collect::<Vec<_>>())
     };
 
+    let capabilities = json!({
+        "streaming": true,
+        "multiSessionDb": true,
+        "interactiveApproval": true,
+        "planModeFlag": true,
+        "cancelRun": true,
+        "externalExpose": true,
+        "pwa": true,
+        "nativeRust": true,
+        "fileUpload": true,
+        "fileDownload": true,
+        "runReattach": true,
+        "midTurnSteering": true,
+        "reasoningControl": true,
+        "sessionFork": true,
+        "sessionRewind": true,
+        "cacheTtlClock": true,
+        "slashCommands": true,
+        "sessionSearch": true,
+        "sessionManage": true,
+        "customCommands": true
+    });
+
     HttpResponse::ok_json(&json!({
         "connected": true,
         "mode": "native-rust-selen-web",
@@ -2162,28 +2185,7 @@ fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         "sandboxSessionCount": sandbox_count,
         "reasoningEffort": app_cfg.agent.reasoning_effort.as_deref().unwrap_or("auto"),
         "promptCacheTtlSecs": crate::agent::context::PROMPT_CACHE_TTL_SECS,
-        "capabilities": {
-            "streaming": true,
-            "multiSessionDb": true,
-            "interactiveApproval": true,
-            "planModeFlag": true,
-            "cancelRun": true,
-            "externalExpose": true,
-            "pwa": true,
-            "nativeRust": true,
-            "fileUpload": true,
-            "fileDownload": true,
-            "runReattach": true,
-            "midTurnSteering": true,
-            "reasoningControl": true,
-            "sessionFork": true,
-            "sessionRewind": true,
-            "cacheTtlClock": true,
-            "slashCommands": true,
-            "sessionSearch": true,
-            "sessionManage": true,
-            "customCommands": true
-        }
+        "capabilities": capabilities
     }))
 }
 
