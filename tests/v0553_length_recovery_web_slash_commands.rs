@@ -153,7 +153,7 @@ async fn length_truncation_auto_recovers_once_without_aborting_turn() {
     let reg = default_registry();
     let ctx = Ctx::new(ws.clone(), true).with_store(store.clone(), sid.clone());
     let mut msgs = Vec::new();
-    let out = run_turn_counted(prov, &reg, &ctx, &mut msgs, "Buat modul part1.js", 6)
+    let (out, _usage) = run_turn_counted(prov, &reg, &ctx, &mut msgs, "Buat modul part1.js", 6)
         .await
         .unwrap();
 
