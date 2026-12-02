@@ -288,7 +288,7 @@ async fn v0562_web_session_plan_hydration_live_sse_plan_and_interactive_ask_user
             } else if ev_name == "ask_user_resolved" {
                 saw_ask_resolved = true;
             } else if ev_name == "done" {
-                if v["finalText"]
+                if v["text"]
                     .as_str()
                     .unwrap_or("")
                     .contains("Pilihan pengguna diterima: SPA Statis")
