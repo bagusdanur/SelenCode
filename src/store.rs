@@ -126,6 +126,26 @@ pub struct MemoryItem {
     pub updated_at: String,
 }
 
+/// Ringkasan pemakaian token & prompt cache per model dalam satu sesi (v0.5.55).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUsageSummary {
+    pub model: String,
+    pub calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// Laporan hasil `/undo` checkpoint berkas disk per giliran (v0.5.55).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUndoReport {
+    pub turn_id: i64,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub remaining_turns: usize,
+}
+
 /// Satu rekaman berkas yang telah dibaca dalam sesi untuk dedup `read_file` lintas resume (v0.5.32).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedReadFile {
@@ -549,6 +569,17 @@ CREATE TABLE IF NOT EXISTS gateway_ingress_log (
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_gateway_ingress_chat ON gateway_ingress_log(chat_id, id);
+CREATE TABLE IF NOT EXISTS file_checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    turn_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    existed INTEGER NOT NULL DEFAULT 1,
+                    prev_content BLOB,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(session_id, turn_id, path));
+CREATE INDEX IF NOT EXISTS idx_file_checkpoints_session ON file_checkpoints(session_id, turn_id, id);
 ";
 
 fn now() -> String {
@@ -1646,6 +1677,189 @@ impl Store {
             i.unwrap_or(0).max(0) as u64,
             o.unwrap_or(0).max(0) as u64,
         ))
+    }
+
+    /// Ringkasan pemakaian token & prompt cache per model dalam satu sesi (v0.5.55).
+    pub fn usage_by_model(&self, session_id: &str) -> Result<Vec<ModelUsageSummary>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT model, COUNT(*), SUM(input_tokens), SUM(output_tokens), \
+                    SUM(cache_read_tokens), SUM(cache_write_tokens) \
+             FROM usage WHERE session_id = ?1 \
+             GROUP BY model ORDER BY SUM(input_tokens) DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| {
+            Ok(ModelUsageSummary {
+                model: r.get::<_, String>(0)?,
+                calls: r.get::<_, i64>(1)?.max(0) as usize,
+                input_tokens: r.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64,
+                output_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64,
+                cache_read_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64,
+                cache_write_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- Checkpoint Berkas Disk Persisten Per Giliran (/undo, v0.5.55) ----------
+
+    /// Simpan snapshot isi berkas SEBELUM dimodifikasi oleh `write_file`/`edit_file` pada giliran aktif.
+    /// Hanya menyimpan sentuhan pertama per `(session_id, turn_id, path)` agar `/undo` selalu memulihkan
+    /// kondisi tepat sebelum giliran itu berjalan, meskipun berkas diedit berkali-kali dalam satu giliran.
+    pub fn record_file_checkpoint(
+        &self,
+        session_id: &str,
+        abs_path: &std::path::Path,
+        rel_path: &str,
+        prev_content: Option<&[u8]>,
+    ) -> Result<()> {
+        const MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024; // 2 MB per berkas
+        const MAX_CHECKPOINT_TURNS: i64 = 40;
+        if crate::security::is_secret_file(abs_path) {
+            return Ok(());
+        }
+        if let Some(bytes) = prev_content {
+            if bytes.len() > MAX_CHECKPOINT_BYTES {
+                return Ok(());
+            }
+        }
+        let canon = crate::security::normalize_sandbox_path(abs_path)
+            .to_string_lossy()
+            .to_string();
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let turn_id: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1 AND role = 'user'",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let existed: i64 = if prev_content.is_some() { 1 } else { 0 };
+        conn.execute(
+            "INSERT OR IGNORE INTO file_checkpoints \
+             (session_id, turn_id, path, rel_path, existed, prev_content, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                session_id,
+                turn_id,
+                canon,
+                rel_path,
+                existed,
+                prev_content,
+                now()
+            ],
+        )?;
+        // Pangkas giliran checkpoint tertua bila melebihi 40 giliran per sesi agar SQLite tetap ramping.
+        let _ = conn.execute(
+            "DELETE FROM file_checkpoints \
+             WHERE session_id = ?1 AND turn_id NOT IN (\
+                SELECT DISTINCT turn_id FROM file_checkpoints \
+                WHERE session_id = ?1 ORDER BY turn_id DESC LIMIT ?2\
+             )",
+            rusqlite::params![session_id, MAX_CHECKPOINT_TURNS],
+        );
+        Ok(())
+    }
+
+    /// Jumlah giliran checkpoint berkas disk yang masih dapat di-`/undo` untuk satu sesi.
+    pub fn file_checkpoint_count(&self, session_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT turn_id) FROM file_checkpoints WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    /// Pulihkan semua berkas pada giliran checkpoint terakhir ke keadaan tepat sebelum giliran tersebut.
+    /// Jika `allowed_root` diberikan, setiap target diverifikasi tetap berada di dalam workspace tersebut.
+    pub fn undo_last_file_checkpoint(
+        &self,
+        session_id: &str,
+        allowed_root: Option<&std::path::Path>,
+    ) -> Result<Option<FileUndoReport>> {
+        let (max_turn, rows) = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            let max_turn: Option<i64> = conn.query_row(
+                "SELECT MAX(turn_id) FROM file_checkpoints WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )?;
+            let Some(turn_id) = max_turn else {
+                return Ok(None);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT path, rel_path, existed, prev_content FROM file_checkpoints \
+                 WHERE session_id = ?1 AND turn_id = ?2 ORDER BY id DESC",
+            )?;
+            let mapped = stmt.query_map(rusqlite::params![session_id, turn_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for row in mapped {
+                items.push(row?);
+            }
+            (turn_id, items)
+        };
+
+        let root_norm = allowed_root.map(crate::security::normalize_sandbox_path);
+        let mut restored = Vec::new();
+        let mut removed = Vec::new();
+        for (path_s, rel_path, existed, prev_content) in rows {
+            let p = std::path::PathBuf::from(&path_s);
+            if crate::security::is_secret_file(&p) {
+                continue;
+            }
+            if let Some(ref root) = root_norm {
+                let norm_p = crate::security::normalize_sandbox_path(&p);
+                if !norm_p.starts_with(root) {
+                    continue;
+                }
+            }
+            if existed {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&p, prev_content.unwrap_or_default())?;
+                restored.push(rel_path);
+            } else {
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                removed.push(rel_path);
+            }
+        }
+
+        let remaining_turns = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            conn.execute(
+                "DELETE FROM file_checkpoints WHERE session_id = ?1 AND turn_id = ?2",
+                rusqlite::params![session_id, max_turn],
+            )?;
+            let cnt: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT turn_id) FROM file_checkpoints WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )?;
+            cnt.max(0) as usize
+        };
+
+        Ok(Some(FileUndoReport {
+            turn_id: max_turn,
+            restored,
+            removed,
+            remaining_turns,
+        }))
     }
 
     // ---------- Memori Proyek & Global Terstruktur (/memory, Tahap 2) ----------

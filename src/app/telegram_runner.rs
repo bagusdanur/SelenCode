@@ -2241,6 +2241,9 @@ async fn handle_telegram_chat_message(
                             active_plan_stage = extract_active_plan_stage(&rendered);
                             changed = true;
                         }
+                        UiEvent::ReasoningDelta(_) => {
+                            stall_tracker.record_progress(Instant::now());
+                        }
                         UiEvent::Token(tok) => {
                             stall_tracker.record_progress(Instant::now());
                             live_preview.push_str(&tok);

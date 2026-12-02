@@ -187,6 +187,9 @@ impl WebChatExecutor for NativeWebExecutor {
                             Some(UiEvent::Token(t)) => {
                                 let _ = forward_events.send(WebStreamEvent::Delta { text: t }).await;
                             }
+                            Some(UiEvent::ReasoningDelta(t)) => {
+                                let _ = forward_events.send(WebStreamEvent::Reasoning { text: t }).await;
+                            }
                             Some(UiEvent::ToolStart { name, args }) => {
                                 let _ = forward_events
                                     .send(WebStreamEvent::ToolEvent {

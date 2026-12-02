@@ -585,7 +585,26 @@ impl Session {
                 stack.undo_len(),
                 stack.redo_len()
             )),
-            None => Ok("# Undo\n! Tidak ada perubahan file yang bisa di-undo di sesi ini.".into()),
+            None => {
+                drop(stack);
+                if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
+                    if let Some(rep) = store.undo_last_file_checkpoint(sid, Some(&self.ctx.cwd))? {
+                        let mut parts = Vec::new();
+                        if !rep.restored.is_empty() {
+                            parts.push(format!("dipulihkan: {}", rep.restored.join(", ")));
+                        }
+                        if !rep.removed.is_empty() {
+                            parts.push(format!("dihapus (baru dibuat): {}", rep.removed.join(", ")));
+                        }
+                        return Ok(format!(
+                            "# Undo Checkpoint Disk Berhasil\n* {} | sisa checkpoint giliran: {}",
+                            parts.join("; "),
+                            rep.remaining_turns
+                        ));
+                    }
+                }
+                Ok("# Undo\n! Tidak ada perubahan file yang bisa di-undo di sesi ini.".into())
+            }
         }
     }
 

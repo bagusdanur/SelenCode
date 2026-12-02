@@ -68,6 +68,9 @@ pub enum WebStreamEvent {
     Delta {
         text: String,
     },
+    Reasoning {
+        text: String,
+    },
     ToolEvent {
         name: String,
         status: String,
@@ -189,6 +192,7 @@ struct RunSnapshot {
     seq: u64,
     session_id: Option<String>,
     text: String,
+    reasoning: String,
     tool_events: Vec<Value>,
     improvements: Vec<Value>,
     files: Vec<Value>,
@@ -1322,11 +1326,16 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             let reply = "\
 **Perintah Web UI SelenCode (`/`):**
 - `/think [auto|low|medium|high|off]` — atur tingkat penalaran model reasoning
-- `/rewind [n]` — mundurkan `n` giliran terakhir pada sesi aktif (default `1`)
+- `/undo` — pulihkan berkas disk dari checkpoint giliran terakhir (0 token)
+- `/rewind [n]` — mundurkan `n` giliran terakhir pada riwayat chat (default `1`)
 - `/fork [judul]` — buat cabang sesi baru dari titik percakapan saat ini
+- `/diff` — lihat ringkasan `git diff` & perubahan berkas di workspace aktif
+- `/compact` — kompres konteks sesi secara deterministik untuk hemat token (0 token)
+- `/skills` — lihat daftar skill terpasang di workspace & direktori pengguna
+- `/memory` — lihat catatan memori & profil persisten yang tersimpan
 - `/model [id_atau_nomor]` — lihat daftar model tersimpan atau ganti model aktif
-- `/usage` — ringkasan pemakaian token & cache sesi ini
-- `/status` atau `/cache` — status model aktif, `reasoning_effort`, & sisa jendela cache (TTL 300 dtk)
+- `/usage` — ringkasan token, Cache Hit %, dan rincian per model sesi ini
+- `/status` atau `/cache` — status model, `reasoning_effort`, checkpoint `/undo`, & TTL cache
 - `/plan` — aktifkan / matikan mode Plan (baca-saja)
 - `/new` — mulai sesi percakapan baru yang bersih";
             HttpResponse::ok_json(&json!({ "ok": true, "command": "/help", "reply": reply }))
@@ -1536,18 +1545,329 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             } else {
                 0.0
             };
+            let by_model = if !sid.is_empty() {
+                state.store.usage_by_model(sid).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let reply = if sid.is_empty() {
                 "Belum ada pemakaian token pada sesi draft ini.".to_string()
             } else {
-                format!(
-                    "**Pemakaian Token Sesi Ini:**\n- Input: `{sin}` token\n- Output: `{sout}` token\n- Cache Read: `{cr}` token ({hit_pct:.1}%)\n- Cache Write: `{cw}` token"
-                )
+                let mut lines = vec![
+                    "**Pemakaian Token & Prompt Cache Sesi Ini:**".to_string(),
+                    format!("- Total Input: `{sin}` token"),
+                    format!("- Total Output: `{sout}` token"),
+                    format!("- Cache Read (Hemat): `{cr}` token (**{hit_pct:.1}%** cache hit)"),
+                    format!("- Cache Write: `{cw}` token"),
+                ];
+                if !by_model.is_empty() {
+                    lines.push(String::new());
+                    lines.push("**Rincian per Model:**".to_string());
+                    for m in by_model.iter().take(6) {
+                        let m_hit = if m.input_tokens > 0 {
+                            (m.cache_read_tokens as f64 * 100.0) / (m.input_tokens as f64)
+                        } else {
+                            0.0
+                        };
+                        lines.push(format!(
+                            "- `{}` ({}×): in `{}` · out `{}` · cache `{}` ({:.1}%)",
+                            m.model,
+                            m.calls,
+                            m.input_tokens,
+                            m.output_tokens,
+                            m.cache_read_tokens,
+                            m_hit
+                        ));
+                    }
+                }
+                lines.join("\n")
             };
             HttpResponse::ok_json(&json!({
                 "ok": true,
                 "command": "/usage",
                 "reply": reply
             }))
+        }
+        "/undo" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/undo",
+                    "reply": "Belum ada sesi tersimpan dengan checkpoint berkas disk untuk di-undo."
+                }));
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/undo",
+                    "reply": "Sesi tidak ditemukan."
+                }));
+            };
+            let allowed_ws = match resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                }
+            };
+            match state
+                .store
+                .undo_last_file_checkpoint(sid, Some(&allowed_ws))
+            {
+                Ok(Some(rep)) => {
+                    let mut parts = Vec::new();
+                    if !rep.restored.is_empty() {
+                        parts.push(format!("dipulihkan: {}", rep.restored.join(", ")));
+                    }
+                    if !rep.removed.is_empty() {
+                        parts.push(format!("dihapus (berkas baru): {}", rep.removed.join(", ")));
+                    }
+                    let summary = if parts.is_empty() {
+                        "Tidak ada berkas yang berubah di checkpoint terakhir.".to_string()
+                    } else {
+                        parts.join("\n- ")
+                    };
+                    HttpResponse::ok_json(&json!({
+                        "ok": true,
+                        "command": "/undo",
+                        "reply": format!(
+                            "**Checkpoint berkas disk dipulihkan:**\n- {summary}\n- Sisa checkpoint giliran: `{}`",
+                            rep.remaining_turns
+                        )
+                    }))
+                }
+                Ok(None) => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/undo",
+                    "reply": "Belum ada checkpoint berkas disk yang tersimpan pada sesi ini."
+                })),
+                Err(e) => HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/undo",
+                    "reply": format!("Gagal memulihkan checkpoint berkas: {e}")
+                })),
+            }
+        }
+        "/diff" => {
+            let ws_raw = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    clean_sid
+                        .and_then(|sid| state.store.session_by_id(sid).ok().flatten())
+                        .map(|s| s.cwd)
+                })
+                .unwrap_or_else(|| state.cfg.default_workspace.to_string_lossy().to_string());
+            let allowed_ws = match resolve_allowed_workspace(&ws_raw, &state.allowed_workspaces) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                }
+            };
+            let st_out = std::process::Command::new("git")
+                .args(["status", "-s"])
+                .current_dir(&allowed_ws)
+                .output();
+            let reply = match st_out {
+                Ok(o) if o.status.success() => {
+                    let st_txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let diff_out = std::process::Command::new("git")
+                        .args(["diff", "--stat"])
+                        .current_dir(&allowed_ws)
+                        .output()
+                        .ok()
+                        .filter(|d| d.status.success())
+                        .map(|d| String::from_utf8_lossy(&d.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    let patch_out = std::process::Command::new("git")
+                        .args(["diff", "--no-color"])
+                        .current_dir(&allowed_ws)
+                        .output()
+                        .ok()
+                        .filter(|d| d.status.success())
+                        .map(|d| String::from_utf8_lossy(&d.stdout).to_string())
+                        .unwrap_or_default();
+                    if st_txt.is_empty() && diff_out.is_empty() {
+                        format!("Workspace `{}` bersih (tidak ada perubahan Git belum di-commit).", allowed_ws.display())
+                    } else {
+                        let mut sections = vec![format!("**Perubahan Workspace (`{}`):**", allowed_ws.display())];
+                        if !st_txt.is_empty() {
+                            sections.push(format!("```\n{st_txt}\n```"));
+                        }
+                        if !diff_out.is_empty() {
+                            sections.push(format!("**Ringkasan Diff:**\n```\n{diff_out}\n```"));
+                        }
+                        if !patch_out.trim().is_empty() {
+                            let clipped: String = patch_out.chars().take(2800).collect();
+                            let suffix = if patch_out.chars().count() > 2800 {
+                                "\n... (dipotong 2.800 karakter)"
+                            } else {
+                                ""
+                            };
+                            sections.push(format!("```diff\n{clipped}{suffix}\n```"));
+                        }
+                        sections.join("\n\n")
+                    }
+                }
+                _ => format!(
+                    "Workspace `{}` bukan repository Git atau perintah `git` tidak tersedia.",
+                    allowed_ws.display()
+                ),
+            };
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/diff",
+                "reply": reply
+            }))
+        }
+        "/skills" => {
+            let ws_raw = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    clean_sid
+                        .and_then(|sid| state.store.session_by_id(sid).ok().flatten())
+                        .map(|s| s.cwd)
+                })
+                .unwrap_or_else(|| state.cfg.default_workspace.to_string_lossy().to_string());
+            let allowed_ws = match resolve_allowed_workspace(&ws_raw, &state.allowed_workspaces) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+                }
+            };
+            let skills = crate::skills::list_skills(&allowed_ws);
+            let reply = if skills.is_empty() {
+                "Belum ada skill terpasang di workspace maupun direktori pengguna (`.selencode/skills`).".to_string()
+            } else {
+                let mut lines = vec![format!("**Skills Terpasang ({}):**", skills.len())];
+                for sk in skills.iter().take(40) {
+                    let desc: String = sk.summary.chars().take(72).collect();
+                    lines.push(format!("- `{}` *(scope: {}, kategori: {})* — {}", sk.name, sk.scope, sk.category, desc));
+                }
+                if skills.len() > 40 {
+                    lines.push(format!("... dan {} skill lainnya.", skills.len() - 40));
+                }
+                lines.join("\n")
+            };
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/skills",
+                "reply": reply
+            }))
+        }
+        "/memory" => {
+            let mem_dir = crate::user_memory::user_memory_dir();
+            let mems = crate::user_memory::load_entries_from(
+                &mem_dir,
+                crate::user_memory::MemoryStoreKind::Memory,
+            );
+            let profs = crate::user_memory::load_entries_from(
+                &mem_dir,
+                crate::user_memory::MemoryStoreKind::Profile,
+            );
+            let ws_raw = body
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| state.cfg.default_workspace.to_str().unwrap_or(""));
+            let legacy = state.store.list_memories(ws_raw, 15).unwrap_or_default();
+            let mut lines = vec!["**Memori & Profil Persisten:**".to_string()];
+            if profs.is_empty() && mems.is_empty() && legacy.is_empty() {
+                lines.push("Belum ada catatan memori atau profil tersimpan.".to_string());
+            } else {
+                if !profs.is_empty() {
+                    lines.push(format!("\n*Profil ({}):*", profs.len()));
+                    for (i, p) in profs.iter().take(12).enumerate() {
+                        lines.push(format!("{}. {}", i + 1, p));
+                    }
+                }
+                if !mems.is_empty() {
+                    lines.push(format!("\n*Memori ({}):*", mems.len()));
+                    for (i, m) in mems.iter().take(20).enumerate() {
+                        lines.push(format!("{}. {}", i + 1, m));
+                    }
+                }
+                if !legacy.is_empty() {
+                    lines.push(format!("\n*Catatan Proyek/Global ({}):*", legacy.len()));
+                    for m in legacy.iter().take(12) {
+                        lines.push(format!("- [{}] {}", m.category, m.content));
+                    }
+                }
+            }
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "command": "/memory",
+                "reply": lines.join("\n")
+            }))
+        }
+        "/compact" => {
+            let Some(sid) = clean_sid else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/compact",
+                    "reply": "Belum ada sesi tersimpan untuk dikompres."
+                }));
+            };
+            let Ok(Some(info)) = state.store.session_by_id(sid) else {
+                return HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/compact",
+                    "reply": "Sesi tidak ditemukan."
+                }));
+            };
+            if let Err(msg) = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces) {
+                return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
+            }
+            let msgs = match state.store.load_messages(sid) {
+                Ok(m) => m,
+                Err(e) => {
+                    return HttpResponse::ok_json(&json!({
+                        "ok": false,
+                        "command": "/compact",
+                        "reply": format!("Gagal memuat pesan sesi: {e}")
+                    }));
+                }
+            };
+            let before_msgs = msgs.len();
+            let before_toks = crate::agent::context::estimate_tokens(&msgs);
+            if before_msgs <= 4 {
+                return HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/compact",
+                    "reply": format!("Konteks sesi masih sangat ringkas ({before_msgs} pesan, ~{before_toks} token) — belum perlu dikompres.")
+                }));
+            }
+            let compacted = crate::agent::context::compact_messages_structured(&msgs);
+            let after_msgs = compacted.len();
+            let after_toks = crate::agent::context::estimate_tokens(&compacted);
+            if after_toks >= before_toks && after_msgs >= before_msgs {
+                return HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/compact",
+                    "reply": format!("Konteks sudah optimal ({before_msgs} pesan, ~{before_toks} token).")
+                }));
+            }
+            match state.store.replace_session_messages(sid, &compacted) {
+                Ok(()) => HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "command": "/compact",
+                    "reloadSession": true,
+                    "refreshSessions": true,
+                    "reply": format!(
+                        "Konteks sesi dikompres secara deterministik (0 token LLM): **{} → {} pesan** (~{} → ~{} token).",
+                        before_msgs, after_msgs, before_toks, after_toks
+                    )
+                })),
+                Err(e) => HttpResponse::ok_json(&json!({
+                    "ok": false,
+                    "command": "/compact",
+                    "reply": format!("Gagal menyimpan hasil kompresi: {e}")
+                })),
+            }
         }
         "/status" | "/cache" => {
             let cfg = state
@@ -1571,8 +1891,11 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("-");
+            let cp_count = clean_sid
+                .and_then(|sid| state.store.file_checkpoint_count(sid).ok())
+                .unwrap_or(0);
             let reply = format!(
-                "**Status SelenCode v{}:**\n- Provider / Model: `{prov}` / `{model}`\n- Reasoning Effort (`/think`): `{eff}`\n- Prompt Cache: {cache_str}\n- Workspace: `{cwd_disp}`",
+                "**Status SelenCode v{}:**\n- Provider / Model: `{prov}` / `{model}`\n- Reasoning Effort (`/think`): `{eff}`\n- Prompt Cache: {cache_str}\n- Checkpoint Disk (`/undo`): `{cp_count}` giliran tersimpan\n- Workspace: `{cwd_disp}`",
                 env!("CARGO_PKG_VERSION")
             );
             HttpResponse::ok_json(&json!({
@@ -2516,6 +2839,7 @@ async fn handle_chat_stream(
             seq: 0,
             session_id: clean_sid.clone(),
             text: String::new(),
+            reasoning: String::new(),
             tool_events: Vec::new(),
             improvements: Vec::new(),
             files: Vec::new(),
@@ -2600,6 +2924,28 @@ async fn handle_chat_stream(
                             let _ = coord_run.tx.send(BroadcastFrame {
                                 seq,
                                 event: "delta".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::Reasoning { text }) => {
+                            let payload = json!({
+                                "type": "reasoning",
+                                "runId": coord_run.run_id,
+                                "text": text
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                if s.reasoning.len() < 65_536 {
+                                    s.reasoning.push_str(&text);
+                                }
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "reasoning".into(),
                                 payload,
                                 terminal: false,
                             });
@@ -3024,6 +3370,7 @@ async fn handle_run_reattach_stream(
         snap_seq,
         session_id,
         text,
+        reasoning,
         tool_events,
         improvements,
         files,
@@ -3045,6 +3392,7 @@ async fn handle_run_reattach_stream(
             s.seq,
             s.session_id.clone(),
             s.text.clone(),
+            s.reasoning.clone(),
             s.tool_events.clone(),
             s.improvements.clone(),
             s.files.clone(),
@@ -3079,6 +3427,16 @@ async fn handle_run_reattach_stream(
         return;
     }
 
+    if !reasoning.is_empty() {
+        let reasoning_payload = json!({
+            "type": "reasoning",
+            "runId": run.run_id,
+            "text": reasoning
+        });
+        if sse.send_event("reasoning", &reasoning_payload).await.is_err() {
+            return;
+        }
+    }
     if !text.is_empty() {
         let delta_payload = json!({
             "type": "delta",

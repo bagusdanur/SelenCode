@@ -1006,6 +1006,7 @@ impl App {
                     .push(TranscriptLine::simple(LineKind::Assistant, t));
                 self.streaming = true;
             }
+            UiEvent::ReasoningDelta(_) => {}
             UiEvent::ToolStart { name, args } => {
                 self.streaming = false;
                 self.busy = true;

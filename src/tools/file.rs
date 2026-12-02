@@ -860,6 +860,9 @@ impl Tool for WriteFile {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+            let _ = store.record_file_checkpoint(sid, &p, rel, before.as_deref());
+        }
         std::fs::write(&p, content)?;
         let canon_written = super::read_tracker::canonical_key_path(&p);
         if let Ok(mut tracker) = ctx.read_tracker.lock() {
@@ -2009,6 +2012,9 @@ impl Tool for EditFile {
         let diff = unified_diff(&text, &working, rel);
         if !ctx.approver.ask(&format!("edit_file {rel}"), &diff).await {
             return Ok(format!("Ditolak user — file {rel} TIDAK diubah."));
+        }
+        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+            let _ = store.record_file_checkpoint(sid, &p, rel, Some(text.as_bytes()));
         }
         std::fs::write(&p, &working)?;
         let canon_edited = super::read_tracker::canonical_key_path(&p);

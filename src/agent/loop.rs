@@ -2251,6 +2251,11 @@ async fn run_turn_inner(
                         }
                     },
                     StreamEvent::Reasoning { content, signature } => {
+                        if !content.is_empty() {
+                            if let Some(utx) = &ui {
+                                let _ = utx.send(UiEvent::ReasoningDelta(content.clone())).await;
+                            }
+                        }
                         match &mut call_reasoning {
                             Some((acc, sig)) => {
                                 acc.push_str(&content);

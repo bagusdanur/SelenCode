@@ -44,6 +44,8 @@ pub struct ResumePickerData {
 pub enum UiEvent {
     /// Potongan teks jawaban assistant yang sedang streaming.
     Token(String),
+    /// Potongan penalaran (`reasoning_content`) live dari model reasoning untuk panel lipat UI (v0.5.55).
+    ReasoningDelta(String),
     /// Tool mulai dijalankan (args = ringkasan 1 baris).
     ToolStart { name: String, args: String },
     /// Tool selesai; summary = potongan hasil/error (sudah teredaksi).
