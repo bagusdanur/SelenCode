@@ -34,6 +34,48 @@ use super::ui::UiEvent;
 /// Urutan penting: pesan ToolResult yang sampai ke titik simpan ini sudah
 /// melewati redact_secrets di bawah, jadi yang tersimpan di DB adalah versi
 /// teredaksi — tidak ada rahasia mentah / API key di DB.
+/// Deteksi apakah pesan `Role::User` baru identik dengan pesan `Role::User` terakhir yang
+/// belum sempat dibalas assistant (terjadi saat giliran sebelumnya di-cancel/interupsi lalu
+/// pengguna mengirim ulang prompt yang sama, seperti `#2292`/`#2293` pada sesi KasKu, v0.5.64).
+pub fn is_duplicate_unanswered_user_msg(
+    prev: &Message,
+    incoming: &Message,
+    raw_prompt: &str,
+) -> bool {
+    if prev.role != Role::User || incoming.role != Role::User {
+        return false;
+    }
+    let raw = raw_prompt.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let img_count = |m: &Message| {
+        m.content
+            .iter()
+            .filter(|b| matches!(b, Block::Image { .. }))
+            .count()
+    };
+    if img_count(prev) != img_count(incoming) {
+        return false;
+    }
+    let p_txt = prev.plain_text();
+    let p_trim = p_txt.trim();
+    let i_txt = incoming.plain_text();
+    let i_trim = i_txt.trim();
+    if p_trim == i_trim {
+        return true;
+    }
+    let matches_base = |full: &str| -> bool {
+        if let Some(rest) = full.strip_prefix(raw) {
+            let r = rest.trim_start();
+            r.is_empty() || r.starts_with("[Konteks relevan otomatis")
+        } else {
+            false
+        }
+    };
+    matches_base(p_trim) && matches_base(i_trim)
+}
+
 fn persist_message(ctx: &Ctx, msg: &Message) {
     if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
         if let Err(e) = store.save_message(sid, msg) {
@@ -1971,8 +2013,20 @@ async fn run_turn_inner(
         role: Role::User,
         content: user_blocks,
     };
-    persist_message(ctx, &user_msg);
-    messages.push(user_msg);
+    // v0.5.64: hindari duplikasi pesan `Role::User` berturut-turut (termasuk blok Smart Index ganda)
+    // bila giliran sebelumnya dibatalkan sebelum assistant sempat menjawab lalu user mengirim ulang prompt sama.
+    let is_dup_unanswered = messages
+        .last()
+        .map(|prev| is_duplicate_unanswered_user_msg(prev, &user_msg, user_prompt))
+        .unwrap_or(false);
+    if is_dup_unanswered {
+        if let Some(last) = messages.last_mut() {
+            *last = user_msg;
+        }
+    } else {
+        persist_message(ctx, &user_msg);
+        messages.push(user_msg);
+    }
     let mut last_text = String::new();
     let mut turn_usage = Usage::default();
     let mut have_usage = false;

@@ -70,6 +70,25 @@ pub fn should_inject_review_final_step_hint(
     let projected_following_call = next_call_est.saturating_mul(11) / 10;
     remaining_after_next < projected_following_call.max(1)
 }
+
+/// Apakah panggilan tool fork review ini bersifat baca-saja (`read_session_transcript`,
+/// `skills_list`, `skill_view`, atau `memory`/`skill_manage` dengan aksi `view`/`list`)?
+/// Diblokir secara keras pada langkah terakhir sesudah `REVIEW_FINAL_STEP_BUDGET_HINT` disuntikkan (v0.5.64).
+pub fn is_review_read_only_tool_call(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "read_session_transcript" | "skills_list" | "skill_view" => true,
+        "memory" | "skill_manage" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("view")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(act.as_str(), "" | "view" | "list" | "read")
+        }
+        _ => false,
+    }
+}
 /// Daftar whitelist tool yang diizinkan di dalam fork review (dispatch-side enforcement).
 pub const ALLOWED_REVIEW_TOOLS: &[&str] = &[
     "read_session_transcript",
@@ -2605,6 +2624,7 @@ pub async fn run_background_review(
     let mut parsed_json_reason: Option<String> = None;
     let mut budget_stop_reason: Option<&'static str> = None;
     let mut fallback_json_plan: Option<ReviewPlanResponse> = None;
+    let mut final_step_hint_injected = false;
 
     for step in 0..MAX_REVIEW_FORK_STEPS {
         if step > 0 {
@@ -2696,18 +2716,28 @@ pub async fn run_background_review(
 
             let mut res_blocks: Vec<Block> = Vec::new();
             for tc in &reply.tool_calls {
-                let (out, is_err) = execute_review_fork_tool(
-                    &tc.name,
-                    &tc.args,
-                    cwd,
-                    cfg,
-                    store,
-                    session_id,
-                    messages,
-                    &mut read_skill_paths,
-                    &mut applied,
-                    &mut backup_ids,
-                );
+                let (out, is_err) = if final_step_hint_injected
+                    && applied.is_empty()
+                    && is_review_read_only_tool_call(&tc.name, &tc.args)
+                {
+                    (
+                        "DITOLAK (langkah terakhir review): tool baca diblokir karena sisa anggaran tinggal 1 panggilan. Langsung tulis perubahan lewat `memory` (add/replace) atau `skill_manage`, atau akhiri tanpa memanggil tool.".to_string(),
+                        true,
+                    )
+                } else {
+                    execute_review_fork_tool(
+                        &tc.name,
+                        &tc.args,
+                        cwd,
+                        cfg,
+                        store,
+                        session_id,
+                        messages,
+                        &mut read_skill_paths,
+                        &mut applied,
+                        &mut backup_ids,
+                    )
+                };
                 res_blocks.push(Block::ToolResult {
                     id: tc.id.clone(),
                     content: out,
@@ -2741,6 +2771,7 @@ pub async fn run_background_review(
                 if let Some(Block::ToolResult { content, .. }) = res_blocks.last_mut() {
                     content.push_str("\n\n");
                     content.push_str(REVIEW_FINAL_STEP_BUDGET_HINT);
+                    final_step_hint_injected = true;
                 }
             }
             fork_msgs.push(Message {

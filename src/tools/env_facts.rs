@@ -323,6 +323,40 @@ fn infer_effective_dir(cmd: &str, default_cwd: &Path) -> std::path::PathBuf {
     default_cwd.to_path_buf()
 }
 
+fn is_shell_builtin_or_probe(bin: &str) -> bool {
+    matches!(
+        bin,
+        "cd" | "sh"
+            | "bash"
+            | "zsh"
+            | "cmd"
+            | "env"
+            | "command"
+            | "which"
+            | "type"
+            | "hash"
+            | "test"
+            | "["
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "export"
+            | "unset"
+            | "set"
+            | "local"
+            | "source"
+            | "."
+            | "eval"
+            | "exec"
+            | "if"
+            | "for"
+            | "while"
+            | "until"
+            | "case"
+    )
+}
+
 fn first_command_binary(cmd: &str) -> Option<String> {
     // Abaikan assignment env di awal seperti `FOO=1 bar ...`
     for tok in cmd.split_whitespace() {
@@ -330,7 +364,7 @@ fn first_command_binary(cmd: &str) -> Option<String> {
             continue;
         }
         let clean = tok.trim_matches(['"', '\'', ';', '&']);
-        if clean.is_empty() || matches!(clean, "cd" | "sh" | "bash" | "cmd" | "env") {
+        if clean.is_empty() || is_shell_builtin_or_probe(clean) {
             return None;
         }
         if clean
@@ -358,7 +392,8 @@ fn extract_missing_binary(cmd: &str, output: &str) -> Option<String> {
                     && clean
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                    && !matches!(clean, "sh" | "bash" | "zsh" | "1" | "line 1")
+                    && !is_shell_builtin_or_probe(clean)
+                    && !matches!(clean, "1" | "line 1")
                 {
                     return Some(clean.to_string());
                 }
@@ -373,11 +408,23 @@ fn extract_missing_binary(cmd: &str, output: &str) -> Option<String> {
                     && cand
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && !is_shell_builtin_or_probe(cand)
                 {
                     return Some(cand.to_string());
                 }
             }
         }
+    }
+    // v0.5.64: bila perintah berbentuk rantai (`;`, `&&`, `||`, `|`, multi-baris) dan output tidak
+    // menyebut nama biner `not found` secara eksplisit (mis. `command -v node; command -v jq`),
+    // dilarang menebak dari token pertama agar tidak mencemari `session_env_facts` (mis. `missing_cmd:command`).
+    if cmd.contains(';')
+        || cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains('|')
+        || cmd.contains('\n')
+    {
+        return None;
     }
     first_command_binary(cmd)
 }

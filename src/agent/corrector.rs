@@ -15,6 +15,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Batas pengulangan panggilan tool dengan argumen persis sama sebelum peringatan loop (tier 1).
 pub const MAX_IDENTICAL_CALLS: usize = 3;
+/// Batas keras pengulangan `(tool, args, result)` identik berturut-turut sebelum circuit-breaker
+/// stagnasi memutus loop (v0.5.64 — mencegah kebocoran 4,63M token seperti 15x `awk` gagal / 10x `update_plan`).
+pub const MAX_CONSECUTIVE_IDENTICAL_STAGNATION: usize = 6;
 /// Ambang pengingat advisory pengulangan `(tool, canonical_args)` identik berturut-turut
 /// (port DeepSeek Harness `packages/guard/repeat-tool-reminder/src/index.ts`: `[3, 5, 8]`).
 pub const REPEAT_REMINDER_THRESHOLDS: &[usize] = &[3, 5, 8];
@@ -466,6 +469,27 @@ fn fnv1a_hash_str(seed: u64, s: &str) -> u64 {
     hash
 }
 
+/// Deteksi apakah keluaran `run_shell` menunjukkan `exit code: N` dengan `N != 0` (v0.5.64).
+/// `run_shell` mengembalikan `is_error = false` meski perintah shell gagal (mis. `exit code: 2` / `127`),
+/// sehingga `LoopGuard` wajib menghitungnya sebagai kegagalan ronde agar tidak membiarkan loop 15x+.
+pub fn shell_output_has_nonzero_exit(tool_name: &str, output: Option<&str>) -> bool {
+    if tool_name != "run_shell" {
+        return false;
+    }
+    let Some(out) = output else {
+        return false;
+    };
+    let Some(first) = out.lines().next() else {
+        return false;
+    };
+    first
+        .trim()
+        .strip_prefix("exit code:")
+        .and_then(|rest| rest.trim().parse::<i32>().ok())
+        .map(|code| code != 0)
+        .unwrap_or(false)
+}
+
 /// Pendeteksi pengulangan panggilan tool & buntu sungguhan (rombak total v0.5.38 — adaptasi
 /// DeepSeek Harness `repeat-tool-reminder` + Hermes `conversation_loop.py`):
 /// - Pengingat advisory pada pengulangan `(tool, canonical_args)` IDENTIK (`[3, 5, 8]`) — TIDAK PERNAH
@@ -533,9 +557,13 @@ impl LoopGuard {
         }
         self.in_round = false;
         if self.round_had_success {
-            self.no_progress_rounds = 0;
-            self.consecutive_errors = 0;
-            self.stagnated = false;
+            // Jangan batalkan circuit-breaker keras bila ronde barusan justru merupakan pengulangan
+            // `(tool, args, result)` identik yang sudah menyentuh `MAX_CONSECUTIVE_IDENTICAL_STAGNATION`!
+            if self.consecutive_identical_streak < MAX_CONSECUTIVE_IDENTICAL_STAGNATION {
+                self.no_progress_rounds = 0;
+                self.consecutive_errors = 0;
+                self.stagnated = false;
+            }
         } else if self.round_had_model_error {
             self.no_progress_rounds += 1;
             self.consecutive_errors = self.no_progress_rounds;
@@ -583,7 +611,8 @@ impl LoopGuard {
             return LoopWarning::None;
         }
 
-        let gate_denial = is_error && output.map(is_harness_gate_denial).unwrap_or(false);
+        let effective_error = is_error || shell_output_has_nonzero_exit(tool_name, output);
+        let gate_denial = effective_error && output.map(is_harness_gate_denial).unwrap_or(false);
         let fp = canonical_tool_fingerprint(tool_name, args);
         let count = self.call_counts.entry(fp).or_insert(0);
         *count += 1;
@@ -610,7 +639,7 @@ impl LoopGuard {
             if same_as_prev {
                 self.consecutive_identical_streak += 1;
             } else {
-                if !is_error && tool_name.starts_with("mcp__") && !is_dedup_stub {
+                if !effective_error && tool_name.starts_with("mcp__") && !is_dedup_stub {
                     distinct_mcp_progress = true;
                 }
                 self.last_call_fp = Some(fp);
@@ -638,7 +667,24 @@ impl LoopGuard {
             return LoopWarning::None;
         }
 
-        if is_error {
+        // v0.5.64: Hard circuit-breaker pada pengulangan `(tool, args, result)` identik berturut-turut
+        // (>= 6x untuk tool non-polling, baik error seperti `awk exit code: 2` maupun non-error seperti `update_plan` 10x).
+        if !distinct_mcp_progress
+            && output.is_some()
+            && self.consecutive_identical_streak >= MAX_CONSECUTIVE_IDENTICAL_STAGNATION
+        {
+            self.stagnated = true;
+            self.no_progress_rounds = self
+                .no_progress_rounds
+                .max(self.consecutive_identical_streak);
+            self.consecutive_errors = self.no_progress_rounds;
+            return LoopWarning::ConsecutiveIdenticalResult {
+                name: tool_name.to_string(),
+                count: self.consecutive_identical_streak,
+            };
+        }
+
+        if effective_error {
             let id_fails = self.identical_fail_counts.entry(fp).or_insert(0);
             *id_fails += 1;
             let id_fail_now = *id_fails;

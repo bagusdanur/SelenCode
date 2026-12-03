@@ -1951,19 +1951,39 @@ impl Tool for EditFile {
         const NEW_KEYS: &[&str] = &["new", "new_text", "new_string", "new_str"];
         let mut ops: Vec<(String, String, bool)> = Vec::new();
         if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+            let mut batch_ops: Vec<(String, String, bool)> = Vec::new();
+            let mut batch_err: Option<anyhow::Error> = None;
             if arr.is_empty() {
-                return Err(anyhow!("'edits' tidak boleh kosong"));
+                batch_err = Some(anyhow!("'edits' tidak boleh kosong"));
+            } else {
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(o) = str_arg_any(item, OLD_KEYS) else {
+                        batch_err = Some(anyhow!("edits[{idx}].old wajib"));
+                        break;
+                    };
+                    let Some(n) = str_arg_any(item, NEW_KEYS) else {
+                        batch_err = Some(anyhow!("edits[{idx}].new wajib"));
+                        break;
+                    };
+                    let rep_all = item
+                        .get("replace_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(top_replace_all);
+                    batch_ops.push((o.to_string(), n.to_string(), rep_all));
+                }
             }
-            for (idx, item) in arr.iter().enumerate() {
-                let o = str_arg_any(item, OLD_KEYS)
-                    .ok_or_else(|| anyhow!("edits[{idx}].old wajib"))?;
-                let n = str_arg_any(item, NEW_KEYS)
-                    .ok_or_else(|| anyhow!("edits[{idx}].new wajib"))?;
-                let rep_all = item
-                    .get("replace_all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(top_replace_all);
-                ops.push((o.to_string(), n.to_string(), rep_all));
+            if let Some(err) = batch_err {
+                // v0.5.64: beberapa model mengirim `edits: [{"reason":"a"}]` dummy bersamaan dengan
+                // `old` + `new` top-level yang valid (kasus `#2320` KasKu) — jatuhkan bersih ke top-level!
+                if let (Some(old_s), Some(new_s)) =
+                    (str_arg_any(&args, OLD_KEYS), str_arg_any(&args, NEW_KEYS))
+                {
+                    ops.push((old_s.to_string(), new_s.to_string(), top_replace_all));
+                } else {
+                    return Err(err);
+                }
+            } else {
+                ops = batch_ops;
             }
         } else {
             let old_s =
