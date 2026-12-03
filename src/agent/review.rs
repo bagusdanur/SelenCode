@@ -1156,8 +1156,7 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
             "=== INDEKS & SKILL RELEVAN ===\n{skills_section}\n\n\
              === CATATAN MEMORY SAAT INI ===\n{mem_section}\n\n\
              === TRANSKRIP SESI (PRUNED) ===\n{transcript}\n\n\
-             Tinjau sesi ini dan langsung gunakan tool skill/memory bila ada pelajaran nyata; \
-             bila tidak ada perubahan, akhiri dengan baris `TIDAK_BERUBAH: <alasan spesifik>`."
+             Indeks skill & isi memory di atas sudah lengkap untuk keputusan awal (jangan buang panggilan memanggil `skills_list` atau `memory(view)` kecuali butuh membuka isi penuh SKILL.md via `skill_view`). Langsung gunakan `skill_manage` / `memory` bila ada pelajaran nyata; bila tidak ada perubahan, akhiri dengan baris `TIDAK_BERUBAH: <alasan spesifik>`."
         )
     };
 
@@ -1503,6 +1502,23 @@ fn json_tags_arg(args: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Pangkas entri memory review di batas 320 karakter pada akhir kata/kalimat bersih
+/// agar model tidak gagal pada panggilan terakhir hanya karena catatan berlebih beberapa puluh huruf.
+fn clamp_review_memory_entry(s: &str) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= 320 {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(316).collect();
+    let cut = head
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '.' | ';' | ','))
+        .filter(|&i| i >= 200)
+        .map(|i| head[..i].trim_end())
+        .unwrap_or_else(|| head.trim_end());
+    format!("{cut}...")
+}
+
 fn session_had_foreground_skill_write(messages: &[Message]) -> bool {
     messages.iter().any(|m| {
         m.role == Role::Assistant
@@ -1785,8 +1801,19 @@ fn execute_review_fork_tool(
                 );
             };
             let reason_raw = json_str_arg(args, &["reason"]).unwrap_or("");
+            let norm_action = match action.as_str() {
+                "new" | "add" => "create",
+                "update" => {
+                    if json_str_arg(args, &["old_text", "old_snippet", "old_string"]).is_some() {
+                        "patch"
+                    } else {
+                        "edit"
+                    }
+                }
+                other => other,
+            };
 
-            match action.as_str() {
+            match norm_action {
                 "create" => {
                     let body = json_str_arg(args, &["body", "content"])
                         .map(str::trim)
@@ -2389,6 +2416,17 @@ fn execute_review_fork_tool(
                 .unwrap_or("view")
                 .trim()
                 .to_ascii_lowercase();
+            let norm_action = match action.as_str() {
+                "save" | "append" | "write" | "insert" => "add",
+                "update" => {
+                    if json_str_arg(args, &["selector", "old_text"]).is_some() {
+                        "replace"
+                    } else {
+                        "add"
+                    }
+                }
+                other => other,
+            };
             let target_raw = json_str_arg(args, &["target"]).unwrap_or("memory");
             let kind = crate::user_memory::MemoryStoreKind::parse(target_raw)
                 .unwrap_or(crate::user_memory::MemoryStoreKind::Memory);
@@ -2397,7 +2435,7 @@ fn execute_review_fork_tool(
                 crate::user_memory::MemoryStoreKind::Memory => cfg.memory.max_memory_chars,
                 crate::user_memory::MemoryStoreKind::Profile => cfg.memory.max_profile_chars,
             };
-            match action.as_str() {
+            match norm_action {
                 "view" | "list" => {
                     let snap = crate::user_memory::load_frozen_snapshot_from(
                         &mem_dir,
@@ -2429,10 +2467,10 @@ fn execute_review_fork_tool(
                 }
                 "add" => {
                     let content = json_str_arg(args, &["content"]).unwrap_or("").trim();
-                    let safe_content = redact_secrets(content);
-                    if safe_content.is_empty() || safe_content.chars().count() > 320 {
+                    let safe_content = clamp_review_memory_entry(&redact_secrets(content));
+                    if safe_content.is_empty() {
                         return (
-                            json!({"success": false, "error": "content memory wajib 1..=320 karakter"}).to_string(),
+                            json!({"success": false, "error": "content memory wajib non-kosong"}).to_string(),
                             true,
                         );
                     }
@@ -2482,10 +2520,10 @@ fn execute_review_fork_tool(
                         );
                     };
                     let content = json_str_arg(args, &["content"]).unwrap_or("").trim();
-                    let safe_content = redact_secrets(content);
-                    if safe_content.is_empty() || safe_content.chars().count() > 320 {
+                    let safe_content = clamp_review_memory_entry(&redact_secrets(content));
+                    if safe_content.is_empty() {
                         return (
-                            json!({"success": false, "error": "content memory wajib 1..=320 karakter"}).to_string(),
+                            json!({"success": false, "error": "content memory wajib non-kosong"}).to_string(),
                             true,
                         );
                     }
@@ -2576,11 +2614,11 @@ pub async fn run_background_review(
     let raw_available = call_cap
         .saturating_sub(gateway_overhead)
         .saturating_sub(tools_est);
-    // v0.5.54: sisakan ruang napas (headroom) di dalam `call_cap` (9.000 token) agar Call #1
-    // tidak menghabiskan hampir seluruh pagu sehingga Call #2 (`skill_edit`/`memory` + hasil tool)
-    // langsung mentok `"pagu token per panggilan tercapai sebelum perubahan ditulis"`.
+    // v0.5.67: sisakan headroom memadai (~3.000 token pada pagu >= 6.500) agar Call #1
+    // tetap ramping (~5.400 token estimasi / ~6.000 token aktual OpenAI-DeepSeek) dan pagu total
+    // 27.000 token muat hingga 4 langkah termasuk perbaikan kesalahan argumen/patch bila ada.
     let call2_headroom: u64 = if raw_available >= 6_500 {
-        2_200
+        3_000
     } else if raw_available >= 4_200 {
         1_800
     } else {
@@ -2750,9 +2788,16 @@ pub async fn run_background_review(
                 };
                 res_blocks.push(Block::ToolResult {
                     id: tc.id.clone(),
-                    content: out,
+                    content: out.clone(),
                     is_error: is_err,
                 });
+                if is_err {
+                    let brief: String = out.chars().take(120).collect();
+                    eprintln!(
+                        "[selena-improvement] step={step} tool={} ERR: {brief}",
+                        tc.name
+                    );
+                }
             }
             // v0.5.63: bila panggilan berikutnya adalah panggilan terakhir yang masih muat dalam
             // pagu `max_tokens` dan belum ada perubahan yang ditulis, tempelkan sinyal 1 baris
