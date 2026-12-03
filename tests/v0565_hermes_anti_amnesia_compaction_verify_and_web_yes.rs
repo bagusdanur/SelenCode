@@ -140,7 +140,7 @@ fn v0565_verification_tracker_ignores_ephemeral_inspection_scripts_after_green_b
     // 1. Edit kode sumber produksi
     vt.observe_tool_at_step(
         "edit_file",
-        &json!({"path": "catatan-keuangan/src/app.css"}),
+        &json!({"path": "catatan-keuangan/src/lib/format.js"}),
         "OK: edited",
         false,
         1,
