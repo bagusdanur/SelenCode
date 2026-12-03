@@ -28,7 +28,7 @@ use selencode::providers::{
     AssistantReply, Block, Message, Provider, Role, StreamEvent, ToolCall, ToolSpec, Usage,
 };
 use selencode::store::Store;
-use selencode::tools::env_facts::SessionEnvFacts;
+use selencode::tools::env_facts::EnvFactTracker;
 use selencode::tools::toolsets::{active_tool_specs, select_initial_toolsets};
 use selencode::tools::{default_registry, Ctx};
 use serde_json::json;
@@ -151,7 +151,7 @@ fn v0564_loop_guard_breaks_shell_nonzero_exit_and_identical_update_plan_loops() 
 #[test]
 fn v0564_env_facts_never_marks_shell_builtin_command_as_missing() {
     let dir = temp_dir("env_facts");
-    let mut ef = SessionEnvFacts::default();
+    let mut ef = EnvFactTracker::default();
 
     // Kasus nyata d62b3a8d #2471-#2472: `command -v node && node -v; command -v curl; command -v jq`
     // mengembalikan exit code 127 karena `jq` tidak ada (tanpa teks `not found`).
@@ -241,7 +241,7 @@ async fn v0564_dedup_consecutive_unanswered_user_message_on_resend() {
         .create_session(&dir.to_string_lossy(), "router", "mock-v0564", "Dedup test")
         .unwrap();
     let reg = default_registry();
-    let mut ctx = Ctx::new(dir.clone());
+    let mut ctx = Ctx::new(dir.clone(), true);
     ctx.store = Some(store.clone());
     ctx.session_id = Some(sid.clone());
 
@@ -468,7 +468,7 @@ async fn v0564_edit_file_falls_back_to_top_level_old_new_and_lean_prompt_under_2
     std::fs::write(&target, ".btn {\n  gap: 4px;\n}\n").unwrap();
 
     let reg = default_registry();
-    let ctx = Ctx::new(dir.clone());
+    let ctx = Ctx::new(dir.clone(), true);
     let edit_tool = reg.get("edit_file").expect("edit_file tersedia");
 
     // Replay kasus nyata KasKu #2320: model mengirim dummy `edits: [{"reason":"a"}]`
