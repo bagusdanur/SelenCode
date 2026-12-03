@@ -252,9 +252,18 @@ pub(crate) fn make_review_provider(
     if primary_cfg.model.trim().is_empty() || primary_cfg.model == "(belum diatur)" {
         return None;
     }
-    // Bangun handle provider baru pada model utama dengan batas output konservatif bila tersedia,
-    // atau gunakan `primary_provider` sesi langsung.
-    if let Ok((n, p, k)) = cfg.resolve_provider(Some(primary_name)) {
+    // Bangun handle provider baru pada model aktif sesi (`primary_cfg`) dengan batas output
+    // konservatif bila tersedia, atau gunakan `primary_provider` sesi langsung.
+    // v0.5.66: hormati override `primary_cfg.model` / `base_url` / `context_limit` dari Web UI
+    // atau `/model` agar tidak kembali memakai default statis `config.toml`.
+    if let Ok((n, mut p, k)) = cfg.resolve_provider(Some(primary_name)) {
+        p.model = primary_cfg.model.clone();
+        if primary_cfg.base_url.is_some() {
+            p.base_url = primary_cfg.base_url.clone();
+        }
+        if primary_cfg.context_limit.is_some() {
+            p.context_limit = primary_cfg.context_limit;
+        }
         let mut rev_cfg = cfg.clone();
         rev_cfg.agent.max_output_tokens = (cfg.review.max_tokens.min(1200).max(256)) as u32;
         if let Ok(prov) = make_provider(&rev_cfg, &n, &p, &k) {
@@ -309,5 +318,66 @@ pub(crate) fn make_aux_review_provider(
         target_cfg.model = spec.to_string();
     }
     make_provider(&rev_cfg, &target_prov, &target_cfg, &key).ok()
+}
+
+#[cfg(test)]
+mod review_provider_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use selencode::providers::{AssistantReply, Message, StreamEvent, ToolSpec};
+    use tokio::sync::mpsc;
+
+    struct DummyProv(String);
+
+    #[async_trait]
+    impl Provider for DummyProv {
+        fn model_name(&self) -> &str {
+            &self.0
+        }
+        async fn stream_chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _tx: mpsc::Sender<StreamEvent>,
+        ) -> anyhow::Result<AssistantReply> {
+            anyhow::bail!("dummy")
+        }
+    }
+
+    #[test]
+    fn make_review_provider_respects_session_model_override() {
+        let mut cfg = Config::empty();
+        cfg.default_provider = "gateway".into();
+        cfg.providers.insert(
+            "gateway".into(),
+            ProviderCfg {
+                kind: "openai".into(),
+                base_url: Some("https://example.com/v1".into()),
+                model: "ag/gemini-4-neon-medium".into(),
+                models: vec![
+                    "ag/gemini-4-neon-medium".into(),
+                    "oc/deepseek-v4.1-flash-free".into(),
+                ],
+                api_key_env: String::new(),
+                api_key: Some("test-key-123".into()),
+                price_in: None,
+                price_out: None,
+                context_limit: None,
+                fallback: Vec::new(),
+            },
+        );
+        let mut session_pcfg = cfg.providers.get("gateway").unwrap().clone();
+        session_pcfg.model = "oc/deepseek-v4.1-flash-free".into();
+        let primary_prov: Arc<dyn Provider> =
+            Arc::new(DummyProv("oc/deepseek-v4.1-flash-free".into()));
+
+        let rev = make_review_provider(&cfg, "gateway", &session_pcfg, primary_prov)
+            .expect("review provider harus terbentuk");
+        assert_eq!(
+            rev.model_name(),
+            "oc/deepseek-v4.1-flash-free",
+            "make_review_provider wajib memakai model aktif sesi/Web UI, bukan default config.toml"
+        );
+    }
 }
 

@@ -1172,6 +1172,14 @@ impl Store {
                 }
             }
         }
+        // v0.5.66: saat compaction atau `/rewind` menyusutkan riwayat pesan sesi,
+        // sesuaikan watermark `covered_msg_count` pada `review_runs` agar tidak melebihi
+        // panjang snapshot baru sehingga Selena Improvement tidak pernah terkunci permanen
+        // di status `AlreadyReviewed` pasca-compaction.
+        let _ = tx.execute(
+            "UPDATE review_runs SET covered_msg_count = ?2 WHERE session_id = ?1 AND covered_msg_count > ?2",
+            rusqlite::params![session_id, msgs.len() as i64],
+        );
         tx.commit()?;
         Ok(msgs.len())
     }
@@ -2222,17 +2230,53 @@ impl Store {
         })
     }
 
-    /// Jumlah pesan tertinggi yang sudah dicakup oleh review selesai pada sesi ini (Masalah 1 & 2 v0.5.25).
+    /// Jumlah pesan yang sudah dicakup oleh review selesai TERAKHIR pada sesi ini (Masalah 1 & 2 v0.5.25).
+    /// v0.5.66: memakai baris `review_runs` terbaru (`ORDER BY id DESC LIMIT 1`), bukan `MAX(...)`,
+    /// agar pasca-compaction watermark tidak terjebak di angka prapemadatan yang lebih besar.
     pub fn last_reviewed_msg_count(&self, session_id: &str) -> Result<usize> {
         let conn = self.conn.lock().expect("mutex store poisoned");
-        let max_cnt: i64 = conn
+        let last_cnt: i64 = conn
             .query_row(
-                "SELECT COALESCE(MAX(covered_msg_count), 0) FROM review_runs WHERE session_id = ?1",
+                "SELECT covered_msg_count FROM review_runs WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
                 rusqlite::params![session_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        Ok(max_cnt.max(0) as usize)
+        Ok(last_cnt.max(0) as usize)
+    }
+
+    /// Cek apakah ada pesan sesi yang ditulis SESUDAH waktu review terakhir selesai (v0.5.66).
+    /// Dipakai sebagai pengaman untuk sesi lama yang sudah sempat ter-compaction di DB sebelum `v0.5.66`
+    /// sehingga `covered_msg_count` lama lebih besar daripada `messages.len()` saat ini.
+    pub fn has_messages_newer_than_last_review(&self, session_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let last_review_ts: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM review_runs WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(rev_ts) = last_review_ts else {
+            return Ok(true);
+        };
+        let last_msg_ts: Option<String> = conn
+            .query_row(
+                "SELECT ts FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(msg_ts) = last_msg_ts else {
+            return Ok(false);
+        };
+        match (
+            chrono::DateTime::parse_from_rfc3339(&msg_ts),
+            chrono::DateTime::parse_from_rfc3339(&rev_ts),
+        ) {
+            (Ok(m), Ok(r)) => Ok(m.with_timezone(&chrono::Utc) > r.with_timezone(&chrono::Utc)),
+            _ => Ok(msg_ts > rev_ts),
+        }
     }
 
     /// Catat sinyal belajar kelas-satu (koreksi pengguna / kegagalan pulih) secara persisten per sesi

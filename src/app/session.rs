@@ -1155,6 +1155,8 @@ impl Session {
         );
         self.session_id = new_id.clone();
         self.ctx.session_id = Some(new_id.clone());
+        self.turns_since_review = 0;
+        self.last_scheduled_review_msg_len = 0;
         self.ctx.is_resumed_session = false;
         self.ctx.frozen_user_memory = Some(selencode::user_memory::load_frozen_snapshot(
             self.cfg.memory.max_memory_chars,
@@ -1183,7 +1185,29 @@ impl Session {
             return None;
         }
         let cur_len = self.messages.len();
-        if cur_len == 0 || cur_len <= self.last_scheduled_review_msg_len {
+        if cur_len == 0 {
+            return None;
+        }
+        // v0.5.66: bila compaction atau `/rewind` menyusutkan `self.messages` di bawah watermark,
+        // sinkronkan ulang watermark dari store atau izinkan evaluasi bila ada pesan baru.
+        if cur_len < self.last_scheduled_review_msg_len {
+            let db_covered = self
+                .store
+                .last_reviewed_msg_count(&self.session_id)
+                .unwrap_or(0);
+            self.last_scheduled_review_msg_len = if db_covered < cur_len {
+                db_covered
+            } else if self
+                .store
+                .has_messages_newer_than_last_review(&self.session_id)
+                .unwrap_or(false)
+            {
+                0
+            } else {
+                cur_len
+            };
+        }
+        if cur_len <= self.last_scheduled_review_msg_len {
             return None;
         }
         // Masalah 2 (v0.5.25): rekam sinyal kelas-satu secara persisten apabila cooldown aktif
@@ -1208,13 +1232,12 @@ impl Session {
         if !end_of_session {
             let interval = self.cfg.review.turns_interval;
             let periodic_due = interval > 0 && self.turns_since_review >= interval;
-            let since_idx = self
+            let raw_idx = self
                 .store
                 .last_reviewed_msg_count(&self.session_id)
-                .unwrap_or(0)
-                .min(cur_len);
-            let slice = if since_idx > 0 && since_idx < cur_len {
-                &self.messages[since_idx..]
+                .unwrap_or(0);
+            let slice = if raw_idx > 0 && raw_idx < cur_len {
+                &self.messages[raw_idx..]
             } else {
                 &self.messages[..]
             };
@@ -1314,6 +1337,8 @@ impl Session {
             let _ = self
                 .store
                 .replace_session_messages(&self.session_id, &self.messages);
+            self.last_scheduled_review_msg_len =
+                self.last_scheduled_review_msg_len.min(self.messages.len());
             if let Ok(mut tracker) = self.ctx.read_tracker.lock() {
                 tracker.reset_generation();
             }
@@ -1350,6 +1375,8 @@ impl Session {
             let _ = self
                 .store
                 .replace_session_messages(&self.session_id, &self.messages);
+            self.last_scheduled_review_msg_len =
+                self.last_scheduled_review_msg_len.min(self.messages.len());
             if let Ok(mut tracker) = self.ctx.read_tracker.lock() {
                 tracker.reset_generation();
             }
@@ -1567,6 +1594,8 @@ impl Session {
         }
         self.store
             .replace_session_messages(&self.session_id, &self.messages)?;
+        self.last_scheduled_review_msg_len =
+            self.last_scheduled_review_msg_len.min(self.messages.len());
         Ok(format!(
             "# Percakapan Dimundurkan (/rewind)\n\
              * dihapus | {} giliran ({} pesan) | sisa {} giliran ({} pesan)\n\
@@ -1593,6 +1622,8 @@ impl Session {
             self.store.fork_session(&old_id, None, custom_title)?;
         self.session_id = new_id.clone();
         self.ctx.session_id = Some(new_id.clone());
+        self.turns_since_review = 0;
+        self.last_scheduled_review_msg_len = 0;
         Ok(format!(
             "# Cabang Sesi Dibuat (/fork)\n\
              * sesi baru | {new_id} | {title}\n\

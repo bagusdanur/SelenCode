@@ -604,10 +604,10 @@ pub fn record_pending_signal_if_present(
     session_id: &str,
     messages: &[Message],
 ) {
-    let since_idx = store
-        .last_reviewed_msg_count(session_id)
-        .unwrap_or(0)
-        .min(messages.len());
+    let raw_idx = store.last_reviewed_msg_count(session_id).unwrap_or(0);
+    // v0.5.66: jika riwayat menyusut karena compaction (`raw_idx > messages.len()`),
+    // pindai ulang sejak indeks 0 agar sinyal pasca-compaction tidak terlewat.
+    let since_idx = if raw_idx > messages.len() { 0 } else { raw_idx };
     if let Some(kind) = detect_first_class_signal_in_slice(messages, since_idx) {
         let _ = store.record_pending_review_signal(session_id, kind, since_idx);
     }
@@ -658,7 +658,13 @@ pub fn check_review_eligibility(
         return Err(ReviewSkipReason::NoAuxModelConfigured);
     };
     let last_covered = store.last_reviewed_msg_count(session_id).unwrap_or(0);
-    if !messages.is_empty() && last_covered >= messages.len() {
+    // v0.5.66: bila compaction atau `/rewind` menyusutkan snapshot (`last_covered > messages.len()`)
+    // DAN ada pesan baru yang ditulis sesudah review terakhir, jangan blokir sebagai `AlreadyReviewed`.
+    let compacted_with_newer_msgs = last_covered > messages.len()
+        && store
+            .has_messages_newer_than_last_review(session_id)
+            .unwrap_or(false);
+    if !messages.is_empty() && last_covered >= messages.len() && !compacted_with_newer_msgs {
         let _ = store.set_last_review_skip(
             ReviewSkipReason::AlreadyReviewed.as_str(),
             &format!(
@@ -2653,6 +2659,10 @@ pub async fn run_background_review(
             Err(e) => {
                 eprintln!("[selena-improvement] gagal memanggil model review (diam): {e}");
                 if call_usages.is_empty() {
+                    let detail = crate::security::redact_secrets(&format!(
+                        "gagal memanggil model review ({model_name}): {e}"
+                    ));
+                    let _ = store.set_last_review_skip("provider_error", &detail);
                     return Ok(None);
                 }
                 break;
