@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 struct NativeWebExecutor {
     cfg: Arc<Mutex<Config>>,
     store: Arc<Store>,
+    default_auto_approve: bool,
 }
 
 #[async_trait]
@@ -145,8 +146,9 @@ impl WebChatExecutor for NativeWebExecutor {
         // yang ramping (identik dengan TUI/Plain/Telegram, < 2.000 token & cache-friendly).
         let registry = default_registry_with_shell(&cfg_snap.shell);
 
-        let mut ctx = Ctx::new(req.cwd.clone(), req.auto_approve);
-        ctx.approver = Arc::new(Approver::channel(req.auto_approve, approvals));
+        let effective_auto_approve = req.auto_approve || self.default_auto_approve;
+        let mut ctx = Ctx::new(req.cwd.clone(), effective_auto_approve);
+        ctx.approver = Arc::new(Approver::channel(effective_auto_approve, approvals));
         ctx.context_limit_tokens =
             pcfg.context_limit
                 .unwrap_or_else(|| infer_model_context_limit(&pcfg.model));
@@ -324,6 +326,7 @@ pub(crate) async fn run_web_server_cli(
     ui_dir: Option<String>,
     workspace: Option<String>,
     no_open: bool,
+    auto_yes: bool,
 ) -> Result<()> {
     let (cfg, _) = config::load_or_empty()?;
     let config_path = config::global_config_path();
@@ -391,6 +394,7 @@ pub(crate) async fn run_web_server_cli(
     let exec = Arc::new(NativeWebExecutor {
         cfg: Arc::clone(&shared_cfg),
         store: Arc::clone(&store),
+        default_auto_approve: auto_yes,
     });
 
     let mut handle_opt = None;

@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
             ui_dir,
             workspace,
             no_open,
-        }) => run_web_server_cli(host, port, token, ui_dir, workspace, no_open).await,
+        }) => run_web_server_cli(host, port, token, ui_dir, workspace, no_open, cli.yes).await,
         Some(Commands::Bench {
             suite,
             filter,

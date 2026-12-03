@@ -3269,6 +3269,8 @@ struct ChatStreamBody {
     plan_mode: bool,
     #[serde(default)]
     approval_mode: Option<String>,
+    #[serde(default, alias = "auto_approve")]
+    auto_approve: Option<bool>,
     #[serde(default)]
     attachments: Vec<WebAttachmentRef>,
 }
@@ -3344,6 +3346,7 @@ async fn handle_chat_stream(
         .as_deref()
         .map(|m| m.eq_ignore_ascii_case("auto"))
         .unwrap_or(false)
+        || body.auto_approve == Some(true)
     {
         "auto"
     } else {

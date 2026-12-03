@@ -1599,6 +1599,30 @@ fn is_code_file(rel: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+/// Apakah berkas merupakan skrip inspeksi/verifikasi sementara (mis. `_check-css.mjs`,
+/// `_verify*.js`, `_inspect*.py`, `_tmp*`, `tmp_*`, `temp_*`, `.tmp-*`) yang tidak boleh
+/// membatalkan status `LULUS` dari verifikasi build/tes sebelumnya (v0.5.65)?
+pub fn is_ephemeral_inspection_script(rel: &str) -> bool {
+    let base = rel
+        .trim()
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    base.starts_with("_check-")
+        || base.starts_with("_check_")
+        || base.starts_with("_verify")
+        || base.starts_with("_inspect")
+        || base.starts_with("_tmp")
+        || base.starts_with("tmp_")
+        || base.starts_with("temp_")
+        || base.starts_with(".tmp-")
+}
+
 fn cap_raw_verify_output(output: &str, max_chars: usize) -> String {
     let cleaned = strip_harness_annotations(output);
     let trimmed = cleaned.trim();
@@ -1684,7 +1708,15 @@ impl VerificationTracker {
                 if is_error || output.starts_with("Ditolak user") {
                     return;
                 }
-                if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                let edited_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                // v0.5.65: berkas skrip inspeksi/verifikasi sementara (mis. `_check-css.mjs`,
+                // `_verify*.js`, `_tmp*`, `tmp_*`) bukan kode produksi — jangan membatalkan
+                // status verifikasi `npm run build` / `cargo test` yang sudah LULUS!
+                if is_ephemeral_inspection_script(edited_path) {
+                    return;
+                }
+                if !edited_path.is_empty() {
+                    let path = edited_path;
                     if !self.edited_files.iter().any(|p| p == path) {
                         self.edited_files.push(path.to_string());
                     }

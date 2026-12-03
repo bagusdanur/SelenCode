@@ -2354,6 +2354,9 @@ pub fn format_structured_summary_deterministic(
     for m in evicted {
         match m.role {
             Role::User => {
+                if is_synthetic_user_message(m) {
+                    continue;
+                }
                 let first: String = m
                     .plain_text()
                     .lines()
@@ -2363,8 +2366,11 @@ pub fn format_structured_summary_deterministic(
                     .chars()
                     .take(140)
                     .collect();
-                if !first.is_empty() && goals.len() < 4 {
+                if !first.is_empty() {
                     goals.push(first);
+                    if goals.len() > 4 {
+                        goals.remove(0);
+                    }
                 }
             }
             Role::Assistant => {
@@ -2377,8 +2383,11 @@ pub fn format_structured_summary_deterministic(
                     .chars()
                     .take(140)
                     .collect();
-                if !first.is_empty() && decisions.len() < 4 {
+                if !first.is_empty() {
                     decisions.push(first);
+                    if decisions.len() > 4 {
+                        decisions.remove(0);
+                    }
                 }
                 for b in &m.content {
                     if let Block::ToolUse { name, args, .. } = b {
@@ -2493,6 +2502,15 @@ pub fn compact_messages_structured(messages: &[Message]) -> Vec<Message> {
     let middle = &messages[head_end..tail_start];
     let tail = &messages[tail_start..];
 
+    // v0.5.65 (adaptasi Hermes `_keep_running_turn`): JANGAN PERNAH membuang pesan `Role::User`
+    // terakhir milik giliran aktif (bukan sintetis `[RINGKASAN KONTEKS]`) ke dalam `middle` saat
+    // giliran berjalan > KEEP_TAIL (20) pesan! Bila jatuh di `head_end..tail_start`, pertahankan
+    // verbatim tepat sesudah `[RINGKASAN KONTEKS]` agar model tidak pernah amnesia prompt aktif!
+    let preserved_active_user = messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_synthetic_user_message(m))
+        .filter(|&idx| idx >= head_end && idx < tail_start);
+
     // Cari apakah sudah ada ringkasan terstruktur sebelumnya untuk diperbarui secara inkremental.
     let prev_summary = middle.iter().find_map(|m| {
         let txt = m.plain_text();
@@ -2500,15 +2518,24 @@ pub fn compact_messages_structured(messages: &[Message]) -> Vec<Message> {
     });
     let new_evicted: Vec<Message> = middle
         .iter()
-        .filter(|m| !m.plain_text().starts_with(STRUCTURED_SUMMARY_MARKER))
-        .cloned()
+        .enumerate()
+        .filter(|(rel_i, m)| {
+            let abs_i = head_end + *rel_i;
+            Some(abs_i) != preserved_active_user
+                && !m.plain_text().starts_with(STRUCTURED_SUMMARY_MARKER)
+        })
+        .map(|(_, m)| m.clone())
         .collect();
     let summary = format_structured_summary_deterministic(prev_summary.as_deref(), &new_evicted);
 
-    let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
+    let extra_active = usize::from(preserved_active_user.is_some());
+    let mut out = Vec::with_capacity(head.len() + 1 + extra_active + tail.len());
     out.extend_from_slice(head);
     // Sisipkan sebagai pesan User (BUKAN System) agar prefix System Prompt TETAP BEKU 100% untuk cache hit!
     out.push(Message::text(Role::User, summary));
+    if let Some(active_idx) = preserved_active_user {
+        out.push(messages[active_idx].clone());
+    }
     out.extend_from_slice(tail);
     out
 }
@@ -2542,6 +2569,10 @@ pub async fn compact_messages_with_llm(
     let head = &messages[..head_end];
     let middle = &messages[head_end..tail_start];
     let tail = &messages[tail_start..];
+    let preserved_active_user = messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_synthetic_user_message(m))
+        .filter(|&idx| idx >= head_end && idx < tail_start);
 
     // Bangun transkrip ringkas potongan tengah (maks ~12.000 karakter) untuk diringkas LLM.
     let mut transcript = String::new();
@@ -2633,9 +2664,13 @@ pub async fn compact_messages_with_llm(
                  ({} pesan lama diringkas cerdas)\n\n{body}",
                 middle.len()
             );
-            let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
+            let extra_active = usize::from(preserved_active_user.is_some());
+            let mut out = Vec::with_capacity(head.len() + 1 + extra_active + tail.len());
             out.extend_from_slice(head);
             out.push(Message::text(Role::User, summary_text));
+            if let Some(active_idx) = preserved_active_user {
+                out.push(messages[active_idx].clone());
+            }
             out.extend_from_slice(tail);
             return (out, true);
         }
