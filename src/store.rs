@@ -1589,10 +1589,10 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
-        let Some((gen, expires_at, revoked)) = row else {
+        let Some((stored_gen, expires_at, revoked)) = row else {
             return Ok(false);
         };
-        if revoked != 0 || gen != expected_token_gen {
+        if revoked != 0 || stored_gen != expected_token_gen {
             return Ok(false);
         }
         let now_dt = chrono::Utc::now();

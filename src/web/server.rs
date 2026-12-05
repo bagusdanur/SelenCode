@@ -522,22 +522,25 @@ async fn handle_connection(
     // Audit S2: lindungi juga jalur tebak Bearer/Cookie dari brute-force (bukan hanya /api/auth/login).
     if !is_local && presented_creds && req.path != "/api/auth/login" && req.path != "/api/auth/logout" {
         let ip_key = client_rate_limit_key(&req);
-        if let Ok(mut lim) = state.login_limiter.lock() {
-            if let Some(retry_secs) = lim.check_locked(&ip_key, Instant::now()) {
-                let resp = HttpResponse::json_status(
-                    429,
-                    "Too Many Requests",
-                    &json!({
-                        "error": format!("Terlalu banyak percobaan autentikasi gagal. Coba lagi dalam {retry_secs} detik."),
-                        "code": "RATE_LIMITED",
-                        "retryAfterSecs": retry_secs
-                    }),
-                )
-                .with_header("Retry-After", retry_secs.to_string())
-                .with_hsts(is_https_remote);
-                let _ = resp.write_to(stream).await;
-                return;
-            }
+        let locked_retry = state
+            .login_limiter
+            .lock()
+            .ok()
+            .and_then(|mut lim| lim.check_locked(&ip_key, Instant::now()));
+        if let Some(retry_secs) = locked_retry {
+            let resp = HttpResponse::json_status(
+                429,
+                "Too Many Requests",
+                &json!({
+                    "error": format!("Terlalu banyak percobaan autentikasi gagal. Coba lagi dalam {retry_secs} detik."),
+                    "code": "RATE_LIMITED",
+                    "retryAfterSecs": retry_secs
+                }),
+            )
+            .with_header("Retry-After", retry_secs.to_string())
+            .with_hsts(is_https_remote);
+            let _ = resp.write_to(stream).await;
+            return;
         }
     }
 
@@ -4043,12 +4046,13 @@ async fn handle_chat_stream(
                             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
                             let (tool_events_acc, improvements_acc, files_acc) =
                                 if let Ok(mut s) = coord_run.snap.lock() {
-                                    for ev in s.tool_events.iter_mut() {
+                                    let snap = &mut *s;
+                                    for ev in snap.tool_events.iter_mut() {
                                         if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
                                             ev["status"] = json!("ok");
-                                            s.seq += 1;
+                                            snap.seq += 1;
                                             closed_frames.push(BroadcastFrame {
-                                                seq: s.seq,
+                                                seq: snap.seq,
                                                 event: "tool_event".into(),
                                                 payload: json!({
                                                     "type": "tool_event",
@@ -4059,7 +4063,7 @@ async fn handle_chat_stream(
                                             });
                                         }
                                     }
-                                    (s.tool_events.clone(), s.improvements.clone(), s.files.clone())
+                                    (snap.tool_events.clone(), snap.improvements.clone(), snap.files.clone())
                                 } else {
                                     (Vec::new(), Vec::new(), Vec::new())
                                 };
@@ -4125,12 +4129,13 @@ async fn handle_chat_stream(
                             let (human_msg, raw_detail) = format_human_provider_error(&message);
                             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
                             let sid_opt = if let Ok(mut s) = coord_run.snap.lock() {
-                                for ev in s.tool_events.iter_mut() {
+                                let snap = &mut *s;
+                                for ev in snap.tool_events.iter_mut() {
                                     if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
                                         ev["status"] = json!("error");
-                                        s.seq += 1;
+                                        snap.seq += 1;
                                         closed_frames.push(BroadcastFrame {
-                                            seq: s.seq,
+                                            seq: snap.seq,
                                             event: "tool_event".into(),
                                             payload: json!({
                                                 "type": "tool_event",
@@ -4141,7 +4146,7 @@ async fn handle_chat_stream(
                                         });
                                     }
                                 }
-                                s.session_id.clone()
+                                snap.session_id.clone()
                             } else {
                                 None
                             };
@@ -4916,13 +4921,14 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
             let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
                 if let Ok(mut s) = ar.snap.lock() {
-                    for ev in s.tool_events.iter_mut() {
+                    let snap = &mut *s;
+                    for ev in snap.tool_events.iter_mut() {
                         if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
                             ev["status"] = json!("error");
                             ev["summary"] = json!("Dibatalkan oleh pengguna");
-                            s.seq += 1;
+                            snap.seq += 1;
                             closed_frames.push(BroadcastFrame {
-                                seq: s.seq,
+                                seq: snap.seq,
                                 event: "tool_event".into(),
                                 payload: json!({
                                     "type": "tool_event",
@@ -4934,12 +4940,12 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                         }
                     }
                     (
-                        s.session_id.clone(),
-                        s.text.clone(),
-                        s.reasoning.clone(),
-                        s.tool_events.clone(),
-                        s.files.clone(),
-                        s.improvements.clone(),
+                        snap.session_id.clone(),
+                        snap.text.clone(),
+                        snap.reasoning.clone(),
+                        snap.tool_events.clone(),
+                        snap.files.clone(),
+                        snap.improvements.clone(),
                     )
                 } else {
                     (None, String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
