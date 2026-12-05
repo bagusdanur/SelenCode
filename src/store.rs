@@ -580,6 +580,14 @@ CREATE TABLE IF NOT EXISTS file_checkpoints (
                     created_at TEXT NOT NULL,
                     UNIQUE(session_id, turn_id, path));
 CREATE INDEX IF NOT EXISTS idx_file_checkpoints_session ON file_checkpoints(session_id, turn_id, id);
+CREATE TABLE IF NOT EXISTS web_auth_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    token_gen TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_web_auth_sessions_gen ON web_auth_sessions(token_gen, revoked);
 ";
 
 fn now() -> String {
@@ -1512,6 +1520,114 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Ambil catatan `💾 Selena improvement: ...` beserta `covered_msg_count` agar Web UI dapat
+    /// menempelkan setiap kartu improvement tepat di bawah pesan asisten pemicunya (bukan mengambang).
+    pub fn list_session_improvements_with_coverage(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(i64, String, String, usize)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, report_text, created_at, covered_msg_count FROM review_runs \
+             WHERE session_id = ?1 AND trim(report_text) != '' \
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Simpan sesi login Web UI server-side (hanya hash SHA-256 ID sesi + hash generasi token master).
+    /// Audit S1: cookie tidak pernah memuat token master; logout & rotasi token langsung mencabut sesi.
+    pub fn create_web_auth_session(
+        &self,
+        token_hash: &str,
+        token_gen: &str,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now_dt = chrono::Utc::now();
+        let now_str = now_dt.to_rfc3339();
+        let exp_str = (now_dt + chrono::Duration::seconds(ttl_secs.max(60))).to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO web_auth_sessions \
+             (token_hash, token_gen, created_at, expires_at, last_seen_at, revoked) \
+             VALUES (?1, ?2, ?3, ?4, ?3, 0)",
+            rusqlite::params![token_hash, token_gen, now_str, exp_str],
+        )?;
+        // Bersihkan sesi kedaluwarsa/tercabut lama agar tabel tetap ramping.
+        let _ = conn.execute(
+            "DELETE FROM web_auth_sessions WHERE expires_at <= ?1",
+            rusqlite::params![now_str],
+        );
+        Ok(())
+    }
+
+    /// Validasi hash cookie sesi terhadap tabel `web_auth_sessions` serta generasi token master aktif.
+    pub fn validate_web_auth_session(
+        &self,
+        token_hash: &str,
+        expected_token_gen: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT token_gen, expires_at, revoked FROM web_auth_sessions WHERE token_hash = ?1",
+                rusqlite::params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((gen, expires_at, revoked)) = row else {
+            return Ok(false);
+        };
+        if revoked != 0 || gen != expected_token_gen {
+            return Ok(false);
+        }
+        let now_dt = chrono::Utc::now();
+        let valid_exp = chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .map(|dt| dt.with_timezone(&chrono::Utc) > now_dt)
+            .unwrap_or(false);
+        if !valid_exp {
+            let _ = conn.execute(
+                "DELETE FROM web_auth_sessions WHERE token_hash = ?1",
+                rusqlite::params![token_hash],
+            );
+            return Ok(false);
+        }
+        let _ = conn.execute(
+            "UPDATE web_auth_sessions SET last_seen_at = ?2 WHERE token_hash = ?1",
+            rusqlite::params![token_hash, now_dt.to_rfc3339()],
+        );
+        Ok(true)
+    }
+
+    /// Cabut satu sesi Web UI di server (dipanggil pada `POST /api/auth/logout`).
+    pub fn revoke_web_auth_session(&self, token_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE web_auth_sessions SET revoked = 1 WHERE token_hash = ?1",
+            rusqlite::params![token_hash],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Cabut seluruh sesi Web UI di server (dipanggil saat rotasi token akses web).
+    pub fn revoke_all_web_auth_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute("UPDATE web_auth_sessions SET revoked = 1 WHERE revoked = 0", [])?;
+        Ok(changed)
     }
 
     pub fn record_usage(

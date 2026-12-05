@@ -359,7 +359,15 @@ async fn selen_web_enforces_non_localhost_auth_and_login_cookie_flow() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(set_cookie.contains("selen_auth=secret-w3-token") && set_cookie.contains("HttpOnly"));
+    // Audit S1 & S3: cookie sesi berisi ID sesi acak (BUKAN token master!), HttpOnly + Secure + SameSite=Lax.
+    assert!(
+        set_cookie.starts_with("selen_auth=")
+            && !set_cookie.contains("secret-w3-token")
+            && set_cookie.contains("HttpOnly")
+            && set_cookie.contains("Secure")
+            && set_cookie.contains("SameSite=Lax"),
+        "Set-Cookie wajib ID sesi acak (bukan token master) berflag HttpOnly+Secure+SameSite=Lax: {set_cookie}"
+    );
     let cookie_pair = set_cookie.split(';').next().unwrap();
 
     assert_eq!(

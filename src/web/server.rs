@@ -13,10 +13,15 @@ use crate::tools::send_file::{
     WebDeliveredFile, TELEGRAM_MAX_FILE_BYTES,
 };
 use crate::web::auth::{
-    build_auth_status, build_login_cookie, build_logout_cookie, check_csrf_origin,
-    constant_time_eq, evaluate_auth, AuthDecision,
+    build_auth_status_with_store, build_login_cookie, build_logout_cookie_for, check_csrf_origin,
+    constant_time_eq, evaluate_auth_with_store, extract_cookie, generate_random_token_hex,
+    has_presented_credentials, is_direct_localhost, is_https_or_remote, session_cookie_hash,
+    token_generation_hash, AuthDecision, AUTH_COOKIE_NAME, AUTH_SESSION_TTL_SECS,
 };
-use crate::web::http::{read_http_request, HttpRequest, HttpResponse, SseWriter};
+use crate::web::http::{
+    read_http_request_checked, HttpReadError, HttpRequest, HttpResponse, SseWriter,
+};
+use crate::web::login_page::STANDALONE_LOGIN_HTML;
 use crate::web::ui_assets;
 use crate::web::uploads::{
     decode_base64_std, format_web_attachments_prompt, save_web_upload_bytes,
@@ -362,25 +367,19 @@ impl LoginRateLimiter {
 
 fn client_rate_limit_key(req: &HttpRequest) -> String {
     let peer = req.peer_addr.ip();
-    // Hanya percaya header proxy bila koneksi masuk dari loopback (Cloudflare Tunnel / reverse proxy lokal),
-    // agar klien LAN/publik langsung tidak bisa memalsukan X-Forwarded-For untuk melewati rate limit.
+    // Audit S2: hanya percaya header IP tepercaya dari tunnel Cloudflare (`CF-Connecting-IP` /
+    // `True-Client-IP`) ketika koneksi tiba lewat loopback; JANGAN pernah memakai entri pertama
+    // `X-Forwarded-For` karena dapat dipalsukan penyerang untuk memutar bucket rate limit.
     if peer.is_loopback() {
-        if let Some(cf) = req
-            .headers
-            .get("cf-connecting-ip")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-        {
-            return cf.to_string();
-        }
-        if let Some(xff) = req
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-        {
-            return xff.to_string();
+        for hdr in ["cf-connecting-ip", "true-client-ip"] {
+            if let Some(ip) = req
+                .headers
+                .get(hdr)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+            {
+                return ip.to_string();
+            }
         }
     }
     peer.to_string()
@@ -480,8 +479,21 @@ pub async fn start_web_server_with_config(
                     let Ok((mut stream, peer_addr)) = accepted else { continue; };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let req = match read_http_request(&mut stream, peer_addr).await {
+                        let req = match read_http_request_checked(&mut stream, peer_addr).await {
                             Ok(Some(r)) => r,
+                            Err(HttpReadError::PayloadTooLarge { limit }) => {
+                                let resp = HttpResponse::json_status(
+                                    413,
+                                    "Payload Too Large",
+                                    &json!({
+                                        "error": format!("Ukuran body melebihi batas maksimal ({} byte).", limit),
+                                        "code": "PAYLOAD_TOO_LARGE",
+                                        "limitBytes": limit
+                                    }),
+                                );
+                                let _ = resp.write_to(&mut stream).await;
+                                return;
+                            }
                             _ => return,
                         };
                         handle_connection(req, &mut stream, st).await;
@@ -503,11 +515,38 @@ async fn handle_connection(
     stream: &mut tokio::net::TcpStream,
     state: Arc<SharedState>,
 ) {
-    let decision = evaluate_auth(
+    let is_https_remote = is_https_or_remote(req.peer_addr.ip(), &req.headers);
+    let is_local = is_direct_localhost(req.peer_addr.ip(), &req.headers);
+    let presented_creds = has_presented_credentials(&req.headers);
+
+    // Audit S2: lindungi juga jalur tebak Bearer/Cookie dari brute-force (bukan hanya /api/auth/login).
+    if !is_local && presented_creds && req.path != "/api/auth/login" && req.path != "/api/auth/logout" {
+        let ip_key = client_rate_limit_key(&req);
+        if let Ok(mut lim) = state.login_limiter.lock() {
+            if let Some(retry_secs) = lim.check_locked(&ip_key, Instant::now()) {
+                let resp = HttpResponse::json_status(
+                    429,
+                    "Too Many Requests",
+                    &json!({
+                        "error": format!("Terlalu banyak percobaan autentikasi gagal. Coba lagi dalam {retry_secs} detik."),
+                        "code": "RATE_LIMITED",
+                        "retryAfterSecs": retry_secs
+                    }),
+                )
+                .with_header("Retry-After", retry_secs.to_string())
+                .with_hsts(is_https_remote);
+                let _ = resp.write_to(stream).await;
+                return;
+            }
+        }
+    }
+
+    let decision = evaluate_auth_with_store(
         &req.path,
         req.peer_addr.ip(),
         &req.headers,
         state.cfg.auth_token.as_deref(),
+        &state.store,
     );
     match decision {
         AuthDecision::DenyUnconfigured403 => {
@@ -523,27 +562,44 @@ async fn handle_connection(
                 HttpResponse::forbidden_html(
                     "<h1>403 Forbidden</h1><p>Akses non-localhost diblokir: set <code>SELEN_WEBUI_TOKEN</code> terlebih dahulu.</p>",
                 )
-            };
+            }
+            .with_hsts(is_https_remote);
             let _ = resp.write_to(stream).await;
             return;
         }
         AuthDecision::UnauthorizedApi401 => {
+            if !is_local && presented_creds {
+                let ip_key = client_rate_limit_key(&req);
+                if let Ok(mut lim) = state.login_limiter.lock() {
+                    lim.record_failure(&ip_key, Instant::now());
+                }
+            }
             let resp = HttpResponse::json_status(
                 401,
                 "Unauthorized",
                 &json!({"error": "Autentikasi diperlukan."}),
-            );
+            )
+            .with_hsts(is_https_remote);
             let _ = resp.write_to(stream).await;
             return;
         }
         AuthDecision::RedirectLogin303 => {
+            if !is_local && presented_creds {
+                let ip_key = client_rate_limit_key(&req);
+                if let Ok(mut lim) = state.login_limiter.lock() {
+                    lim.record_failure(&ip_key, Instant::now());
+                }
+            }
             let next = if req.path.starts_with('/') {
                 req.path.as_str()
             } else {
                 "/"
             };
             let loc = format!("/login?next={}", percent_encode_simple(next));
-            let _ = HttpResponse::redirect(&loc).write_to(stream).await;
+            let _ = HttpResponse::redirect(&loc)
+                .with_hsts(is_https_remote)
+                .write_to(stream)
+                .await;
             return;
         }
         AuthDecision::AllowLocalhost
@@ -556,7 +612,8 @@ async fn handle_connection(
             403,
             "Forbidden",
             &json!({"error": msg, "code": "CSRF_ORIGIN_MISMATCH"}),
-        );
+        )
+        .with_hsts(is_https_remote);
         let _ = resp.write_to(stream).await;
         return;
     }
@@ -580,30 +637,32 @@ async fn handle_connection(
     }
 
     if req.method == "GET" && req.path == "/api/models" {
-        let resp = handle_get_models(&req, &state).await;
+        let resp = handle_get_models(&req, &state)
+            .await
+            .with_hsts(is_https_remote);
         let _ = resp.write_to(stream).await;
         return;
     }
 
-    let resp = route_request(&req, &state);
+    let resp = route_request(&req, &state).with_hsts(is_https_remote);
     let _ = resp.write_to(stream).await;
 }
 
 fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/login") => HttpResponse::ok_html(STANDALONE_LOGIN_HTML),
+        ("GET", "/api/auth/me") => handle_auth_me(req, state),
         ("GET", "/api/auth/status") => {
-            let info = build_auth_status(
+            let info = build_auth_status_with_store(
                 req.peer_addr.ip(),
                 &req.headers,
                 state.cfg.auth_token.as_deref(),
+                &state.store,
             );
             HttpResponse::ok_json(&serde_json::to_value(info).unwrap_or_else(|_| json!({})))
         }
         ("POST", "/api/auth/login") => handle_login(req, state),
-        ("POST", "/api/auth/logout") => {
-            HttpResponse::ok_json(&json!({"ok": true}))
-                .with_header("Set-Cookie", build_logout_cookie())
-        }
+        ("POST", "/api/auth/logout") => handle_logout(req, state),
         ("GET", "/api/status") => handle_status(req, state),
         ("GET", "/api/commands") => handle_list_custom_commands(req, state),
         ("POST", "/api/command") => handle_web_command(req, state),
@@ -1262,6 +1321,41 @@ struct LoginBody {
     token: String,
 }
 
+fn handle_auth_me(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let info = build_auth_status_with_store(
+        req.peer_addr.ip(),
+        &req.headers,
+        state.cfg.auth_token.as_deref(),
+        &state.store,
+    );
+    let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+    if info.authenticated {
+        HttpResponse::ok_json(&val)
+    } else if !info.is_localhost && !info.configured {
+        val["error"] = json!("SELEN_WEBUI_TOKEN belum diatur di server.");
+        HttpResponse::json_status(403, "Forbidden", &val)
+    } else {
+        if !info.is_localhost && has_presented_credentials(&req.headers) {
+            let ip_key = client_rate_limit_key(req);
+            if let Ok(mut lim) = state.login_limiter.lock() {
+                lim.record_failure(&ip_key, Instant::now());
+            }
+        }
+        val["error"] = json!("Autentikasi diperlukan.");
+        HttpResponse::json_status(401, "Unauthorized", &val)
+    }
+}
+
+fn handle_logout(req: &HttpRequest, state: &SharedState) -> HttpResponse {
+    if let Some(cookie) = extract_cookie(&req.headers, AUTH_COOKIE_NAME) {
+        let c_hash = session_cookie_hash(&cookie);
+        let _ = state.store.revoke_web_auth_session(&c_hash);
+    }
+    let secure = is_https_or_remote(req.peer_addr.ip(), &req.headers);
+    HttpResponse::ok_json(&json!({"ok": true}))
+        .with_header("Set-Cookie", build_logout_cookie_for(secure))
+}
+
 fn handle_login(req: &HttpRequest, state: &SharedState) -> HttpResponse {
     let Some(expected) = state
         .cfg
@@ -1315,13 +1409,24 @@ fn handle_login(req: &HttpRequest, state: &SharedState) -> HttpResponse {
     if let Ok(mut lim) = state.login_limiter.lock() {
         lim.clear(&ip_key);
     }
-    let is_https = req
-        .headers
-        .get("x-forwarded-proto")
-        .map(|v| v.eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
+    // Audit S1: terbitkan ID sesi acak 256-bit (BUKAN token master!), simpan hanya hash SHA-256
+    // di SQLite `web_auth_sessions` agar logout & rotasi token langsung mencabut sesi lama.
+    let session_id = generate_random_token_hex();
+    let c_hash = session_cookie_hash(&session_id);
+    let t_gen = token_generation_hash(expected);
+    if let Err(e) = state
+        .store
+        .create_web_auth_session(&c_hash, &t_gen, AUTH_SESSION_TTL_SECS)
+    {
+        return HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({"error": format!("Gagal membuat sesi login: {e}")}),
+        );
+    }
+    let secure = is_https_or_remote(req.peer_addr.ip(), &req.headers);
     HttpResponse::ok_json(&json!({"ok": true, "authenticated": true}))
-        .with_header("Set-Cookie", build_login_cookie(expected, is_https))
+        .with_header("Set-Cookie", build_login_cookie(&session_id, secure))
 }
 
 #[derive(Deserialize)]
@@ -2133,10 +2238,11 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
 }
 
 fn handle_status(req: &HttpRequest, state: &SharedState) -> HttpResponse {
-    let auth = build_auth_status(
+    let auth = build_auth_status_with_store(
         req.peer_addr.ip(),
         &req.headers,
         state.cfg.auth_token.as_deref(),
+        &state.store,
     );
     let all_sessions = state
         .store
@@ -2877,31 +2983,150 @@ fn hydrate_session_plan_for_web(
     steps
 }
 
+/// Format pesan galat provider/upstream agar mudah dibaca manusia (Minor / Audit S7),
+/// tidak menyuguhkan JSON mentah upstream sebagai wajah error di UI.
+/// Mengembalikan `(pesan_manusiawi, opsional_detail_mentah)`.
+pub fn format_human_provider_error(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("Terjadi galat tak terduga saat memproses permintaan.".into(), None);
+    }
+    // Jika bukan error HTTP/JSON upstream (mis. "Dibatalkan oleh pengguna."), kembalikan apa adanya.
+    let looks_json_or_http = trimmed.contains("{\"error\"")
+        || trimmed.contains("\"error\":")
+        || trimmed.contains("provider membalas ")
+        || trimmed.contains("404 Not Found:")
+        || trimmed.contains("429 Too Many Requests:")
+        || trimmed.contains("401 Unauthorized:")
+        || trimmed.contains("403 Forbidden:")
+        || trimmed.contains("500 Internal Server Error:")
+        || trimmed.contains("502 Bad Gateway:")
+        || trimmed.contains("503 Service Unavailable:");
+    if !looks_json_or_http {
+        return (trimmed.to_string(), None);
+    }
+
+    // Ekstrak kode HTTP bila ada.
+    let status_code = ["401", "403", "404", "429", "500", "502", "503", "504"]
+        .iter()
+        .copied()
+        .find(|code| {
+            trimmed.contains(&format!(" {code} "))
+                || trimmed.starts_with(&format!("{code} "))
+                || trimmed.contains(&format!("[{code}]"))
+        });
+
+    // Ekstrak pesan paling dalam dari JSON `{"error":{"message":...}}` (termasuk JSON berlapis dari router).
+    fn extract_inner_err_msg(s: &str, depth: usize) -> Option<String> {
+        if depth > 3 {
+            return None;
+        }
+        let start = s.find('{')?;
+        let candidate = &s[start..];
+        let parsed: Value = serde_json::from_str(candidate)
+            .ok()
+            .or_else(|| {
+                let end = candidate.rfind('}')?;
+                serde_json::from_str(&candidate[..=end]).ok()
+            })?;
+        let msg = parsed
+            .get("error")
+            .and_then(|e| e.get("message").or_else(|| e.as_str().map(|_| e)))
+            .and_then(|v| v.as_str())
+            .or_else(|| parsed.get("message").and_then(|v| v.as_str()))?
+            .trim()
+            .to_string();
+        if msg.is_empty() {
+            return None;
+        }
+        if msg.contains('{') {
+            if let Some(deeper) = extract_inner_err_msg(&msg, depth + 1) {
+                return Some(deeper);
+            }
+        }
+        Some(msg)
+    }
+
+    let inner = extract_inner_err_msg(trimmed, 0);
+    let inner_low = inner.as_deref().unwrap_or("").to_ascii_lowercase();
+    let human = if inner_low.contains("no active credentials") || inner_low.contains("model_not_found") {
+        let detail_part = inner.as_deref().unwrap_or("model/kredensial tidak tersedia");
+        format!("Model atau kredensial provider sedang tidak aktif ({detail_part}). Pilih model lain di pemilih model lalu coba lagi.")
+    } else if status_code == Some("429")
+        || inner_low.contains("rate limit")
+        || inner_low.contains("usage limit")
+        || inner_low.contains("quota")
+    {
+        let detail_part = inner.as_deref().unwrap_or("batas pemakaian sementara tercapai");
+        format!("Batas pemakaian / rate limit provider tercapai ({detail_part}). Tunggu sebentar atau ganti ke model lain.")
+    } else if matches!(status_code, Some("401" | "403")) || inner_low.contains("unauthorized") || inner_low.contains("invalid api key") {
+        let detail_part = inner.as_deref().unwrap_or("kunci API ditolak");
+        format!("Autentikasi ke provider gagal ({detail_part}). Periksa pengaturan provider atau pilih model lain.")
+    } else if matches!(status_code, Some("500" | "502" | "503" | "504")) {
+        let code = status_code.unwrap_or("5xx");
+        let detail_part = inner.as_deref().unwrap_or("layanan upstream sedang gangguan");
+        format!("Layanan provider sedang bermasalah ({code}: {detail_part}). Coba lagi beberapa saat atau pilih model lain.")
+    } else if status_code == Some("404") {
+        let detail_part = inner.as_deref().unwrap_or("model atau endpoint tidak ditemukan");
+        format!("Model tidak ditemukan di provider ({detail_part}). Pilih model lain lalu coba lagi.")
+    } else if let Some(msg) = inner {
+        format!("Permintaan ke provider gagal: {msg}")
+    } else {
+        "Permintaan ke provider model gagal. Silakan coba lagi atau ganti model.".to_string()
+    };
+
+    (human, Some(trimmed.to_string()))
+}
+
 fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse {
     let Ok(Some(info)) = state.store.session_by_id(session_id) else {
         return HttpResponse::not_found();
     };
     let raw_msgs = state.store.load_messages(&info.id).unwrap_or_default();
-    let messages = project_messages_for_web(&raw_msgs, &info.created_at, &info.cwd);
+    let (mut messages, assistant_raw_ends, all_tool_events) =
+        project_messages_for_web_full(&raw_msgs, &info.created_at, &info.cwd);
     let plan_steps: Vec<Value> = hydrate_session_plan_for_web(&state.store, &info.id, &raw_msgs)
         .into_iter()
         .map(|s| json!({ "text": s.text, "status": s.status }))
         .collect();
-    let mut improvements: Vec<Value> = Vec::new();
-    if let Ok(rows) = state.store.list_session_improvements(&info.id) {
-        for (idx, (rid, report, ts)) in rows.into_iter().enumerate() {
+
+    // Tempelkan setiap catatan `💾 Selena improvement:` tepat di bawah pesan asisten pemicunya
+    // (berdasarkan `covered_msg_count`), bukan mengambang/menempel permanen di level sesi.
+    if let Ok(rows) = state.store.list_session_improvements_with_coverage(&info.id) {
+        for (idx, (rid, report, ts, covered_cnt)) in rows.into_iter().enumerate() {
             let clean = report
                 .trim()
                 .strip_prefix("💾 Selena improvement:")
                 .map(str::trim)
                 .unwrap_or_else(|| report.trim())
                 .to_string();
-            improvements.push(json!({
+            let item = json!({
                 "id": format!("imp-review-{rid}-{idx}"),
                 "timestamp": ts,
                 "text": clean,
                 "rawLine": format!("💾 Selena improvement: {clean}")
-            }));
+            });
+            // Cari pesan asisten terakhir yang berada pada atau sebelum `covered_cnt` (atau terakhir bila terkompaksi).
+            let target_msg_idx = if covered_cnt > 0 {
+                assistant_raw_ends
+                    .iter()
+                    .rev()
+                    .find(|&&(_, raw_end)| raw_end < covered_cnt)
+                    .or_else(|| assistant_raw_ends.last())
+                    .map(|&(msg_idx, _)| msg_idx)
+            } else {
+                assistant_raw_ends.last().map(|&(msg_idx, _)| msg_idx)
+            };
+            if let Some(mi) = target_msg_idx {
+                if let Some(obj) = messages.get_mut(mi).and_then(|v| v.as_object_mut()) {
+                    let arr = obj
+                        .entry("improvements".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(list) = arr.as_array_mut() {
+                        list.push(item);
+                    }
+                }
+            }
         }
     }
     let in_allowed = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces).is_ok();
@@ -2920,25 +3145,111 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
             "resumable": in_allowed,
             "messages": messages,
             "plan": plan_steps,
-            "toolEvents": [],
-            "improvements": improvements
+            "toolEvents": all_tool_events,
+            "improvements": []
         }
     }))
 }
 
-fn project_messages_for_web(raw: &[Message], fallback_ts: &str, session_cwd: &str) -> Vec<Value> {
+fn summarize_tool_args_brief(args: &Value) -> String {
+    for key in ["path", "command", "cmd", "query", "pattern", "url", "name", "action"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let cut: String = s.chars().take(120).collect();
+            return cut;
+        }
+    }
+    let raw = args.to_string();
+    if raw == "{}" || raw == "null" {
+        String::new()
+    } else {
+        raw.chars().take(120).collect()
+    }
+}
+
+fn summarize_tool_result_brief(content: &str) -> String {
+    let first = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    first.chars().take(140).collect()
+}
+
+fn project_messages_for_web_full(
+    raw: &[Message],
+    fallback_ts: &str,
+    session_cwd: &str,
+) -> (Vec<Value>, Vec<(usize, usize)>, Vec<Value>) {
     let mut out = Vec::new();
+    let mut assistant_raw_ends: Vec<(usize, usize)> = Vec::new();
+    let mut all_tool_events: Vec<Value> = Vec::new();
     let mut pending_files: Vec<Value> = Vec::new();
+    let mut pending_tools: Vec<Value> = Vec::new();
+    let mut tool_idx_by_call_id: HashMap<String, usize> = HashMap::new();
     let cwd_path = PathBuf::from(session_cwd);
     let data_root = selen_data_root();
     let mut file_seq = 0usize;
+    let mut tool_seq = 0usize;
 
     for (idx, m) in raw.iter().enumerate() {
-        // Kumpulkan berkas yang dikirim via tool `send_file` agar kartu unduh tetap tampil
-        // meski halaman Web UI di-refresh atau sesi lama dibuka ulang (v0.5.53).
+        if m.role == Role::User {
+            // Reset akumulasi berkas/tool per giliran user sejati (non-tool-result).
+            let has_user_text = m
+                .content
+                .iter()
+                .any(|b| matches!(b, Block::Text(t) if !t.trim().is_empty()));
+            if has_user_text {
+                pending_tools.clear();
+                tool_idx_by_call_id.clear();
+            }
+        }
+
+        // Cocokkan hasil `Block::ToolResult` pada pesan Role::Tool atau Role::User ke trace tool giliran ini (B1 riwayat).
+        for b in &m.content {
+            if let Block::ToolResult {
+                id,
+                content,
+                is_error,
+            } = b
+            {
+                let res_summary = summarize_tool_result_brief(content);
+                let res_detail: String = content.chars().take(1200).collect();
+                let final_status = if *is_error { "error" } else { "ok" };
+                if let Some(&pos) = tool_idx_by_call_id.get(id) {
+                    if let Some(ev) = pending_tools.get_mut(pos) {
+                        ev["status"] = json!(final_status);
+                        if !res_summary.is_empty() {
+                            let prev_sum = ev["summary"].as_str().unwrap_or("").to_string();
+                            if prev_sum.is_empty() {
+                                ev["summary"] = json!(res_summary);
+                            } else {
+                                ev["detail"] = json!(format!("Args: {prev_sum}\n\n{res_detail}"));
+                            }
+                        } else if !res_detail.is_empty() {
+                            ev["detail"] = json!(res_detail);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kumpulkan berkas `send_file` & panggilan tool (`Block::ToolUse`) pada pesan Assistant (B1 riwayat).
         if m.role == Role::Assistant {
             for b in &m.content {
-                if let Block::ToolUse { name, args, .. } = b {
+                if let Block::ToolUse { id, name, args } = b {
+                    tool_seq += 1;
+                    let arg_sum = summarize_tool_args_brief(args);
+                    let pos = pending_tools.len();
+                    pending_tools.push(json!({
+                        "id": format!("hist-te-{idx}-{tool_seq}"),
+                        "timestamp": fallback_ts,
+                        "kind": "tool",
+                        "name": name,
+                        "summary": arg_sum,
+                        "status": "ok"
+                    }));
+                    tool_idx_by_call_id.insert(id.clone(), pos);
+
                     if name == "send_file" {
                         if let Some(raw_p) = args.get("path").and_then(|v| v.as_str()) {
                             let caption = args
@@ -3007,12 +3318,29 @@ fn project_messages_for_web(raw: &[Message], fallback_ts: &str, session_cwd: &st
             "content": text,
             "timestamp": fallback_ts
         });
-        if role == "assistant" && !pending_files.is_empty() {
-            msg_obj["files"] = Value::Array(std::mem::take(&mut pending_files));
+        if role == "assistant" {
+            if !pending_files.is_empty() {
+                msg_obj["files"] = Value::Array(std::mem::take(&mut pending_files));
+            }
+            if !pending_tools.is_empty() {
+                let tools_for_msg = std::mem::take(&mut pending_tools);
+                all_tool_events.extend(tools_for_msg.iter().cloned());
+                msg_obj["toolEvents"] = Value::Array(tools_for_msg);
+                tool_idx_by_call_id.clear();
+            }
+            assistant_raw_ends.push((out.len(), idx));
         }
         out.push(msg_obj);
     }
-    out
+    if !pending_tools.is_empty() {
+        all_tool_events.extend(pending_tools);
+    }
+    (out, assistant_raw_ends, all_tool_events)
+}
+
+#[allow(dead_code)]
+fn project_messages_for_web(raw: &[Message], fallback_ts: &str, session_cwd: &str) -> Vec<Value> {
+    project_messages_for_web_full(raw, fallback_ts, session_cwd).0
 }
 
 fn sanitize_content_disposition_filename(raw: &str) -> String {
@@ -3467,6 +3795,7 @@ async fn handle_chat_stream(
                                 "type": "run_start",
                                 "runId": rid,
                                 "sessionId": session_id,
+                                "dbSessionId": session_id,
                                 "commandPreview": "selen web (native)",
                                 "cwd": coord_run.cwd,
                                 "approvalMode": coord_run.approval_mode,
@@ -3562,35 +3891,88 @@ async fn handle_chat_stream(
                             });
                         }
                         Some(WebStreamEvent::ToolEvent { name, status, summary }) => {
-                            tool_seq += 1;
                             let norm_status = match status.as_str() {
                                 "running" => "running",
                                 "error" => "error",
                                 _ => "ok",
                             };
-                            let ev_obj = json!({
-                                "id": format!("te-{tool_seq}"),
-                                "timestamp": chrono::Utc::now().to_rfc3339(),
-                                "kind": "tool",
-                                "name": name,
-                                "summary": summary,
-                                "status": norm_status
-                            });
+                            let ts_now = chrono::Utc::now().to_rfc3339();
+                            // B1: ketika event akhir (`ok`/`error`) tiba untuk tool yang sedang `running`,
+                            // pakai ulang `id` entri `running` yang cocok dan perbarui IN-PLACE di snapshot
+                            // agar tidak pernah ada entri "Berjalan" yatim tersisa di Trace.
+                            let (ev_obj, seq) = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                let ev = if norm_status != "running" {
+                                    if let Some(open_ev) = s.tool_events.iter_mut().find(|e| {
+                                        e.get("status").and_then(|v| v.as_str()) == Some("running")
+                                            && e.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                                    }) {
+                                        let prev_summary = open_ev
+                                            .get("summary")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        open_ev["status"] = json!(norm_status);
+                                        open_ev["timestamp"] = json!(ts_now);
+                                        if !summary.is_empty() {
+                                            if !prev_summary.is_empty() && prev_summary != summary {
+                                                open_ev["detail"] = json!(format!("Args: {prev_summary}\nHasil: {summary}"));
+                                            }
+                                            open_ev["summary"] = json!(summary);
+                                        }
+                                        open_ev.clone()
+                                    } else {
+                                        tool_seq += 1;
+                                        let fresh = json!({
+                                            "id": format!("te-{tool_seq}"),
+                                            "timestamp": ts_now,
+                                            "kind": "tool",
+                                            "name": name,
+                                            "summary": summary,
+                                            "status": norm_status
+                                        });
+                                        if s.tool_events.len() >= 300 {
+                                            s.tool_events.remove(0);
+                                        }
+                                        s.tool_events.push(fresh.clone());
+                                        fresh
+                                    }
+                                } else {
+                                    tool_seq += 1;
+                                    let fresh = json!({
+                                        "id": format!("te-{tool_seq}"),
+                                        "timestamp": ts_now,
+                                        "kind": "tool",
+                                        "name": name,
+                                        "summary": summary,
+                                        "status": "running"
+                                    });
+                                    if s.tool_events.len() >= 300 {
+                                        s.tool_events.remove(0);
+                                    }
+                                    s.tool_events.push(fresh.clone());
+                                    fresh
+                                };
+                                (ev, s.seq)
+                            } else {
+                                tool_seq += 1;
+                                (
+                                    json!({
+                                        "id": format!("te-{tool_seq}"),
+                                        "timestamp": ts_now,
+                                        "kind": "tool",
+                                        "name": name,
+                                        "summary": summary,
+                                        "status": norm_status
+                                    }),
+                                    0,
+                                )
+                            };
                             let payload = json!({
                                 "type": "tool_event",
                                 "runId": coord_run.run_id,
                                 "event": ev_obj
                             });
-                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
-                                s.seq += 1;
-                                if s.tool_events.len() >= 300 {
-                                    s.tool_events.remove(0);
-                                }
-                                s.tool_events.push(ev_obj);
-                                s.seq
-                            } else {
-                                0
-                            };
                             let _ = coord_run.tx.send(BroadcastFrame {
                                 seq,
                                 event: "tool_event".into(),
@@ -3657,12 +4039,33 @@ async fn handle_chat_stream(
                         }
                         Some(WebStreamEvent::Done { session_id, final_text }) => {
                             let dur = coord_run.started_instant.elapsed().as_millis() as u64;
+                            // B1: pastikan TIDAK ada satu pun entri `tool_events` yang tersisa berstatus `running` saat giliran tuntas.
+                            let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
                             let (tool_events_acc, improvements_acc, files_acc) =
-                                if let Ok(s) = coord_run.snap.lock() {
+                                if let Ok(mut s) = coord_run.snap.lock() {
+                                    for ev in s.tool_events.iter_mut() {
+                                        if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                                            ev["status"] = json!("ok");
+                                            s.seq += 1;
+                                            closed_frames.push(BroadcastFrame {
+                                                seq: s.seq,
+                                                event: "tool_event".into(),
+                                                payload: json!({
+                                                    "type": "tool_event",
+                                                    "runId": coord_run.run_id,
+                                                    "event": ev.clone()
+                                                }),
+                                                terminal: false,
+                                            });
+                                        }
+                                    }
                                     (s.tool_events.clone(), s.improvements.clone(), s.files.clone())
                                 } else {
                                     (Vec::new(), Vec::new(), Vec::new())
                                 };
+                            for cf in closed_frames {
+                                let _ = coord_run.tx.send(cf);
+                            }
                             let asst_msg = json!({
                                 "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
                                 "role": "assistant",
@@ -3719,16 +4122,49 @@ async fn handle_chat_stream(
                             break;
                         }
                         Some(WebStreamEvent::Error { message }) => {
-                            let payload = json!({
+                            let (human_msg, raw_detail) = format_human_provider_error(&message);
+                            let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
+                            let sid_opt = if let Ok(mut s) = coord_run.snap.lock() {
+                                for ev in s.tool_events.iter_mut() {
+                                    if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                                        ev["status"] = json!("error");
+                                        s.seq += 1;
+                                        closed_frames.push(BroadcastFrame {
+                                            seq: s.seq,
+                                            event: "tool_event".into(),
+                                            payload: json!({
+                                                "type": "tool_event",
+                                                "runId": coord_run.run_id,
+                                                "event": ev.clone()
+                                            }),
+                                            terminal: false,
+                                        });
+                                    }
+                                }
+                                s.session_id.clone()
+                            } else {
+                                None
+                            };
+                            for cf in closed_frames {
+                                let _ = coord_run.tx.send(cf);
+                            }
+                            let mut payload = json!({
                                 "type": "error",
                                 "runId": coord_run.run_id,
-                                "message": message
+                                "message": human_msg
                             });
+                            if let Some(raw) = raw_detail {
+                                payload["rawDetail"] = json!(raw);
+                            }
+                            if let Some(sid) = sid_opt {
+                                payload["sessionId"] = json!(sid);
+                                payload["dbSessionId"] = json!(sid);
+                            }
                             let frame = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;
                                 s.finished = true;
                                 s.approvals.clear();
-                s.asks.clear();
+                                s.asks.clear();
                                 let f = BroadcastFrame {
                                     seq: s.seq,
                                     event: "error".into(),
@@ -4476,11 +4912,91 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                     h.abort();
                 }
             }
-            let payload = json!({
+            let dur = ar.started_instant.elapsed().as_millis() as u64;
+            let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
+            let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
+                if let Ok(mut s) = ar.snap.lock() {
+                    for ev in s.tool_events.iter_mut() {
+                        if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                            ev["status"] = json!("error");
+                            ev["summary"] = json!("Dibatalkan oleh pengguna");
+                            s.seq += 1;
+                            closed_frames.push(BroadcastFrame {
+                                seq: s.seq,
+                                event: "tool_event".into(),
+                                payload: json!({
+                                    "type": "tool_event",
+                                    "runId": ar.run_id,
+                                    "event": ev.clone()
+                                }),
+                                terminal: false,
+                            });
+                        }
+                    }
+                    (
+                        s.session_id.clone(),
+                        s.text.clone(),
+                        s.reasoning.clone(),
+                        s.tool_events.clone(),
+                        s.files.clone(),
+                        s.improvements.clone(),
+                    )
+                } else {
+                    (None, String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+            for cf in closed_frames {
+                let _ = ar.tx.send(cf);
+            }
+
+            // B2: simpan keluaran parsial assistant yang sudah teralirkan ke SQLite dengan penanda
+            // pembatalan yang menempel di akhir (BUKAN mengganti/menghapus pekerjaan parsial!).
+            let assistant_msg: Option<Value> = if !partial_text.trim().is_empty() {
+                let persisted_text = format!(
+                    "{}\n\n> *[Dibatalkan oleh pengguna]*",
+                    partial_text.trim_end()
+                );
+                if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
+                    let _ = state
+                        .store
+                        .save_message(sid, &Message::text(Role::Assistant, &persisted_text));
+                }
+                let mut msg = json!({
+                    "id": format!("asst-cancel-{}", uuid::Uuid::new_v4().simple()),
+                    "role": "assistant",
+                    "content": persisted_text,
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "model": ar.model,
+                    "provider": ar.provider,
+                    "planMode": ar.plan_mode,
+                    "status": "cancelled",
+                    "cancelled": true,
+                    "durationMs": dur,
+                    "toolEvents": closed_tools,
+                    "improvements": improvements_acc,
+                    "files": files_acc
+                });
+                if !reasoning.trim().is_empty() {
+                    msg["reasoning"] = json!(reasoning);
+                }
+                Some(msg)
+            } else {
+                None
+            };
+
+            let mut payload = json!({
                 "type": "error",
                 "runId": ar.run_id,
+                "cancelled": true,
+                "durationMs": dur,
                 "message": "Dibatalkan oleh pengguna."
             });
+            if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
+                payload["sessionId"] = json!(sid);
+                payload["dbSessionId"] = json!(sid);
+            }
+            if let Some(am) = &assistant_msg {
+                payload["assistantMessage"] = am.clone();
+            }
             let frame = if let Ok(mut s) = ar.snap.lock() {
                 s.seq += 1;
                 s.finished = true;
@@ -4503,7 +5019,20 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                 }
             };
             let _ = ar.tx.send(frame);
-            HttpResponse::ok_json(&json!({"ok": true, "cancelled": true}))
+
+            let mut resp_json = json!({
+                "ok": true,
+                "cancelled": true,
+                "durationMs": dur
+            });
+            if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
+                resp_json["sessionId"] = json!(sid);
+                resp_json["dbSessionId"] = json!(sid);
+            }
+            if let Some(am) = assistant_msg {
+                resp_json["assistantMessage"] = am;
+            }
+            HttpResponse::ok_json(&resp_json)
         }
         None => HttpResponse::json_status(
             404,

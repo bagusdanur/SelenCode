@@ -45,9 +45,15 @@ pub enum Commands {
         /// Port server Web UI (opsional; default 4320 dengan fallback otomatis ke 4321..4330 bila bentrok)
         #[arg(long)]
         port: Option<u16>,
-        /// Token akses non-localhost (opsional; default membaca env SELEN_WEBUI_TOKEN)
+        /// Token akses non-localhost (opsional; default membaca env SELEN_WEBUI_TOKEN / SELEN_WEBUI_TOKEN_FILE)
         #[arg(long)]
         token: Option<String>,
+        /// Berkas token akses non-localhost (dibaca saat start atau ditulis saat --rotate-token; izin 0600)
+        #[arg(long = "token-file")]
+        token_file: Option<String>,
+        /// Rotasikan token web baru (256-bit acak), cabut seluruh sesi aktif di SQLite, lalu keluar
+        #[arg(long = "rotate-token")]
+        rotate_token: bool,
         /// Direktori aset statis UI kustom (opsional; default memakai Web UI + PWA bawaan di dalam binary)
         #[arg(long = "ui-dir")]
         ui_dir: Option<String>,

@@ -6,11 +6,54 @@
 //!   `Authorization: Bearer <token>` dengan perbandingan constant-time.
 //! - Tidak ada mode tanpa login untuk akses non-localhost: jika token belum diset, balas `403`.
 
+use crate::store::Store;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 pub const AUTH_COOKIE_NAME: &str = "selen_auth";
+/// Masa hidup sesi Web UI server-side: 7 hari (audit S3: pangkas dari 30 hari).
+pub const AUTH_SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Bangkitkan token/ID sesi acak 256-bit (64 karakter hex) memakai OS CSPRNG (`Uuid::new_v4`).
+pub fn generate_random_token_hex() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Hash SHA-256 generasi token master untuk mengikat seluruh sesi ke token aktif;
+/// saat token master dirotasi, semua sesi lama otomatis ditolak.
+pub fn token_generation_hash(master_token: &str) -> String {
+    crate::update::sha256_hex(master_token.trim().as_bytes())
+}
+
+/// Hash SHA-256 nilai cookie sesi sebelum disimpan/dicocokkan di tabel `web_auth_sessions`.
+pub fn session_cookie_hash(cookie_val: &str) -> String {
+    crate::update::sha256_hex(cookie_val.trim().as_bytes())
+}
+
+/// Tentukan apakah request datang lewat HTTPS atau koneksi non-localhost (proxy/tunnel publik),
+/// untuk mengaktifkan flag `Secure` pada cookie & header `Strict-Transport-Security`.
+pub fn is_https_or_remote(peer_ip: IpAddr, headers: &HashMap<String, String>) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .map(|v| v.split(',').next().unwrap_or(v).trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if headers
+        .get("cf-visitor")
+        .map(|v| v.to_ascii_lowercase().contains("\"https\""))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    !is_direct_localhost(peer_ip, headers)
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -156,7 +199,43 @@ pub fn extract_bearer(headers: &HashMap<String, String>) -> Option<String> {
     }
 }
 
-/// Cek apakah request membawa cookie atau Bearer token yang cocok dengan `expected_token`.
+/// Cek apakah request membawa cookie sesi server-side yang sah (Audit S1) atau Bearer token master.
+/// Cookie sesi WAJIB terdaftar, tidak dicabut (`revoked = 0`), belum kedaluwarsa, dan cocok dengan
+/// generasi token master aktif; cookie yang sama persis dengan token master tidak lagi diterima.
+pub fn has_valid_session_with_store(
+    headers: &HashMap<String, String>,
+    expected_token: Option<&str>,
+    store: &Store,
+) -> bool {
+    let Some(expected) = expected_token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if let Some(bearer) = extract_bearer(headers) {
+        if constant_time_eq(&bearer, expected) {
+            return true;
+        }
+    }
+    if let Some(cookie) = extract_cookie(headers, AUTH_COOKIE_NAME) {
+        // Tolak jika cookie mentah sama persis dengan token master (Audit S1).
+        if constant_time_eq(&cookie, expected) {
+            return false;
+        }
+        let c_hash = session_cookie_hash(&cookie);
+        let t_gen = token_generation_hash(expected);
+        if store.validate_web_auth_session(&c_hash, &t_gen).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cek apakah request membawa header autentikasi (Bearer atau Cookie) apapun,
+/// untuk menegakkan rate-limit terhadap percobaan brute-force Bearer/Cookie (Audit S2).
+pub fn has_presented_credentials(headers: &HashMap<String, String>) -> bool {
+    extract_bearer(headers).is_some() || extract_cookie(headers, AUTH_COOKIE_NAME).is_some()
+}
+
+/// Cek apakah request membawa cookie atau Bearer token yang cocok dengan `expected_token` (helper murni tanpa Store).
 pub fn has_valid_session(headers: &HashMap<String, String>, expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token.map(str::trim).filter(|t| !t.is_empty()) else {
         return false;
@@ -186,11 +265,46 @@ pub fn is_public_path(path: &str) -> bool {
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/auth/status"
+            | "/api/auth/me"
     ) || path.starts_with("/icons/")
         || path.starts_with("/_app/")
 }
 
-/// Evaluasi kebijakan autentikasi untuk satu request HTTP.
+/// Evaluasi kebijakan autentikasi memakai sesi server-side di `Store` (Audit S1).
+pub fn evaluate_auth_with_store(
+    path: &str,
+    peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
+    expected_token: Option<&str>,
+    store: &Store,
+) -> AuthDecision {
+    let configured = expected_token.map(str::trim).is_some_and(|t| !t.is_empty());
+    let local = is_direct_localhost(peer_ip, headers);
+    let session_ok = has_valid_session_with_store(headers, expected_token, store);
+
+    if is_public_path(path) {
+        if !local && !configured && matches!(path, "/login" | "/api/auth/login") {
+            return AuthDecision::DenyUnconfigured403;
+        }
+        return AuthDecision::AllowPublicAsset;
+    }
+    if local {
+        return AuthDecision::AllowLocalhost;
+    }
+    if !configured {
+        return AuthDecision::DenyUnconfigured403;
+    }
+    if session_ok {
+        return AuthDecision::AllowAuthenticated;
+    }
+    if path.starts_with("/api/") {
+        AuthDecision::UnauthorizedApi401
+    } else {
+        AuthDecision::RedirectLogin303
+    }
+}
+
+/// Evaluasi kebijakan autentikasi untuk satu request HTTP (helper murni tanpa Store).
 pub fn evaluate_auth(
     path: &str,
     peer_ip: IpAddr,
@@ -228,6 +342,25 @@ pub fn evaluate_auth(
     }
 }
 
+pub fn build_auth_status_with_store(
+    peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
+    expected_token: Option<&str>,
+    store: &Store,
+) -> AuthStatusInfo {
+    let configured = expected_token.map(str::trim).is_some_and(|t| !t.is_empty());
+    let is_localhost = is_direct_localhost(peer_ip, headers);
+    let session_active = has_valid_session_with_store(headers, expected_token, store);
+    let authenticated = is_localhost || session_active;
+    AuthStatusInfo {
+        configured,
+        is_localhost,
+        authenticated,
+        session_active,
+        requires_auth: !is_localhost,
+    }
+}
+
 pub fn build_auth_status(
     peer_ip: IpAddr,
     headers: &HashMap<String, String>,
@@ -246,11 +379,20 @@ pub fn build_auth_status(
     }
 }
 
-/// Header `Set-Cookie` aman untuk login.
-pub fn build_login_cookie(token: &str, secure: bool) -> String {
+/// Header `Set-Cookie` aman untuk login (ID sesi acak, HttpOnly, SameSite=Lax, 7 hari, Secure).
+pub fn build_login_cookie(session_id: &str, secure: bool) -> String {
     let mut c = format!(
-        "{AUTH_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+        "{AUTH_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={AUTH_SESSION_TTL_SECS}"
     );
+    if secure {
+        c.push_str("; Secure");
+    }
+    c
+}
+
+/// Header `Set-Cookie` untuk menghapus sesi login dengan flag `Secure` opsional.
+pub fn build_logout_cookie_for(secure: bool) -> String {
+    let mut c = format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
     if secure {
         c.push_str("; Secure");
     }
@@ -259,5 +401,5 @@ pub fn build_login_cookie(token: &str, secure: bool) -> String {
 
 /// Header `Set-Cookie` untuk menghapus sesi login.
 pub fn build_logout_cookie() -> String {
-    format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    build_logout_cookie_for(false)
 }

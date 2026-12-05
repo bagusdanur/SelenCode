@@ -319,10 +319,13 @@ impl WebChatExecutor for NativeWebExecutor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_web_server_cli(
     host: String,
     port: Option<u16>,
     token: Option<String>,
+    token_file: Option<String>,
+    rotate_token: bool,
     ui_dir: Option<String>,
     workspace: Option<String>,
     no_open: bool,
@@ -331,13 +334,57 @@ pub(crate) async fn run_web_server_cli(
     let (cfg, _) = config::load_or_empty()?;
     let config_path = config::global_config_path();
     let store = Arc::new(Store::open()?);
+    let resolved_token_file = token_file
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SELEN_WEBUI_TOKEN_FILE")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+        });
+
+    if rotate_token {
+        let new_tok = selencode::web::auth::generate_random_token_hex();
+        let revoked = store.revoke_all_web_auth_sessions().unwrap_or(0);
+        if let Some(tf) = resolved_token_file.as_deref() {
+            let p = PathBuf::from(tf);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&p, format!("{new_tok}\n"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+            println!(
+                "Token web baru (256-bit) telah ditulis ke {} (izin 0600). {} sesi lama dicabut. Restart service selen web untuk mengaktifkan.",
+                p.display(),
+                revoked
+            );
+        } else {
+            println!("{new_tok}");
+            eprintln!(
+                "({revoked} sesi web lama dicabut. Simpan token di atas ke SELEN_WEBUI_TOKEN atau --token-file lalu restart selen web.)"
+            );
+        }
+        return Ok(());
+    }
+
     let default_ws = match workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(w) => PathBuf::from(w),
         None => std::env::current_dir()?,
     };
     let effective_token = token
         .filter(|t| !t.trim().is_empty())
-        .or_else(|| std::env::var("SELEN_WEBUI_TOKEN").ok().filter(|t| !t.trim().is_empty()));
+        .or_else(|| std::env::var("SELEN_WEBUI_TOKEN").ok().filter(|t| !t.trim().is_empty()))
+        .or_else(|| {
+            resolved_token_file.as_deref().and_then(|tf| {
+                std::fs::read_to_string(tf)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        });
     let host_trimmed = host.trim();
     let host_norm = if host_trimmed.eq_ignore_ascii_case("localhost") || host_trimmed.is_empty() {
         "127.0.0.1"

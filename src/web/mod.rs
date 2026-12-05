@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod http;
 pub mod launcher;
+pub mod login_page;
 pub mod server;
 pub mod ui_assets;
 pub mod uploads;

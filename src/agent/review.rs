@@ -631,6 +631,7 @@ pub fn is_last_turn_incomplete(messages: &[Message]) -> bool {
     text.contains(crate::agent::OUTPUT_TRUNCATION_HEADER)
         || text.contains("[Respons model kosong]")
         || text.contains("[Giliran dihentikan karena permintaan batal]")
+        || text.contains("[Dibatalkan oleh pengguna]")
 }
 
 /// Cek semua prasyarat pemicu Selena improvement sebelum memanggil provider.

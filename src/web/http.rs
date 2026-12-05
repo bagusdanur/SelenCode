@@ -8,9 +8,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 24 * 1024 * 1024;
+/// Batas body untuk rute JSON biasa (Audit S6: 2 MiB dengan balasan 413 rapi).
+pub const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Batas body khusus rute `/api/uploads` (mendukung berkas ter-decode hingga 15 MiB + overhead base64).
+pub const MAX_UPLOAD_BODY_BYTES: usize = 24 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// CSP default yang ketat: menolak framing clickjacking (`frame-ancestors 'none'`) & objek eksternal (Audit S4).
+pub const DEFAULT_CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+#[derive(Debug)]
+pub enum HttpReadError {
+    PayloadTooLarge { limit: usize },
+    Other(anyhow::Error),
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -110,12 +122,29 @@ impl HttpResponse {
         self
     }
 
+    pub fn with_hsts(mut self, enabled: bool) -> Self {
+        if enabled {
+            let has_hsts = self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security"));
+            if !has_hsts {
+                self.headers.push((
+                    "Strict-Transport-Security".into(),
+                    "max-age=31536000; includeSubDomains".into(),
+                ));
+            }
+        }
+        self
+    }
+
     pub async fn write_to(self, stream: &mut TcpStream) -> Result<()> {
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: {}\r\n",
             self.status,
             self.reason,
-            self.body.len()
+            self.body.len(),
+            DEFAULT_CSP_HEADER,
         );
         for (k, v) in &self.headers {
             head.push_str(&format!("{k}: {v}\r\n"));
@@ -142,6 +171,9 @@ impl<'a> SseWriter<'a> {
             "Content-Type: text/event-stream; charset=utf-8\r\n",
             "Cache-Control: no-cache, no-transform\r\n",
             "Connection: close\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            "X-Frame-Options: DENY\r\n",
+            "Referrer-Policy: no-referrer\r\n",
             "X-Accel-Buffering: no\r\n",
             "Transfer-Encoding: chunked\r\n",
             "\r\n"
@@ -234,11 +266,12 @@ pub fn parse_query(qs: &str) -> HashMap<String, String> {
 }
 
 /// Baca 1 request HTTP/1.1 lengkap dari `TcpStream` dengan batas waktu header & body
-/// (mencegah slowloris / soket gantung dan menolak body terpotong saat EOF).
-pub async fn read_http_request(
+/// serta pembedaan batas body 2 MiB (JSON biasa) vs 24 MiB (`/api/uploads`) yang mengembalikan
+/// `HttpReadError::PayloadTooLarge` agar server dapat membalas HTTP 413 rapi (Audit S6).
+pub async fn read_http_request_checked(
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
-) -> Result<Option<HttpRequest>> {
+) -> std::result::Result<Option<HttpRequest>, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
@@ -260,20 +293,25 @@ pub async fn read_http_request(
         }
     })
     .await
-    .map_err(|_| anyhow!("timeout membaca header HTTP"))??;
+    .map_err(|_| HttpReadError::Other(anyhow!("timeout membaca header HTTP")))?
+    .map_err(HttpReadError::Other)?;
     let Some(header_end) = header_end else {
         return Ok(None);
     };
 
     let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
     let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().ok_or_else(|| anyhow!("request line kosong"))?;
+    let req_line = lines
+        .next()
+        .ok_or_else(|| HttpReadError::Other(anyhow!("request line kosong")))?;
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| anyhow!("method kosong"))?
+        .ok_or_else(|| HttpReadError::Other(anyhow!("method kosong")))?
         .to_ascii_uppercase();
-    let target = parts.next().ok_or_else(|| anyhow!("target kosong"))?;
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpReadError::Other(anyhow!("target kosong")))?;
 
     let (raw_path, query) = match target.split_once('?') {
         Some((p, q)) => (p, parse_query(q)),
@@ -288,12 +326,17 @@ pub async fn read_http_request(
         }
     }
 
+    let body_limit = if path == "/api/uploads" {
+        MAX_UPLOAD_BODY_BYTES
+    } else {
+        MAX_JSON_BODY_BYTES
+    };
     let content_len: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
-        return Err(anyhow!("HTTP body melebihi batas 24 MB"));
+    if content_len > body_limit {
+        return Err(HttpReadError::PayloadTooLarge { limit: body_limit });
     }
 
     let mut body = buf[header_end..].to_vec();
@@ -310,7 +353,8 @@ pub async fn read_http_request(
             Ok::<(), anyhow::Error>(())
         })
         .await
-        .map_err(|_| anyhow!("timeout membaca HTTP body"))??;
+        .map_err(|_| HttpReadError::Other(anyhow!("timeout membaca HTTP body")))?
+        .map_err(HttpReadError::Other)?;
     }
     body.truncate(content_len);
 
@@ -322,4 +366,17 @@ pub async fn read_http_request(
         body,
         peer_addr,
     }))
+}
+
+pub async fn read_http_request(
+    stream: &mut TcpStream,
+    peer_addr: SocketAddr,
+) -> Result<Option<HttpRequest>> {
+    match read_http_request_checked(stream, peer_addr).await {
+        Ok(v) => Ok(v),
+        Err(HttpReadError::PayloadTooLarge { limit }) => {
+            Err(anyhow!("HTTP body melebihi batas {} byte", limit))
+        }
+        Err(HttpReadError::Other(e)) => Err(e),
+    }
 }
