@@ -1209,7 +1209,11 @@ fn is_single_verification_shell_cmd(part: &str) -> bool {
             && !lower.contains("unittest")
             && !lower.contains("pytest")
             && !lower.contains("test")
-            && !lower.contains("exit(");
+            && !lower.contains("exit(")
+            && !lower.contains("open(")
+            && !lower.contains("readfile")
+            && !lower.contains("parser")
+            && !lower.contains("validate");
         if is_pure_import_probe {
             return false;
         }
@@ -1219,7 +1223,8 @@ fn is_single_verification_shell_cmd(part: &str) -> bool {
             || lower.contains(".cjs")
             || lower.contains(".ts")
             || lower.contains(" -c ")
-            || lower.contains(" -e ");
+            || lower.contains(" -e ")
+            || lower.contains("<<");
         if runs_script_or_eval {
             return true;
         }
@@ -1640,10 +1645,299 @@ fn cap_raw_verify_output(output: &str, max_chars: usize) -> String {
     format!("{head}\n… [dipotong tengah agar fokus ke error akhir] …\n{tail}")
 }
 
-/// Pelacak verifikasi deterministik dalam satu giliran eksekusi agent (v0.5.24 + v0.5.33).
-/// Melacak berkas diubah, berkas tes, perintah verifikasi mapan, exit code tercatat, waktu, &
-/// status lulus/gagal/belum-terverifikasi untuk mencetak baris status penutup faktual — TANPA
-/// pernah memicu putaran refleksi model tambahan dan TANPA pernah mengutip teks harness sebagai error.
+/// Kelas kegagalan verifikasi (v0.5.70): membedakan kegagalan peluncuran/parse di shell
+/// (bukan bukti tentang hasil kerja) dari kegagalan eksekusi alat pemeriksa sungguhan.
+/// Terinspirasi pemisahan *shell/infrastructure failure* vs *test/assertion failure* pada harness
+/// SWE-agent (Hermes tidak memiliki cap verifikasi deterministik serupa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyFailureClass {
+    /// Perintah mati saat peluncuran/parse di shell (quoting/syntax error shell, EOF backquote,
+    /// exit 126/127 `command not found`, atau helper inline `-c`/`-e` gagal parse sebelum jalan).
+    LaunchOrShellError,
+    /// Alat pemeriksa benar-benar berjalan terhadap berkas kerja dan menyatakan gagal.
+    ExecutionFailure,
+}
+
+impl VerifyFailureClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LaunchOrShellError => "gagal-jalan-di-shell",
+            Self::ExecutionFailure => "dijalankan-dan-gagal",
+        }
+    }
+}
+
+/// Aspek verifikasi yang dinilai secara terpisah agar kelulusan belakangan pada aspek yang sama
+/// (termasuk lewat cara alternatif) menyalip kegagalan sebelumnya (v0.5.70).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerifyAspect {
+    BuildCheck,
+    TestSuite,
+    Lint,
+    StaticCheck,
+    RuntimeWeb,
+    CustomScript,
+    InlineProbe,
+}
+
+#[derive(Debug, Clone)]
+pub struct AspectVerifyRecord {
+    pub aspect: VerifyAspect,
+    pub cmd: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub local_http_failed: bool,
+    pub key_line: String,
+    pub raw_output: Option<String>,
+    pub step: Option<usize>,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchFailureRecord {
+    pub cmd: String,
+    pub exit_code: i32,
+    pub key_line: String,
+    pub aspect: VerifyAspect,
+    pub step: Option<usize>,
+    pub recorded_at: String,
+}
+
+fn compact_cmd_preview(cmd: &str, max_chars: usize) -> String {
+    let single: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cnt = single.chars().count();
+    if cnt <= max_chars {
+        single
+    } else {
+        let mut s: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn is_inline_helper_shell_cmd(cmd: &str) -> bool {
+    let toks = normalize_verify_cmd_tokens(cmd);
+    let has_eval_flag = toks.iter().any(|t| t == "-c" || t == "-e");
+    let is_node_syntax_check = toks
+        .windows(2)
+        .any(|w| w[0] == "node" && w[1] == "--check");
+    has_eval_flag && !is_node_syntax_check
+}
+
+fn line_has_shell_prefix(low_line: &str) -> bool {
+    let t = low_line.trim_start();
+    t.starts_with("sh:")
+        || t.starts_with("/bin/sh:")
+        || t.starts_with("bash:")
+        || t.starts_with("-bash:")
+        || t.starts_with("/bin/bash:")
+        || t.starts_with("dash:")
+        || t.starts_with("zsh:")
+        || t.starts_with("ash:")
+        || t.starts_with("env:")
+}
+
+/// Klasifikasikan kegagalan perintah verifikasi (v0.5.70):
+/// - `LaunchOrShellError` bila shell gagal memparse/meluncurkan perintah sebelum pemeriksa jalan
+///   (exit 126/127, quoting/backquote/EOF shell syntax error, command not found, atau helper inline
+///   `-c`/`-e` gagal parse `<string>`/`[eval]`).
+/// - `ExecutionFailure` untuk seluruh kegagalan nyata di mana alat pemeriksa berjalan terhadap hasil kerja.
+pub fn classify_verify_failure(
+    cmd: &str,
+    exit_code: i32,
+    clean_output: &str,
+    is_local_http_failed: bool,
+) -> VerifyFailureClass {
+    if is_local_http_failed {
+        return VerifyFailureClass::ExecutionFailure;
+    }
+    if exit_code == 127 || exit_code == 126 {
+        return VerifyFailureClass::LaunchOrShellError;
+    }
+    let low = clean_output.to_ascii_lowercase();
+    let shell_parse_markers = [
+        "eof in backquote substitution",
+        "unexpected eof while looking for matching",
+        "syntax error: unexpected end of file",
+        "syntax error near unexpected token",
+        "syntax error: unterminated quoted string",
+        "syntax error: bad substitution",
+        "syntax error: redirection unexpected",
+        "syntax error: word unexpected",
+        "unterminated quoted string",
+        "unmatched \"",
+        "unmatched '",
+        "unmatched `",
+        "command not found",
+        "is not recognized as an internal or external command",
+        "not recognized as the name of a cmdlet",
+        "cannot execute binary file",
+        "exec format error",
+        "the string is missing the terminator",
+    ];
+    if shell_parse_markers.iter().any(|m| low.contains(m)) {
+        return VerifyFailureClass::LaunchOrShellError;
+    }
+    if low.contains("parsererror")
+        && (low.contains("missing closing") || low.contains("unexpected token"))
+    {
+        return VerifyFailureClass::LaunchOrShellError;
+    }
+    for line in low.lines() {
+        let t = line.trim();
+        if line_has_shell_prefix(t)
+            && (t.contains("bad substitution")
+                || t.contains("syntax error")
+                || t.contains("unexpected token")
+                || t.ends_with(": not found")
+                || t.ends_with(": no such file or directory")
+                || t.ends_with(": permission denied"))
+        {
+            return VerifyFailureClass::LaunchOrShellError;
+        }
+    }
+    // Helper inline (`python -c "..."` / `node -e "..."`) yang gagal parse skrip inline-nya sendiri
+    // (mis. akibat kutip shell yang rusak) bukan bukti cacat pada berkas hasil kerja.
+    if is_inline_helper_shell_cmd(cmd) {
+        let py_inline_syntax = low.contains("file \"<string>\"")
+            && (low.contains("syntaxerror:")
+                || low.contains("indentationerror:")
+                || low.contains("taberror:"));
+        let node_inline_syntax = low.contains("[eval]:") && low.contains("syntaxerror:");
+        if py_inline_syntax || node_inline_syntax {
+            return VerifyFailureClass::LaunchOrShellError;
+        }
+    }
+    VerifyFailureClass::ExecutionFailure
+}
+
+fn single_part_verify_aspect(part: &str) -> Option<VerifyAspect> {
+    let trimmed = part.trim();
+    if trimmed.is_empty() || is_setup_or_scaffold_shell_cmd(trimmed) {
+        return None;
+    }
+    if is_local_http_verification_cmd(trimmed) {
+        return Some(VerifyAspect::RuntimeWeb);
+    }
+    let toks: Vec<String> = normalize_verify_cmd_tokens(trimmed)
+        .into_iter()
+        .skip_while(|t| t.contains('=') && !t.starts_with('-'))
+        .collect();
+    if toks.is_empty() {
+        return None;
+    }
+    if let Some(fam) = verify_runner_family(&toks) {
+        return Some(match fam {
+            "pytest" | "bin/test" | "unittest" | "go_test" | "npm_test" | "node_test"
+            | "verify_project" => VerifyAspect::TestSuite,
+            "cargo" => {
+                let sub = toks.get(1).map(String::as_str).unwrap_or("");
+                match sub {
+                    "test" => VerifyAspect::TestSuite,
+                    "clippy" => VerifyAspect::Lint,
+                    _ => VerifyAspect::BuildCheck,
+                }
+            }
+            "npm_build" | "npm_check" => VerifyAspect::BuildCheck,
+            "npm_lint" => VerifyAspect::Lint,
+            "local_http" => VerifyAspect::RuntimeWeb,
+            _ => VerifyAspect::CustomScript,
+        });
+    }
+    let head = toks[0].as_str();
+    let sub = toks.get(1).map(String::as_str).unwrap_or("");
+    let lower = trimmed.to_ascii_lowercase();
+    if head == "playwright" || (head == "npx" && sub == "playwright") {
+        return Some(VerifyAspect::RuntimeWeb);
+    }
+    if matches!(head, "eslint" | "biome" | "flake8" | "mypy" | "pylint")
+        || (head == "npx" && matches!(sub, "eslint" | "biome"))
+        || (head == "ruff" && sub == "check")
+    {
+        return Some(VerifyAspect::Lint);
+    }
+    if matches!(head, "tsc" | "svelte-check")
+        || (head == "npx" && matches!(sub, "tsc" | "svelte-check"))
+        || (head == "go" && matches!(sub, "build" | "vet"))
+    {
+        return Some(VerifyAspect::BuildCheck);
+    }
+    if matches!(head, "tox" | "nox" | "rspec" | "phpunit")
+        || (head == "make" && matches!(sub, "test" | "check"))
+        || (head == "mvn" && sub == "test")
+        || (head == "gradle" && sub == "test")
+        || (head == "dotnet" && sub == "test")
+        || (head == "python"
+            && (lower.contains("runtests.py") || lower.contains("manage.py test")))
+    {
+        return Some(VerifyAspect::TestSuite);
+    }
+    if head == "node" && sub == "--check" {
+        return Some(VerifyAspect::StaticCheck);
+    }
+    if matches!(head, "python" | "node") {
+        if toks.iter().any(|t| t == "-c" || t == "-e") {
+            return Some(VerifyAspect::InlineProbe);
+        }
+        if lower.contains("<<") {
+            return Some(VerifyAspect::StaticCheck);
+        }
+        if lower.contains(".py")
+            || lower.contains(".js")
+            || lower.contains(".mjs")
+            || lower.contains(".cjs")
+            || lower.contains(".ts")
+        {
+            return Some(VerifyAspect::CustomScript);
+        }
+    }
+    None
+}
+
+fn aspect_priority(a: VerifyAspect) -> u8 {
+    match a {
+        VerifyAspect::TestSuite => 6,
+        VerifyAspect::BuildCheck => 5,
+        VerifyAspect::Lint => 4,
+        VerifyAspect::RuntimeWeb => 3,
+        VerifyAspect::CustomScript => 2,
+        VerifyAspect::StaticCheck => 1,
+        VerifyAspect::InlineProbe => 0,
+    }
+}
+
+/// Tentukan aspek verifikasi utama dari suatu perintah shell (v0.5.70).
+pub fn verify_aspect_for_cmd(cmd: &str) -> VerifyAspect {
+    if cmd.trim() == "verify_project" {
+        return VerifyAspect::TestSuite;
+    }
+    split_compound_shell_commands(cmd)
+        .into_iter()
+        .filter_map(single_part_verify_aspect)
+        .max_by_key(|a| aspect_priority(*a))
+        .unwrap_or(VerifyAspect::CustomScript)
+}
+
+fn verify_aspects_for_compound_cmd(cmd: &str) -> Vec<VerifyAspect> {
+    let mut out = Vec::new();
+    for part in split_compound_shell_commands(cmd) {
+        if let Some(a) = single_part_verify_aspect(part) {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(verify_aspect_for_cmd(cmd));
+    }
+    out
+}
+
+/// Pelacak verifikasi deterministik dalam satu giliran eksekusi agent (v0.5.24 + v0.5.33 + v0.5.70).
+/// Melacak berkas diubah, berkas tes, status akhir per aspek verifikasi, kelas kegagalan
+/// (`gagal-jalan-di-shell` vs `dijalankan-dan-gagal`), exit code tercatat, & waktu untuk mencetak
+/// baris status penutup faktual — TANPA memicu putaran refleksi model tambahan dan TANPA pernah
+/// mengutip teks harness sebagai error.
 #[derive(Debug, Default)]
 pub struct VerificationTracker {
     pub edited_files: Vec<String>,
@@ -1654,7 +1948,7 @@ pub struct VerificationTracker {
     pub edited_code_file: bool,
     pub verified_after_last_edit: bool,
     pub last_verify_passed: Option<bool>,
-    /// True bila minimal satu perintah verifikasi nyata dengan exit code tercatat pernah dijalankan pada giliran ini.
+    /// True bila minimal satu perintah verifikasi nyata (kelas eksekusi) dengan exit code tercatat pernah dijalankan.
     pub has_verification_run: bool,
     /// Perintah verifikasi mapan untuk giliran ini (`run_shell` / `verify_project`).
     pub last_verify_cmd: Option<String>,
@@ -1678,6 +1972,13 @@ pub struct VerificationTracker {
     pub has_passed_green_verify: bool,
     /// Jumlah berkas berbeda yang disentuh sejak verifikasi hijau terakhir.
     pub edits_since_last_green_verify: usize,
+    /// Status akhir per aspek verifikasi (kelulusan belakangan pada aspek sama menyalip kegagalan sebelumnya, v0.5.70).
+    pub aspect_states: Vec<AspectVerifyRecord>,
+    /// Kegagalan peluncuran/parse di shell (`gagal-jalan-di-shell`) yang dicatat untuk transparansi
+    /// tanpa pernah sendirian menetapkan vonis GAGAL (v0.5.70).
+    pub launch_failures: Vec<LaunchFailureRecord>,
+    /// Kelas kegagalan dari status agregat terakhir (bila ada).
+    pub last_verify_failure_class: Option<VerifyFailureClass>,
 }
 
 impl VerificationTracker {
@@ -1686,6 +1987,59 @@ impl VerificationTracker {
             checkpoint_id,
             ..Self::default()
         }
+    }
+
+    fn upsert_aspect_record(&mut self, rec: AspectVerifyRecord) {
+        if let Some(pos) = self.aspect_states.iter().position(|r| r.aspect == rec.aspect) {
+            self.aspect_states.remove(pos);
+        }
+        self.aspect_states.push(rec);
+    }
+
+    fn has_non_probe_aspect(&self) -> bool {
+        self.aspect_states
+            .iter()
+            .any(|r| r.aspect != VerifyAspect::InlineProbe)
+    }
+
+    /// Sinkronkan field ringkasan `last_verify_*` dari keadaan akhir per aspek (`aspect_states`, v0.5.70):
+    /// - GAGAL hanya bila ada minimal satu aspek dengan `ExecutionFailure` yang BELUM tersalip kelulusan.
+    /// - Bila seluruh aspek terekam LULUS (meski pernah ada `launch_failures`), vonis agregat LULUS.
+    /// - Bila belum ada aspek terekam sama sekali (termasuk bila hanya ada `launch_failures`),
+    ///   `has_verification_run = false` (BELUM TERVERIFIKASI, tidak pernah GAGAL).
+    fn sync_aggregate_verdict(&mut self) {
+        if let Some(failed) = self.aspect_states.iter().rev().find(|r| !r.passed).cloned() {
+            self.has_verification_run = true;
+            self.last_verify_passed = Some(false);
+            self.last_verify_failure_class = Some(VerifyFailureClass::ExecutionFailure);
+            self.last_verify_cmd = Some(failed.cmd);
+            self.last_verify_exit_code = Some(failed.exit_code);
+            self.last_verify_local_http_failed = failed.local_http_failed;
+            self.last_verify_key_line = Some(failed.key_line);
+            self.last_verify_output = failed.raw_output;
+            self.last_verify_step = failed.step;
+            self.last_verify_recorded_at = Some(failed.recorded_at);
+            return;
+        }
+        if let Some(passed) = self.aspect_states.iter().rev().find(|r| r.passed).cloned() {
+            self.has_verification_run = true;
+            self.last_verify_passed = Some(true);
+            self.last_verify_failure_class = None;
+            self.last_verify_cmd = Some(passed.cmd);
+            self.last_verify_exit_code = Some(passed.exit_code);
+            self.last_verify_local_http_failed = false;
+            self.last_verify_key_line = Some(passed.key_line);
+            self.last_verify_output = None;
+            self.last_verify_step = passed.step;
+            self.last_verify_recorded_at = Some(passed.recorded_at);
+            return;
+        }
+        self.has_verification_run = false;
+        self.last_verify_passed = None;
+        self.last_verify_failure_class = self
+            .launch_failures
+            .last()
+            .map(|_| VerifyFailureClass::LaunchOrShellError);
     }
 
     /// Perbarui state berdasarkan hasil eksekusi 1 tool (kompatibel API lama).
@@ -1792,29 +2146,34 @@ impl VerificationTracker {
                 } else {
                     self.last_verify_cmd = Some("verify_project".to_string());
                 }
-                self.has_verification_run = true;
-                self.verified_after_last_edit = true;
-                self.last_verify_step = (step_1based > 0).then_some(step_1based);
-                self.last_verify_recorded_at = Some(
-                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                );
                 let no_tests = output.contains("TIDAK ADA TEST") || output.contains("NO_TESTS");
                 let timed_out = output.contains("TIMEOUT");
                 let ok = !is_error && !no_tests && !timed_out && output.contains("LULUS");
-                self.last_verify_exit_code = Some(if ok { 0 } else { 1 });
-                self.last_verify_local_http_failed = false;
+                let now_ts =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let rec = AspectVerifyRecord {
+                    aspect: VerifyAspect::TestSuite,
+                    cmd: "verify_project".to_string(),
+                    passed: ok,
+                    exit_code: if ok { 0 } else { 1 },
+                    local_http_failed: false,
+                    key_line: extract_verify_key_line(output),
+                    raw_output: if ok {
+                        None
+                    } else {
+                        Some(cap_raw_verify_output(output, 4_000))
+                    },
+                    step: (step_1based > 0).then_some(step_1based),
+                    recorded_at: now_ts,
+                };
+                self.upsert_aspect_record(rec);
+                self.verified_after_last_edit = true;
                 self.project_config_edited_since_verify = false;
-                self.last_verify_key_line = Some(extract_verify_key_line(output));
-                self.last_verify_passed = Some(ok);
                 if ok {
                     self.has_passed_green_verify = true;
                     self.edits_since_last_green_verify = 0;
                 }
-                self.last_verify_output = if ok {
-                    None
-                } else {
-                    Some(cap_raw_verify_output(output, 4_000))
-                };
+                self.sync_aggregate_verdict();
             }
             "run_shell" => {
                 let cmd = args
@@ -1837,30 +2196,88 @@ impl VerificationTracker {
                             .map(|est| is_same_or_broader_verify_cmd(est, &cmd))
                             .unwrap_or(false)
                     {
-                        self.has_verification_run = true;
+                        let now_ts = chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        let aspect = verify_aspect_for_cmd(&cmd);
+                        if let Some(existing) =
+                            self.aspect_states.iter_mut().find(|r| r.aspect == aspect)
+                        {
+                            existing.passed = true;
+                            existing.exit_code = 0;
+                            existing.raw_output = None;
+                        } else {
+                            self.upsert_aspect_record(AspectVerifyRecord {
+                                aspect,
+                                cmd: cmd.clone(),
+                                passed: true,
+                                exit_code: 0,
+                                local_http_failed: false,
+                                key_line: self
+                                    .last_verify_key_line
+                                    .clone()
+                                    .unwrap_or_else(|| "LULUS (dedup)".to_string()),
+                                raw_output: None,
+                                step: (step_1based > 0).then_some(step_1based),
+                                recorded_at: now_ts,
+                            });
+                        }
                         self.verified_after_last_edit = true;
-                        self.last_verify_passed = Some(true);
                         self.has_passed_green_verify = true;
                         self.edits_since_last_green_verify = 0;
-                        self.last_verify_exit_code = self.last_verify_exit_code.or(Some(0));
-                        self.last_verify_output = None;
+                        self.sync_aggregate_verdict();
                     }
                     return;
                 }
-                // Perbaikan 3 (v0.5.15) + Masalah 1 (v0.5.19 & v0.5.20):
-                // - Perintah setup/scaffold (mis. `npx sv create ... --add vitest`) tidak pernah menjadi
-                //   perintah verifikasi terlacak.
-                // - Bila belum ada perintah mapan (atau perintah mapan ternyata bukan verifikasi sah):
-                //   terima perintah verifikasi proyek mana pun.
-                // - Bila verifikasi terakhir GAGAL (`Some(false)`): tetap KETAT (v0.5.15) — hanya terima
-                //   perintah yang sama/lebih luas agar probe `python -c` atau 1 tes tak terkait tidak
-                //   bisa membypass gerbang gagal.
-                // - Bila tidak sedang dalam status gagal: terima perintah yang sama/lebih luas, verifikasi
-                //   inkremental sesudah hijau (<= 2 edit), ATAU runner verifikasi proyek resmi lainnya
-                //   (mis. `npm run check` lalu `npm test` lalu `npm run build`), dan perbarui `last_verify_cmd`
-                //   ke perintah verifikasi nyata terbaru agar status penutup selalu akurat!
+                // Masalah 2 (v0.5.33): Tanpa exit code tercatat (mis. ditolak user, timeout `?`,
+                // galat pra-eksekusi sandbox, atau catatan bukan keluaran shell), JANGAN pernah
+                // mencatat GAGAL maupun menimpa keberhasilan LULUS yang sudah tercatat!
+                if is_error || output.starts_with("Ditolak user") {
+                    return;
+                }
+                let Some(ec) = parse_exit_code(output) else {
+                    return;
+                };
+                let is_verify_cmd = is_verification_shell_cmd(args);
+                let matches_existing = self
+                    .last_verify_cmd
+                    .as_deref()
+                    .map(|est| is_same_or_broader_verify_cmd(est, &cmd))
+                    .unwrap_or(false);
+                if !is_verify_cmd && !matches_existing {
+                    return;
+                }
+                let clean_output = strip_harness_annotations(output);
+                let is_local_http = split_compound_shell_commands(&cmd)
+                    .into_iter()
+                    .any(is_local_http_verification_cmd);
+                let http_ok = !is_local_http || !local_http_output_indicates_error(&clean_output);
+                let ok = ec == 0 && http_ok;
+                let now_ts =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let primary_aspect = verify_aspect_for_cmd(&cmd);
+
+                // v0.5.70 (Kelas Kegagalan #1): kegagalan peluncuran/parse di shell (`EOF in backquote`,
+                // quoting rusak, exit 126/127 `command not found`, helper inline `-c`/`-e` gagal parse)
+                // BUKAN bukti tentang hasil kerja — catat ke `launch_failures` agar transparan dengan
+                // label `gagal-jalan-di-shell`, dan JANGAN pernah meracuni `aspect_states` / vonis GAGAL!
+                if !ok
+                    && classify_verify_failure(&cmd, ec, &clean_output, is_local_http && !http_ok)
+                        == VerifyFailureClass::LaunchOrShellError
+                {
+                    self.launch_failures.push(LaunchFailureRecord {
+                        cmd,
+                        exit_code: ec,
+                        key_line: extract_verify_key_line(&clean_output),
+                        aspect: primary_aspect,
+                        step: (step_1based > 0).then_some(step_1based),
+                        recorded_at: now_ts,
+                    });
+                    self.sync_aggregate_verdict();
+                    return;
+                }
+
                 let cand_toks = normalize_verify_cmd_tokens(&cmd);
-                let is_probe = cand_toks.iter().any(|t| t == "-c" || t == "-e");
+                let is_probe = is_inline_helper_shell_cmd(&cmd);
                 let has_real_verify_runner = !is_probe
                     && split_compound_shell_commands(&cmd).into_iter().any(|p| {
                         if is_setup_or_scaffold_shell_cmd(p) {
@@ -1872,101 +2289,126 @@ impl VerificationTracker {
                             .collect();
                         verify_runner_family(&t).is_some()
                     });
-                let is_incremental_after_green = !is_probe
-                    && self.has_passed_green_verify
-                    && self.edits_since_last_green_verify <= 2
-                    && has_real_verify_runner;
-                let established_is_stale_non_verify = self
-                    .last_verify_cmd
-                    .as_deref()
-                    .map(|est| {
-                        est != "verify_project"
-                            && !is_verification_shell_cmd(&serde_json::json!({"command": est}))
-                    })
-                    .unwrap_or(false);
-                let should_update = match self.last_verify_cmd.as_deref() {
-                    None => is_verification_shell_cmd(args),
-                    Some(_) if established_is_stale_non_verify => is_verification_shell_cmd(args),
-                    // Masalah 2 (v0.5.33): bila konfigurasi proyek berubah di tengah sesi, perintah
-                    // verifikasi sah yang baru dilacak dari eksekusi pertamanya yang tercatat.
-                    Some(_) if self.project_config_edited_since_verify && has_real_verify_runner => {
-                        true
-                    }
-                    Some(est) if self.last_verify_passed == Some(false) => {
-                        is_same_or_broader_verify_cmd(est, &cmd)
-                    }
-                    Some(est) => {
-                        is_same_or_broader_verify_cmd(est, &cmd)
-                            || is_incremental_after_green
-                            || has_real_verify_runner
-                    }
-                };
-                if should_update {
-                    // Masalah 2 (v0.5.33): Tanpa exit code tercatat (mis. ditolak user, timeout `?`,
-                    // galat pra-eksekusi sandbox, atau catatan bukan keluaran shell), JANGAN pernah
-                    // mencatat GAGAL maupun menimpa keberhasilan LULUS yang sudah tercatat!
-                    if is_error || output.starts_with("Ditolak user") {
-                        return;
-                    }
-                    let Some(ec) = parse_exit_code(output) else {
-                        return;
-                    };
-                    let clean_output = strip_harness_annotations(output);
-                    let is_local_http = split_compound_shell_commands(&cmd)
-                        .into_iter()
-                        .any(is_local_http_verification_cmd);
-                    let http_ok =
-                        !is_local_http || !local_http_output_indicates_error(&clean_output);
-                    let ok = ec == 0 && http_ok;
-                    if self.last_verify_cmd.is_none()
-                        || established_is_stale_non_verify
-                        || self.project_config_edited_since_verify
-                        || !ok
-                        || has_real_verify_runner
-                    {
-                        self.last_verify_cmd = Some(cmd);
-                    }
-                    self.has_verification_run = true;
-                    self.verified_after_last_edit = true;
-                    self.last_verify_step = (step_1based > 0).then_some(step_1based);
-                    self.last_verify_recorded_at = Some(
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    );
-                    self.last_verify_exit_code = Some(ec);
-                    self.last_verify_local_http_failed = is_local_http && !http_ok;
-                    self.project_config_edited_since_verify = false;
-                    self.last_verify_key_line = Some(extract_verify_key_line(&clean_output));
-                    self.last_verify_passed = Some(ok);
-                    if ok {
-                        self.has_passed_green_verify = true;
-                        self.edits_since_last_green_verify = 0;
-                    }
-                    self.last_verify_output = if ok {
-                        None
-                    } else {
-                        Some(cap_raw_verify_output(&clean_output, 4_000))
-                    };
+
+                // Pagar non-regresi (v0.5.15, v0.5.19, v0.5.33): probe ad-hoc (`node -e`, `python -c`)
+                // TIDAK boleh menimpa/membypass/meracuni aspek verifikasi formal atau skrip mapan!
+                if is_probe && self.has_non_probe_aspect() {
+                    return;
                 }
+
+                // Masalah 2 (v0.5.33): bila konfigurasi proyek berubah di tengah sesi, kegagalan
+                // pra-perubahan konfigurasi menjadi basi saat runner verifikasi proyek baru dijalankan.
+                if self.project_config_edited_since_verify && has_real_verify_runner {
+                    self.aspect_states.retain(|r| r.passed);
+                }
+
+                // Pagar anti-bypass untuk runner keluarga yang sama (mis. `pytest` penuh gagal ->
+                // menjalankan 1 sub-tes sempit `pytest tests/x.py` tidak boleh menyalip suite penuh!).
+                if ok {
+                    let narrow_bypass = self.aspect_states.iter().any(|r| {
+                        if r.passed || r.aspect != primary_aspect {
+                            return false;
+                        }
+                        let est_toks = normalize_verify_cmd_tokens(&r.cmd);
+                        match (verify_runner_family(&est_toks), verify_runner_family(&cand_toks)) {
+                            (Some(ef), Some(cf)) if ef == cf => {
+                                !is_same_or_broader_verify_cmd(&r.cmd, &cmd)
+                            }
+                            _ => false,
+                        }
+                    });
+                    if narrow_bypass {
+                        return;
+                    }
+                }
+
+                let key_line = extract_verify_key_line(&clean_output);
+                let raw_err = if ok {
+                    None
+                } else {
+                    Some(cap_raw_verify_output(&clean_output, 4_000))
+                };
+
+                if ok {
+                    // v0.5.70 (Agregasi per Aspek #2): kelulusan pada perintah majemuk menyalip
+                    // seluruh aspek sub-perintah di dalamnya; kelulusan pemeriksa nyata non-probe
+                    // juga menyalip kegagalan probe inline sebelumnya.
+                    let covered_aspects = verify_aspects_for_compound_cmd(&cmd);
+                    if !is_probe {
+                        self.aspect_states
+                            .retain(|r| r.passed || r.aspect != VerifyAspect::InlineProbe);
+                    }
+                    for asp in covered_aspects {
+                        if !is_probe && asp == VerifyAspect::InlineProbe {
+                            continue;
+                        }
+                        self.upsert_aspect_record(AspectVerifyRecord {
+                            aspect: asp,
+                            cmd: cmd.clone(),
+                            passed: true,
+                            exit_code: ec,
+                            local_http_failed: false,
+                            key_line: key_line.clone(),
+                            raw_output: None,
+                            step: (step_1based > 0).then_some(step_1based),
+                            recorded_at: now_ts.clone(),
+                        });
+                    }
+                    self.has_passed_green_verify = true;
+                    self.edits_since_last_green_verify = 0;
+                } else {
+                    self.upsert_aspect_record(AspectVerifyRecord {
+                        aspect: primary_aspect,
+                        cmd,
+                        passed: false,
+                        exit_code: ec,
+                        local_http_failed: is_local_http && !http_ok,
+                        key_line,
+                        raw_output: raw_err,
+                        step: (step_1based > 0).then_some(step_1based),
+                        recorded_at: now_ts,
+                    });
+                }
+
+                self.verified_after_last_edit = true;
+                self.project_config_edited_since_verify = false;
+                self.sync_aggregate_verdict();
             }
             _ => {}
         }
     }
 
-    /// Catatan status jujur deterministik (v0.5.24 + v0.5.33):
-    /// - Cap `[Status Verifikasi Akhir — GAGAL]` HANYA boleh lahir dari eksekusi verifikasi
-    ///   tercatat dengan exit code bukan-nol (atau HTTP 4xx/5xx pada probe localhost) dan
-    ///   HANYA mengutip ekor stdout/stderr asli perintah (bebas teks panduan harness).
+    /// Catatan status jujur deterministik (v0.5.24 + v0.5.33 + v0.5.70):
+    /// - Cap `[Status Verifikasi Akhir — GAGAL]` HANYA boleh lahir dari kegagalan eksekusi sungguhan
+    ///   (`dijalankan-dan-gagal`) yang tercatat dengan exit code bukan-nol (atau HTTP 4xx/5xx lokal)
+    ///   DAN belum tersalip kelulusan aspek yang sama sesudahnya.
+    /// - Kegagalan peluncuran/parse di shell (`gagal-jalan-di-shell`) tidak pernah sendirian menetapkan
+    ///   GAGAL: bila ada pemeriksaan lain yang lulus -> tidak ada cap GAGAL; bila belum ada pemeriksaan
+    ///   yang berhasil jalan -> `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]` sambil menyebut kelasnya.
     /// - Tanpa exit code tercatat atau bila verifikasi terakhir sebenarnya LULUS lalu ada edit baru
     ///   (basi): cap berbunyi `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]`, tidak pernah GAGAL.
     pub fn honest_unverified_closing_note(&self, final_reply: &str) -> Option<String> {
         let has_mutation = self.edited_code_file || !self.edited_files.is_empty();
-        if !has_mutation || !self.has_verification_run {
-            return None;
-        }
-        if self.verified_after_last_edit && self.last_verify_passed == Some(true) {
+        if !has_mutation {
             return None;
         }
         if final_reply.contains("[Status Verifikasi Akhir") {
+            return None;
+        }
+        if !self.has_verification_run {
+            // Bila satu-satunya yang terjadi hanyalah kegagalan peluncuran di shell, laporkan
+            // jujur sebagai BELUM TERVERIFIKASI (BUKAN GAGAL) sambil menyebut kelas `gagal-jalan-di-shell`.
+            if let Some(lf) = self.launch_failures.last() {
+                let lcmd = compact_cmd_preview(&lf.cmd, 120);
+                return Some(format!(
+                    "\n\n[Status Verifikasi Akhir — BELUM TERVERIFIKASI] Perintah `{lcmd}` {} (exit code {}, bukan kegagalan hasil kerja) dan belum ada verifikasi yang benar-benar berjalan.",
+                    VerifyFailureClass::LaunchOrShellError.label(),
+                    lf.exit_code
+                ));
+            }
+            return None;
+        }
+        if self.verified_after_last_edit && self.last_verify_passed == Some(true) {
             return None;
         }
         let cmd = self
@@ -1974,6 +2416,7 @@ impl VerificationTracker {
             .as_deref()
             .unwrap_or("verifikasi terakhir");
         let confirmed_recorded_failure = self.last_verify_passed == Some(false)
+            && self.last_verify_failure_class != Some(VerifyFailureClass::LaunchOrShellError)
             && match self.last_verify_exit_code {
                 Some(c) if c != 0 => true,
                 Some(0) => self.last_verify_local_http_failed,
@@ -1981,7 +2424,7 @@ impl VerificationTracker {
             };
 
         if !confirmed_recorded_failure {
-            // Tidak ada kegagalan ber-exit-code tercatat (mis. lulus sebelumnya tetapi ada edit baru,
+            // Tidak ada kegagalan eksekusi ber-exit-code tercatat (mis. lulus sebelumnya tetapi ada edit baru,
             // atau exit code tidak tercatat) -> status jujur adalah BELUM TERVERIFIKASI, BUKAN GAGAL.
             return Some(format!(
                 "\n\n[Status Verifikasi Akhir — BELUM TERVERIFIKASI] Perintah `{cmd}` belum dijalankan ulang setelah edit terakhir."
@@ -2013,7 +2456,8 @@ impl VerificationTracker {
             .map(|s| format!(" Ringkasan error terakhir: {s}"))
             .unwrap_or_default();
         Some(format!(
-            "\n\n[Status Verifikasi Akhir — GAGAL] Perintah `{cmd}` (exit code {ec}) {status_desc}.{snippet}"
+            "\n\n[Status Verifikasi Akhir — GAGAL] Perintah `{cmd}` (exit code {ec}, {}) {status_desc}.{snippet}",
+            VerifyFailureClass::ExecutionFailure.label()
         ))
     }
 
@@ -2040,8 +2484,11 @@ impl VerificationTracker {
     }
 
     /// Baris ringkasan verifikasi spesifik yang dikutip langsung dari keadaan tercatat loop
-    /// (Perbaikan 3 #2 v0.5.15 + Masalah 2 v0.5.33):
-    /// - HANYA mencetak LULUS / GAGAL bila ada eksekusi tercatat dengan `last_verify_exit_code = Some(c)`.
+    /// (Perbaikan 3 #2 v0.5.15 + Masalah 2 v0.5.33 + v0.5.70):
+    /// - HANYA mencetak GAGAL bila ada kegagalan eksekusi sungguhan (`dijalankan-dan-gagal`)
+    ///   yang tercatat dan belum tersalip kelulusan sesudahnya.
+    /// - Kegagalan peluncuran di shell (`gagal-jalan-di-shell`) tidak pernah mengubah vonis menjadi
+    ///   GAGAL, namun tetap dicantumkan transparan beserta kelasnya pada ringkasan.
     /// - Tanpa exit code tercatat → selalu `belum terverifikasi` / `belum diverifikasi`, TIDAK PERNAH `GAGAL`.
     /// - Baris kunci dibersihkan dari seluruh catatan harness.
     pub fn closing_verification_summary_line(&self, turn_requests_edit: bool) -> Option<String> {
@@ -2057,6 +2504,7 @@ impl VerificationTracker {
                     .unwrap_or("verifikasi");
                 let ec_str = format!("exit code {ec}");
                 let confirmed_fail = self.last_verify_passed == Some(false)
+                    && self.last_verify_failure_class != Some(VerifyFailureClass::LaunchOrShellError)
                     && (ec != 0 || self.last_verify_local_http_failed);
                 let status = if !self.verified_after_last_edit {
                     if confirmed_fail {
@@ -2079,14 +2527,46 @@ impl VerificationTracker {
                     .map(strip_harness_annotations)
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "(tanpa keluaran teks)".to_string());
+                let class_tag = if confirmed_fail {
+                    format!(" [{}]", VerifyFailureClass::ExecutionFailure.label())
+                } else {
+                    String::new()
+                };
+                let launch_note = if !confirmed_fail {
+                    self.launch_failures.last().map(|lf| {
+                        let lcmd = compact_cmd_preview(&lf.cmd, 120);
+                        format!(
+                            " (catatan: `{lcmd}` {} [exit code {}], bukan kegagalan hasil kerja)",
+                            VerifyFailureClass::LaunchOrShellError.label(),
+                            lf.exit_code
+                        )
+                    })
+                } else {
+                    None
+                }
+                .unwrap_or_default();
                 return Some(format!(
-                    "Verifikasi: `{cmd}` — {ec_str} ({status}) — {key_line}"
+                    "Verifikasi: `{cmd}` — {ec_str} ({status}){class_tag} — {key_line}{launch_note}"
                 ));
             }
             return Some(
                 "Verifikasi: belum terverifikasi — belum diverifikasi (tidak ada exit code tercatat dari perintah verifikasi pada giliran ini)."
                     .to_string(),
             );
+        }
+        if let Some(lf) = self.launch_failures.last() {
+            let lcmd = compact_cmd_preview(&lf.cmd, 120);
+            let lkey = strip_harness_annotations(&lf.key_line);
+            let key_clean = if lkey.is_empty() {
+                "(tanpa keluaran teks)".to_string()
+            } else {
+                lkey
+            };
+            return Some(format!(
+                "Verifikasi: belum terverifikasi — `{lcmd}` {} (exit code {}, bukan kegagalan hasil kerja) — {key_clean}",
+                VerifyFailureClass::LaunchOrShellError.label(),
+                lf.exit_code
+            ));
         }
         if turn_requests_edit {
             return Some(
