@@ -308,7 +308,7 @@ pub fn build_escalating_tool_truncation_nudge(
     };
     match attempt_1based {
         1 => format!(
-            "[Pemulihan Otomatis 1/{MAX_TRUNCATED_TOOL_CALL_RETRIES} — Tool Call Terpotong] \
+            "[Pemulihan Otomatis 1/{MAX_TRUNCATED_TOOL_CALL_RETRIES} — Terpotong Batas Token Keluaran] \
              Panggilan `{tools_label}` terpotong batas output dan DIBATALKAN utuh (0 perubahan diterapkan). \
              Harness menaikkan kapasitas output giliran ini otomatis ke {boosted_cap} token. \
              WAJIB pecah berkas besar menjadi beberapa langkah bertahap: tulis kerangka + bagian awal \
