@@ -232,7 +232,11 @@ async fn selen_web_serves_pwa_assets_and_status_with_workspaces() {
         .await
         .unwrap();
     assert_eq!(detail["session"]["messages"].as_array().unwrap().len(), 2);
-    let imps = detail["session"]["improvements"].as_array().unwrap();
+    // v0.5.68: catatan Selena improvement menempel inline di bawah pesan asisten pemicunya (bukan strip mengambang top-level).
+    assert!(detail["session"]["improvements"].as_array().unwrap().is_empty());
+    let imps = detail["session"]["messages"][1]["improvements"]
+        .as_array()
+        .unwrap();
     assert_eq!(imps.len(), 1);
     assert_eq!(imps[0]["text"], "Skill 'deploy' patched");
 
