@@ -65,6 +65,18 @@ pub struct WebChatRequest {
     pub ask_tx: Option<mpsc::Sender<crate::tools::ask::AskUserRequest>>,
 }
 
+/// Pemisah antar-langkah teks streaming di Web UI (v0.5.73): menjaga tiap kalimat progres
+/// terpisah rapi baik saat live streaming maupun reload/reattach, tanpa membocorkan tag HTML
+/// mentah bila dibatalkan atau disalin.
+pub const WEB_STEP_BREAK_MARKER: &str = "\n\n\u{2063}\n\n";
+
+/// Bersihkan penanda pemisah langkah streaming menjadi paragraf Markdown `\n\n` bersih
+/// sebelum disimpan ke SQLite (mis. saat run dibatalkan di tengah proses).
+pub fn strip_web_step_markers(raw: &str) -> String {
+    raw.replace(WEB_STEP_BREAK_MARKER, "\n\n")
+        .replace('\u{2063}', "")
+}
+
 #[derive(Debug, Clone)]
 pub enum WebStreamEvent {
     Start {
@@ -5041,7 +5053,13 @@ fn is_assistant_reply_already_persisted(
     initial_db_msg_count: usize,
     partial_text: &str,
 ) -> Option<String> {
-    let trimmed_partial = partial_text.trim();
+    let clean_partial = strip_web_step_markers(partial_text);
+    let trimmed_partial = clean_partial.trim();
+    let last_step_trimmed = partial_text
+        .rsplit(WEB_STEP_BREAK_MARKER)
+        .next()
+        .map(str::trim)
+        .unwrap_or(trimmed_partial);
     if session_id.trim().is_empty() || trimmed_partial.is_empty() {
         return None;
     }
@@ -5075,8 +5093,12 @@ fn is_assistant_reply_already_persisted(
         return None;
     }
     if db_trimmed == trimmed_partial
+        || db_trimmed == last_step_trimmed
         || db_trimmed.starts_with(trimmed_partial)
         || trimmed_partial.starts_with(db_trimmed)
+        || (!last_step_trimmed.is_empty()
+            && (db_trimmed.starts_with(last_step_trimmed)
+                || last_step_trimmed.starts_with(db_trimmed)))
     {
         Some(db_text)
     } else {
@@ -5266,10 +5288,11 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
 
             // B2: simpan keluaran parsial assistant yang sudah teralirkan ke SQLite dengan penanda
             // pembatalan yang menempel di akhir (BUKAN mengganti/menghapus pekerjaan parsial!).
-            let assistant_msg: Option<Value> = if !partial_text.trim().is_empty() {
+            let clean_partial = strip_web_step_markers(&partial_text);
+            let assistant_msg: Option<Value> = if !clean_partial.trim().is_empty() {
                 let persisted_text = format!(
                     "{}\n\n> *[Dibatalkan oleh pengguna]*",
-                    partial_text.trim_end()
+                    clean_partial.trim_end()
                 );
                 if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
                     let _ = state
@@ -5461,5 +5484,30 @@ mod tests {
         assert!(lim.check_locked("203.0.113.11", now).is_none());
         lim.clear("203.0.113.10");
         assert!(lim.check_locked("203.0.113.10", now).is_none());
+    }
+
+    #[test]
+    fn strip_web_step_markers_converts_step_breaks_to_clean_paragraphs() {
+        let raw = format!(
+            "Langkah 1 selesai.{WEB_STEP_BREAK_MARKER}Langkah 2 berjalan.{WEB_STEP_BREAK_MARKER}Langkah 3."
+        );
+        let clean = strip_web_step_markers(&raw);
+        assert_eq!(clean, "Langkah 1 selesai.\n\nLangkah 2 berjalan.\n\nLangkah 3.");
+        assert!(!clean.contains('\u{2063}'));
+    }
+
+    #[test]
+    fn embedded_spa_contains_live_step_timeline_ui() {
+        let js = crate::web::ui_assets::lookup_embedded("/_app/immutable/nodes/2.CsDuP7Aq.js")
+            .expect("nodes/2.CsDuP7Aq.js harus ada di webui-spa.bin");
+        let js_txt = String::from_utf8_lossy(js);
+        assert!(js_txt.contains("live-steps-wrap"));
+        assert!(js_txt.contains("live-step-now-head"));
+
+        let css = crate::web::ui_assets::lookup_embedded("/_app/immutable/assets/2.HXIHmbT4.css")
+            .expect("2.HXIHmbT4.css harus ada di webui-spa.bin");
+        let css_txt = String::from_utf8_lossy(css);
+        assert!(css_txt.contains(".live-steps-wrap"));
+        assert!(css_txt.contains(".live-step-pulse"));
     }
 }

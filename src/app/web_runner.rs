@@ -187,12 +187,34 @@ impl WebChatExecutor for NativeWebExecutor {
         let fwd_task = tokio::spawn(async move {
             let mut ui_done = false;
             let mut file_done = false;
+            // v0.5.73: pisahkan teks antar-langkah (sebelum vs sesudah panggilan tool) memakai
+            // pemisah langkah bersih agar pembaruan 1 kalimat tidak menyatu tanpa spasi/baris baru
+            // di Web UI, dan UI bisa menonjolkan pembaruan terbaru secara visual.
+            let mut saw_text_since_tool = false;
+            let mut needs_step_break = false;
             while !(ui_done && file_done) {
                 tokio::select! {
                     ev = ui_rx.recv(), if !ui_done => {
                         match ev {
                             Some(UiEvent::Token(t)) => {
-                                let _ = forward_events.send(WebStreamEvent::Delta { text: t }).await;
+                                if !t.is_empty() {
+                                    if needs_step_break {
+                                        if t.trim().is_empty() {
+                                            continue;
+                                        }
+                                        let _ = forward_events
+                                            .send(WebStreamEvent::Delta {
+                                                text: selencode::web::server::WEB_STEP_BREAK_MARKER
+                                                    .to_string(),
+                                            })
+                                            .await;
+                                        needs_step_break = false;
+                                        saw_text_since_tool = true;
+                                    } else if !t.trim().is_empty() {
+                                        saw_text_since_tool = true;
+                                    }
+                                    let _ = forward_events.send(WebStreamEvent::Delta { text: t }).await;
+                                }
                             }
                             Some(UiEvent::ReasoningDelta(t)) => {
                                 let _ = forward_events.send(WebStreamEvent::Reasoning { text: t }).await;
@@ -201,6 +223,10 @@ impl WebChatExecutor for NativeWebExecutor {
                                 let _ = forward_events.send(WebStreamEvent::Plan { steps }).await;
                             }
                             Some(UiEvent::ToolStart { name, args }) => {
+                                if saw_text_since_tool {
+                                    needs_step_break = true;
+                                    saw_text_since_tool = false;
+                                }
                                 let _ = forward_events
                                     .send(WebStreamEvent::ToolEvent {
                                         name,
