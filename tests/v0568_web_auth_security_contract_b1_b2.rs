@@ -35,6 +35,21 @@ fn temp_dir(label: &str) -> PathBuf {
     d
 }
 
+fn test_web_cfg(ws: PathBuf, auth_token: Option<&str>) -> WebServerConfig {
+    WebServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        default_workspace: ws,
+        extra_workspaces: Vec::new(),
+        env_allowed_workspaces: None,
+        auth_token: auth_token.map(str::to_string),
+        ui_dir: None,
+        active_provider: "router".into(),
+        active_model: "mock-model".into(),
+        key_configured: true,
+        models: Vec::new(),
+    }
+}
+
 struct B1ToolMockExecutor {
     store: Arc<Store>,
 }
@@ -197,11 +212,7 @@ impl WebChatExecutor for B2SlowStreamExecutor {
 async fn v0568_frontend_server_api_contract_zero_404s() {
     let dir = temp_dir("contract");
     let store = Arc::new(Store::open_at(&dir.join("selen.db")).unwrap());
-    let mut cfg = WebServerConfig::default_for(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dir.clone(),
-    );
-    cfg.auth_token = Some("contract-secret-token-256".into());
+    let cfg = test_web_cfg(dir.clone(), Some("contract-secret-token-256"));
 
     let handle = start_web_server(
         cfg,
@@ -295,11 +306,7 @@ async fn v0568_standalone_login_s1_revocable_sessions_s2_ratelimit_s3_s4_s6() {
     let dir = temp_dir("sec");
     let db_path = dir.join("selen.db");
     let store = Arc::new(Store::open_at(&db_path).unwrap());
-    let mut cfg = WebServerConfig::default_for(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dir.clone(),
-    );
-    cfg.auth_token = Some("token-lama-produksi-123".into());
+    let cfg = test_web_cfg(dir.clone(), Some("token-lama-produksi-123"));
 
     let handle = start_web_server(
         cfg.clone(),
@@ -524,10 +531,7 @@ async fn v0568_standalone_login_s1_revocable_sessions_s2_ratelimit_s3_s4_s6() {
 async fn v0568_b1_trace_zero_orphan_running_history_and_inline_selena_improvement() {
     let dir = temp_dir("b1");
     let store = Arc::new(Store::open_at(&dir.join("selen.db")).unwrap());
-    let cfg = WebServerConfig::default_for(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dir.clone(),
-    );
+    let cfg = test_web_cfg(dir.clone(), None);
     let handle = start_web_server(
         cfg,
         Arc::clone(&store),
@@ -634,10 +638,7 @@ async fn v0568_b1_trace_zero_orphan_running_history_and_inline_selena_improvemen
 async fn v0568_b2_stop_preserves_partial_in_db_and_b2b_keeps_session_id() {
     let dir = temp_dir("b2");
     let store = Arc::new(Store::open_at(&dir.join("selen.db")).unwrap());
-    let cfg = WebServerConfig::default_for(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dir.clone(),
-    );
+    let cfg = test_web_cfg(dir.clone(), None);
     let handle = start_web_server(
         cfg,
         Arc::clone(&store),
