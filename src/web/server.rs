@@ -215,6 +215,9 @@ struct RunSnapshot {
     tool_events: Vec<Value>,
     improvements: Vec<Value>,
     files: Vec<Value>,
+    /// Daftar path berkas unik yang benar-benar ditulis/diubah via `write_file`/`edit_file`/`lsp_rename`
+    /// selama run ini berlangsung (v0.5.71 — agar `fileCount` di `/api/runs/active` akurat >= 1).
+    written_files: Vec<String>,
     approvals: Vec<PendingApprovalEntry>,
     asks: Vec<PendingAskEntry>,
     finished: bool,
@@ -3198,6 +3201,12 @@ fn project_messages_for_web_full(
     let mut tool_seq = 0usize;
 
     for (idx, m) in raw.iter().enumerate() {
+        // v0.5.71: saring pesan nudge kelanjutan sintetis agar TIDAK pernah tampil sebagai pesan user di Web UI.
+        if m.role == Role::User
+            && crate::agent::truncation::is_synthetic_continuation_nudge(&m.plain_text())
+        {
+            continue;
+        }
         if m.role == Role::User {
             // Reset akumulasi berkas/tool per giliran user sejati (non-tool-result).
             let has_user_text = m
@@ -3765,6 +3774,7 @@ async fn handle_chat_stream(
             tool_events: Vec::new(),
             improvements: Vec::new(),
             files: Vec::new(),
+            written_files: Vec::new(),
             approvals: Vec::new(),
             asks: Vec::new(),
             finished: false,
@@ -3915,6 +3925,7 @@ async fn handle_chat_stream(
                             // agar tidak pernah ada entri "Berjalan" yatim tersisa di Trace.
                             let (ev_obj, seq) = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;
+                                let mut applied_file_hint: Option<String> = None;
                                 let ev = if norm_status != "running" {
                                     if let Some(open_ev) = s.tool_events.iter_mut().find(|e| {
                                         e.get("status").and_then(|v| v.as_str()) == Some("running")
@@ -3925,6 +3936,7 @@ async fn handle_chat_stream(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("")
                                             .to_string();
+                                        applied_file_hint = Some(prev_summary.clone());
                                         open_ev["status"] = json!(norm_status);
                                         open_ev["timestamp"] = json!(ts_now);
                                         if !summary.is_empty() {
@@ -3966,6 +3978,22 @@ async fn handle_chat_stream(
                                     s.tool_events.push(fresh.clone());
                                     fresh
                                 };
+                                // Bagian 2.1 (v0.5.71): catat setiap berkas yang benar-benar diterapkan
+                                // lewat `write_file` / `edit_file` / `lsp_rename` agar `fileCount` di
+                                // `/api/runs/active` akurat (tidak selalu 0!).
+                                if norm_status == "ok"
+                                    && matches!(name.as_str(), "write_file" | "edit_file" | "lsp_rename")
+                                    && !summary.trim_start().starts_with("Ditolak user")
+                                {
+                                    let key = extract_written_file_key(
+                                        applied_file_hint.as_deref().unwrap_or(""),
+                                        &summary,
+                                    )
+                                    .unwrap_or_else(|| format!("{name}#{}", s.written_files.len() + 1));
+                                    if !s.written_files.iter().any(|p| p == &key) {
+                                        s.written_files.push(key);
+                                    }
+                                }
                                 (ev, s.seq)
                             } else {
                                 tool_seq += 1;
@@ -4413,7 +4441,7 @@ async fn stream_live_frames_on_sse(
     min_seq_exclusive: u64,
     sse: &mut SseWriter<'_>,
 ) {
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     keepalive.tick().await;
 
@@ -4443,6 +4471,40 @@ async fn stream_live_frames_on_sse(
             }
         }
     }
+}
+
+/// Ekstrak nama/path berkas yang diterapkan dari preview argumen `ToolStart` atau ringkasan
+/// hasil `ToolDone` (`OK: warungku.html ditulis ...` / `OK: warungku.html diedit ...`) untuk
+/// menghitung `fileCount` unik pada `/api/runs/active` (v0.5.71).
+fn extract_written_file_key(args_preview: &str, result_summary: &str) -> Option<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let mut s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+        for prefix in ["OK:", "ok:", "wrote ", "written ", "ditulis ", "edited ", "diedit "] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("path=") {
+            s = rest.trim();
+        }
+        // Ambil token path sebelum spasi / tanda kurung penjelasan (`warungku.html (59640 byte)` -> `warungku.html`)
+        let token = s
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '.');
+        if token.is_empty() {
+            return None;
+        }
+        let clean = token.trim_start_matches("./").replace('\\', "/");
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    };
+    normalize(args_preview).or_else(|| normalize(result_summary))
 }
 
 fn handle_active_runs(req: &HttpRequest, state: &SharedState) -> HttpResponse {
@@ -4481,9 +4543,29 @@ fn handle_active_runs(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             continue;
         }
         let pending_approval = s.approvals.first().map(|a| a.payload.clone());
+        let mut unique_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for p in &s.written_files {
+            unique_files.insert(p.clone());
+        }
+        for f in &s.files {
+            let key = f
+                .get("relPath")
+                .or_else(|| f.get("name"))
+                .or_else(|| f.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().trim_start_matches("./").replace('\\', "/"))
+                .filter(|x| !x.is_empty());
+            if let Some(k) = key {
+                unique_files.insert(k);
+            } else {
+                unique_files.insert(format!("delivered-{}", unique_files.len()));
+            }
+        }
+        let file_count = unique_files.len();
         let item = json!({
             "runId": r.run_id,
             "sessionId": s.session_id,
+            "dbSessionId": s.session_id,
             "cwd": r.cwd,
             "provider": r.provider,
             "model": r.model,
@@ -4494,7 +4576,8 @@ fn handle_active_runs(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             "elapsedMs": r.started_instant.elapsed().as_millis() as u64,
             "textLength": s.text.len(),
             "toolEventCount": s.tool_events.len(),
-            "fileCount": s.files.len(),
+            "fileCount": file_count,
+            "writtenFiles": s.written_files,
             "pendingApprovalCount": s.approvals.len(),
             "pendingApproval": pending_approval
         });
@@ -4582,6 +4665,7 @@ async fn handle_run_reattach_stream(
         "type": "run_start",
         "runId": run.run_id,
         "sessionId": session_id,
+        "dbSessionId": session_id,
         "commandPreview": "selen web (reattached)",
         "cwd": run.cwd,
         "approvalMode": run.approval_mode,

@@ -261,14 +261,31 @@ impl Provider for GeminiProvider {
         &self.model
     }
 
+    fn configured_max_output_tokens(&self) -> u32 {
+        self.max_output_tokens
+    }
+
     async fn stream_chat(
         &self,
         msgs: &[Message],
         tools: &[ToolSpec],
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<AssistantReply> {
+        self.stream_chat_with_max_tokens(msgs, tools, tx, None).await
+    }
+
+    async fn stream_chat_with_max_tokens(
+        &self,
+        msgs: &[Message],
+        tools: &[ToolSpec],
+        tx: mpsc::Sender<StreamEvent>,
+        max_output_override: Option<u32>,
+    ) -> Result<AssistantReply> {
         let mut body = build_request(msgs, tools);
-        body["generationConfig"] = json!({"maxOutputTokens": self.max_output_tokens});
+        let eff_max = max_output_override
+            .map(|ov| ov.max(self.max_output_tokens).min(65_536))
+            .unwrap_or(self.max_output_tokens);
+        body["generationConfig"] = json!({"maxOutputTokens": eff_max});
         let url = format!(
             "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.base_url, self.model

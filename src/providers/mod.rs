@@ -228,6 +228,24 @@ pub trait Provider: Send + Sync {
     fn model_name(&self) -> &str {
         ""
     }
+
+    /// Pagu `max_output_tokens` dasar yang dikonfigurasi pada provider (0 bila tak diketahui).
+    fn configured_max_output_tokens(&self) -> u32 {
+        0
+    }
+
+    /// Varian `stream_chat` dengan override `max_output_tokens` efemeral per panggilan
+    /// (adaptasi Hermes `_ephemeral_max_output_tokens` / `boosted_output_cap` untuk pemulihan
+    /// `finish_reason == "length"` di giliran yang sama — tidak pernah mengubah config permanen).
+    async fn stream_chat_with_max_tokens(
+        &self,
+        msgs: &[Message],
+        tools: &[ToolSpec],
+        tx: mpsc::Sender<StreamEvent>,
+        _max_output_override: Option<u32>,
+    ) -> Result<AssistantReply> {
+        self.stream_chat(msgs, tools, tx).await
+    }
 }
 
 /// Provider placeholder saat user pertama kali menjalankan `selen` tanpa config /

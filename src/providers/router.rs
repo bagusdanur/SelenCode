@@ -925,11 +925,28 @@ impl DynamicRouterProvider {
 
 #[async_trait]
 impl Provider for DynamicRouterProvider {
+    fn configured_max_output_tokens(&self) -> u32 {
+        self.routes
+            .first()
+            .map(|r| r.provider.configured_max_output_tokens())
+            .unwrap_or(8_192)
+    }
+
     async fn stream_chat(
         &self,
         msgs: &[Message],
         tools: &[ToolSpec],
         tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<AssistantReply> {
+        self.stream_chat_with_max_tokens(msgs, tools, tx, None).await
+    }
+
+    async fn stream_chat_with_max_tokens(
+        &self,
+        msgs: &[Message],
+        tools: &[ToolSpec],
+        tx: mpsc::Sender<StreamEvent>,
+        max_output_override: Option<u32>,
     ) -> Result<AssistantReply> {
         if let Some(cap) = self.max_cost_usd {
             let used = self
@@ -979,7 +996,10 @@ impl Provider for DynamicRouterProvider {
                     emitted
                 });
 
-                let res = route.provider.stream_chat(msgs, tools, inner_tx).await;
+                let res = route
+                    .provider
+                    .stream_chat_with_max_tokens(msgs, tools, inner_tx, max_output_override)
+                    .await;
                 let emitted_any = forwarder.await.unwrap_or(false);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
 

@@ -1342,20 +1342,12 @@ pub fn is_output_length_truncated(finish_reason: Option<&str>) -> bool {
 /// parse gagal, atau `finish_reason` menyentuh batas panjang di tengah pemanggilan tool).
 /// Tool call terpotong TIDAK BOLEH dieksekusi agar tidak terjadi penulisan sebagian yang senyap.
 pub fn has_truncated_tool_call(reply: &crate::providers::AssistantReply) -> bool {
-    if reply.tool_calls.is_empty() {
-        return false;
-    }
-    if is_output_length_truncated(reply.finish_reason.as_deref()) {
-        return true;
-    }
-    reply
-        .tool_calls
-        .iter()
-        .any(|c| c.args.get("_raw").is_some())
+    crate::agent::truncation::detect_truncated_tool_calls(reply)
 }
 
 /// Susun pesan penutup yang terlihat, jujur, dan tersimpan saat generasi terpotong batas token keluaran
-/// (Masalah 2 v0.5.18): menyebut penyebab pemotongan, apa yang sudah diterapkan, dan apa yang belum.
+/// (Masalah 2 v0.5.18 + v0.5.71: jalan terakhir sesudah pemulihan otomatis habis; TIDAK lagi menyuruh
+/// pemilik mengedit config `[agent] max_output_tokens`).
 pub fn build_output_truncation_closing_message(
     finish_reason: Option<&str>,
     truncated_tools: &[String],
@@ -1377,10 +1369,10 @@ pub fn build_output_truncation_closing_message(
         )
     };
     let body = format!(
-        "{OUTPUT_TRUNCATION_HEADER} Generasi model mencapai batas max_output_tokens (finish_reason: {fr}) di tengah aksi sehingga giliran dihentikan aman.\n\
+        "{OUTPUT_TRUNCATION_HEADER} Generasi model mencapai batas max_output_tokens (finish_reason: {fr}) di tengah aksi sehingga giliran dihentikan aman setelah pemulihan otomatis di giliran ini tidak berhasil menuntaskannya.\n\
          - Sudah diterapkan di giliran ini: {applied_line}\n\
          - Belum diterapkan: {not_applied_line}\n\
-         - Saran lanjut: pecah perubahan menjadi edit kecil memakai `edit_file` (bukan tulis ulang penuh) atau naikkan `[agent] max_output_tokens`."
+         - Saran lanjut: lanjutkan dengan memecah perubahan menjadi beberapa bagian kecil bertahap (`write_file` kerangka singkat lalu `edit_file` per bagian)."
     );
     let trimmed_prior = prior_text.trim();
     if trimmed_prior.is_empty() {
@@ -2027,6 +2019,8 @@ async fn run_turn_inner(
         persist_message(ctx, &user_msg);
         messages.push(user_msg);
     }
+    let turn_user_msg_idx = messages.len().saturating_sub(1);
+    let mut trunc_state = crate::agent::truncation::TurnTruncationState::default();
     let mut last_text = String::new();
     let mut turn_usage = Usage::default();
     let mut have_usage = false;
@@ -2390,8 +2384,8 @@ async fn run_turn_inner(
         let mut empty_reply_retries: usize = 0;
         let mut empty_retry_nudge = false;
         let mut empty_retry_slow_drop = false;
-        let mut length_truncation_retries: usize = 0;
-        let mut length_retry_nudge = false;
+        let mut truncation_abort_kind: Option<&'static str> = None;
+        let mut truncation_window_filled: Option<(usize, usize)> = None;
         let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
         let empty_retry_limit = ctx.guard.empty_reply_max_retries;
         let mut call_reasoning: Option<(String, Option<String>)> = None;
@@ -2574,15 +2568,8 @@ async fn run_turn_inner(
                      Berikan jawaban langsung yang ringkas atau panggil tool yang diperlukan untuk melangkah maju."
                 };
                 snapshot.push(Message::text(Role::User, nudge_text.to_string()));
-            } else if length_retry_nudge {
-                snapshot.push(Message::text(
-                    Role::User,
-                    "[Lanjutkan — Terpotong Batas Token Keluaran (length)] Respons sebelumnya menyentuh batas \
-                     `max_output_tokens` (`finish_reason=length`) sehingga terpotong sebelum selesai. \
-                     JANGAN menulis seluruh berkas/skrip panjang atau jawaban raksasa sekaligus dalam satu panggilan; \
-                     pecah menjadi beberapa berkas/modul kecil (maks ~100–120 baris per `write_file`) dan kerjakan satu bagian kecil dulu."
-                        .to_string(),
-                ));
+            } else if let Some(ref tool_nudge) = trunc_state.pending_tool_nudge {
+                snapshot.push(Message::text(Role::User, tool_nudge.clone()));
             }
             // Tahap 0 — Instrumentasi rincian estimasi token per komponen dari snapshot AKTUAL yang dikirim!
             let breakdown = analyze_token_breakdown(&snapshot, &tools, registry.names().len());
@@ -2609,8 +2596,10 @@ async fn run_turn_inner(
             let (tx, mut rx) = mpsc::channel::<StreamEvent>(128);
             let p = provider.clone();
             let tools_c = tools.clone();
+            let max_out_override = trunc_state.ephemeral_max_output_tokens;
             let mut handle_guard = AbortOnDrop(Some(tokio::spawn(async move {
-                p.stream_chat(&snapshot, &tools_c, tx).await
+                p.stream_chat_with_max_tokens(&snapshot, &tools_c, tx, max_out_override)
+                    .await
             })));
             call_reasoning = None;
             let mut printed = false;
@@ -2807,58 +2796,205 @@ async fn run_turn_inner(
                             );
                         }
                     }
-                    // v0.5.53: Auto-recovery 1x untuk `finish_reason=length` / tool call terpotong `_raw`
-                    // agar model reasoning yang mencoba menulis 1 skrip raksasa langsung diarahkan memecah
-                    // jadi modul kecil di dalam giliran yang sama tanpa memutus sesi ke user.
-                    let is_len_cut = has_truncated_tool_call(&r)
-                        || (!r.text.trim().is_empty()
-                            && is_output_length_truncated(r.finish_reason.as_deref()));
-                    if is_len_cut && length_truncation_retries < 1 {
-                        length_truncation_retries += 1;
-                        length_retry_nudge = true;
+                    // v0.5.71 (adaptasi penuh Hermes `turn_truncation.py` + `turn_tool_validation.py` + `repetition_guard.py`):
+                    // 1. Tool call terpotong (`finish_reason=length` atau `_raw` JSON putus termasuk saat router
+                    //    menyamarkan `length` -> `tool_calls`): JANGAN tutup giliran! Batalkan tool call secara utuh,
+                    //    naikkan `max_output_tokens` otomatis di dalam giliran (`boosted_output_cap`), dan kirim
+                    //    instruksi korektif yang MENINGKAT (<=400 -> <=250 -> <=150 -> <=100 baris) hingga 4x.
+                    // 2. Teks terpotong: penjaga luapan konteks (<512 sisa), kehabisan reasoning (0 teks tampak),
+                    //    dan repetition guard (`is_repetition_dominated`); bila aman, lanjutkan maks 4x via nudge
+                    //    sintetis lalu collapse & dedupe sambungan menjadi 1 pesan utuh.
+                    if has_truncated_tool_call(&r) {
                         let (act_in, act_out) = r
                             .usage
                             .map(|u| (u.input_tokens, u.output_tokens))
                             .unwrap_or((0, 0));
                         let fr_str = r.finish_reason.clone().unwrap_or_else(|| "length".into());
-                        if let Some(u) = r.usage {
-                            turn_usage.input_tokens += u.input_tokens;
-                            turn_usage.output_tokens += u.output_tokens;
-                            turn_usage.cache_read_tokens += u.cache_read_tokens;
-                            turn_usage.cache_write_tokens += u.cache_write_tokens;
-                            have_usage = true;
-                        }
-                        persist_usage_kind(ctx, provider.model_name(), r.usage, "main");
-                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
-                            let _ = store.record_assistant_attempt(
-                                &crate::store::AssistantAttemptRecord {
-                                    id: 0,
-                                    session_id: sid.clone(),
-                                    step_idx: step + 1,
-                                    attempt_idx: length_truncation_retries,
-                                    model: provider.model_name().to_string(),
-                                    finish_reason: fr_str,
-                                    input_tokens: act_in,
-                                    output_tokens: act_out,
-                                    outcome: "length_retry".to_string(),
-                                    backoff_ms: 0,
-                                    detail: "auto-recovery: pecah jadi modul kecil setelah finish_reason=length".to_string(),
-                                    created_at: String::new(),
-                                },
+                        let trunc_names: Vec<String> = r
+                            .tool_calls
+                            .iter()
+                            .map(|c| {
+                                if let Some(p) = c.args.get("path").and_then(|v| v.as_str()) {
+                                    format!("{}({p})", c.name)
+                                } else {
+                                    c.name.clone()
+                                }
+                            })
+                            .collect();
+                        if trunc_state.consecutive_tool_truncations_without_progress
+                            < crate::agent::truncation::MAX_TRUNCATED_TOOL_CALL_RETRIES
+                        {
+                            trunc_state.truncated_tool_call_retries += 1;
+                            trunc_state.consecutive_tool_truncations_without_progress += 1;
+                            let attempt_n =
+                                trunc_state.consecutive_tool_truncations_without_progress;
+                            let base_cap = provider.configured_max_output_tokens();
+                            let boosted = crate::agent::truncation::boosted_output_cap(
+                                base_cap,
+                                trunc_state.ephemeral_max_output_tokens,
+                                attempt_n,
+                                None,
                             );
-                        }
-                        let note = format!(
-                            "✦ Respons menyentuh batas token keluaran (langkah {}) — memecah jadi langkah lebih kecil otomatis (1/1)…",
-                            step + 1
-                        );
-                        match &ui {
-                            Some(tx) => {
-                                let _ = tx.send(UiEvent::Info(note)).await;
+                            trunc_state.ephemeral_max_output_tokens = Some(boosted);
+                            trunc_state.auto_boost_count += 1;
+                            trunc_state.pending_tool_nudge = Some(
+                                crate::agent::truncation::build_escalating_tool_truncation_nudge(
+                                    attempt_n,
+                                    &trunc_names,
+                                    boosted,
+                                ),
+                            );
+                            if let Some(u) = r.usage {
+                                turn_usage.input_tokens += u.input_tokens;
+                                turn_usage.output_tokens += u.output_tokens;
+                                turn_usage.cache_read_tokens += u.cache_read_tokens;
+                                turn_usage.cache_write_tokens += u.cache_write_tokens;
+                                have_usage = true;
                             }
-                            None => eprintln!("[selen] {note}"),
+                            persist_usage_kind(ctx, provider.model_name(), r.usage, "main");
+                            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                let _ = store.record_assistant_attempt(
+                                    &crate::store::AssistantAttemptRecord {
+                                        id: 0,
+                                        session_id: sid.clone(),
+                                        step_idx: step + 1,
+                                        attempt_idx: attempt_n,
+                                        model: provider.model_name().to_string(),
+                                        finish_reason: fr_str,
+                                        input_tokens: act_in,
+                                        output_tokens: act_out,
+                                        outcome: "length_tool_retry".to_string(),
+                                        backoff_ms: 0,
+                                        detail: format!(
+                                            "auto-recovery tool-call terpotong ({attempt_n}/{}, max_output_tokens otomatis -> {boosted})",
+                                            crate::agent::truncation::MAX_TRUNCATED_TOOL_CALL_RETRIES
+                                        ),
+                                        created_at: String::new(),
+                                    },
+                                );
+                            }
+                            let note = format!(
+                                "✦ Tool call terpotong batas output (langkah {}) — menaikkan pagu otomatis ke {boosted} token & memecah jadi bagian lebih kecil ({attempt_n}/{})…",
+                                step + 1,
+                                crate::agent::truncation::MAX_TRUNCATED_TOOL_CALL_RETRIES
+                            );
+                            match &ui {
+                                Some(tx) => {
+                                    let _ = tx.send(UiEvent::Info(note)).await;
+                                }
+                                None => eprintln!("[selen] {note}"),
+                            }
+                            continue;
                         }
-                        continue;
+                        trunc_state.pending_tool_nudge = None;
+                        break (r, breakdown);
                     }
+
+                    if r.tool_calls.is_empty()
+                        && is_output_length_truncated(r.finish_reason.as_deref())
+                    {
+                        let prompt_toks = r
+                            .usage
+                            .map(|u| u.input_tokens as usize)
+                            .filter(|&n| n > 0)
+                            .unwrap_or_else(|| breakdown.total_tokens());
+                        // Penjaga 1: prompt sudah memenuhi jendela konteks (<512 sisa) -> jangan lanjutkan!
+                        if let Some(wf) = crate::agent::truncation::prompt_filled_context_window(
+                            prompt_toks,
+                            ctx.context_limit_tokens,
+                        ) {
+                            if !r.text.trim().is_empty() {
+                                trunc_state.text_fragments.push(r.text.clone());
+                            }
+                            truncation_window_filled = Some(wf);
+                            truncation_abort_kind = Some("window_filled");
+                            break (r, breakdown);
+                        }
+                        // Penjaga 2: kehabisan pagu oleh reasoning / nol teks tampak -> penutupan jujur langsung!
+                        if r.text.trim().is_empty() {
+                            truncation_abort_kind = Some("thinking_exhausted");
+                            break (r, breakdown);
+                        }
+                        // Penjaga 3: fragmen didominasi pengulangan -> hentikan, jangan lanjutkan!
+                        if crate::agent::truncation::is_repetition_dominated(&r.text) {
+                            truncation_abort_kind = Some("repetition_dominated");
+                            break (r, breakdown);
+                        }
+                        // Kelanjutan teks terpotong (maks 4x, adaptasi Hermes `_continue_text`).
+                        trunc_state.text_fragments.push(r.text.clone());
+                        if trunc_state.text_continuation_retries
+                            < crate::agent::truncation::MAX_TEXT_CONTINUATION_RETRIES
+                        {
+                            trunc_state.text_continuation_retries += 1;
+                            let n = trunc_state.text_continuation_retries;
+                            let base_cap = provider.configured_max_output_tokens();
+                            let boosted = crate::agent::truncation::boosted_output_cap(
+                                base_cap,
+                                trunc_state.ephemeral_max_output_tokens,
+                                n,
+                                None,
+                            );
+                            trunc_state.ephemeral_max_output_tokens = Some(boosted);
+                            trunc_state.auto_boost_count += 1;
+                            let (act_in, act_out) = r
+                                .usage
+                                .map(|u| (u.input_tokens, u.output_tokens))
+                                .unwrap_or((0, 0));
+                            let fr_str =
+                                r.finish_reason.clone().unwrap_or_else(|| "length".into());
+                            if let Some(u) = r.usage {
+                                turn_usage.input_tokens += u.input_tokens;
+                                turn_usage.output_tokens += u.output_tokens;
+                                turn_usage.cache_read_tokens += u.cache_read_tokens;
+                                turn_usage.cache_write_tokens += u.cache_write_tokens;
+                                have_usage = true;
+                            }
+                            persist_usage_kind(ctx, provider.model_name(), r.usage, "main");
+                            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                let _ = store.record_assistant_attempt(
+                                    &crate::store::AssistantAttemptRecord {
+                                        id: 0,
+                                        session_id: sid.clone(),
+                                        step_idx: step + 1,
+                                        attempt_idx: n,
+                                        model: provider.model_name().to_string(),
+                                        finish_reason: fr_str,
+                                        input_tokens: act_in,
+                                        output_tokens: act_out,
+                                        outcome: "length_text_continue".to_string(),
+                                        backoff_ms: 0,
+                                        detail: format!(
+                                            "kelanjutan teks otomatis ({n}/{}, max_output_tokens -> {boosted})",
+                                            crate::agent::truncation::MAX_TEXT_CONTINUATION_RETRIES
+                                        ),
+                                        created_at: String::new(),
+                                    },
+                                );
+                            }
+                            // Jejak sementara di memori saja (TIDAK disimpan ke SQLite); diruntuhkan
+                            // oleh `collapse_continuation_trail` ketika tuntas atau mencapai pagu 4x.
+                            messages.push(Message::text(Role::Assistant, r.text.clone()));
+                            messages.push(Message::text(
+                                Role::User,
+                                crate::agent::truncation::build_text_continuation_nudge(n),
+                            ));
+                            let note = format!(
+                                "✦ Teks menyentuh batas output — melanjutkan otomatis ({n}/{})…",
+                                crate::agent::truncation::MAX_TEXT_CONTINUATION_RETRIES
+                            );
+                            match &ui {
+                                Some(tx) => {
+                                    let _ = tx.send(UiEvent::Info(note)).await;
+                                }
+                                None => eprintln!("[selen] {note}"),
+                            }
+                            continue;
+                        }
+                        truncation_abort_kind = Some("text_ceiling");
+                        break (r, breakdown);
+                    }
+
+                    trunc_state.pending_tool_nudge = None;
                     break (r, breakdown);
                 }
                 Err(err) => {
@@ -3055,14 +3191,34 @@ async fn run_turn_inner(
             turn_usage.cache_write_tokens += u.cache_write_tokens;
             have_usage = true;
         }
+        let mut reply = reply;
+        // Bila sebelumnya ada kelanjutan teks terpotong dan panggilan kali ini berakhir normal
+        // (`finish_reason != length`), gabungkan seluruh fragmen + dedupe sambungan dan bersihkan
+        // jejak nudge sintetis dari `messages` sebelum disimpan ke SQLite!
+        if truncation_abort_kind.is_none()
+            && reply.tool_calls.is_empty()
+            && !trunc_state.text_fragments.is_empty()
+        {
+            if !reply.text.is_empty() {
+                trunc_state.text_fragments.push(reply.text.clone());
+            }
+            let stitched = crate::agent::truncation::collapse_continuation_trail(
+                messages,
+                turn_user_msg_idx + 1,
+                &trunc_state.text_fragments,
+            );
+            trunc_state.text_fragments.clear();
+            reply.text = stitched;
+        }
         last_text = reply.text.clone();
 
-        // Masalah 2 (v0.5.18): JANGAN pernah mengakhiri giliran secara DIAM ataupun mengeksekusi
-        // tool call yang terpotong saat generasi menyentuh batas `max_output_tokens` (`finish_reason=length`
-        // / `max_tokens` atau argumen JSON terpotong `_raw`).
+        // Masalah 2 (v0.5.18) + v0.5.71: JANGAN pernah mengakhiri giliran secara DIAM ataupun
+        // mengeksekusi tool call terpotong; kini hanya dicapai bila pemulihan otomatis habis atau
+        // penjaga (luapan konteks, kehabisan reasoning, repetition loop) memutus demi keamanan.
         let truncated_tool = has_truncated_tool_call(&reply);
-        let length_cut_final =
-            reply.tool_calls.is_empty() && is_output_length_truncated(reply.finish_reason.as_deref());
+        let length_cut_final = truncation_abort_kind.is_some()
+            || (reply.tool_calls.is_empty()
+                && is_output_length_truncated(reply.finish_reason.as_deref()));
         let empty_silent_final = reply.tool_calls.is_empty() && reply.text.trim().is_empty();
         if truncated_tool || length_cut_final || empty_silent_final {
             let trunc_names: Vec<String> = reply
@@ -3076,7 +3232,66 @@ async fn run_turn_inner(
                     }
                 })
                 .collect();
-            let closing_text = if truncated_tool || length_cut_final {
+            let closing_text = if truncation_abort_kind == Some("window_filled") {
+                let partial = crate::agent::truncation::collapse_continuation_trail(
+                    messages,
+                    turn_user_msg_idx + 1,
+                    &trunc_state.text_fragments,
+                );
+                trunc_state.text_fragments.clear();
+                let (pt, cl) = truncation_window_filled.unwrap_or((0, ctx.context_limit_tokens));
+                crate::agent::truncation::build_context_window_filled_closing_message(
+                    OUTPUT_TRUNCATION_HEADER,
+                    pt,
+                    cl,
+                    &partial,
+                )
+            } else if truncation_abort_kind == Some("repetition_dominated") {
+                let _ = crate::agent::truncation::collapse_continuation_trail(
+                    messages,
+                    turn_user_msg_idx + 1,
+                    &[],
+                );
+                trunc_state.text_fragments.clear();
+                crate::agent::truncation::build_repetition_abort_closing_message(
+                    OUTPUT_TRUNCATION_HEADER,
+                    &corrector.edited_files,
+                )
+            } else if truncation_abort_kind == Some("thinking_exhausted") {
+                let _ = crate::agent::truncation::collapse_continuation_trail(
+                    messages,
+                    turn_user_msg_idx + 1,
+                    &[],
+                );
+                trunc_state.text_fragments.clear();
+                let had_reasoning = call_reasoning
+                    .as_ref()
+                    .map(|(rc, _)| !rc.trim().is_empty())
+                    .unwrap_or(false);
+                crate::agent::truncation::build_thinking_exhausted_closing_message(
+                    OUTPUT_TRUNCATION_HEADER,
+                    reply.finish_reason.as_deref(),
+                    &corrector.edited_files,
+                    had_reasoning,
+                )
+            } else if truncation_abort_kind == Some("text_ceiling") {
+                let stitched = crate::agent::truncation::collapse_continuation_trail(
+                    messages,
+                    turn_user_msg_idx + 1,
+                    &trunc_state.text_fragments,
+                );
+                trunc_state.text_fragments.clear();
+                if stitched.is_empty() {
+                    crate::agent::truncation::build_thinking_exhausted_closing_message(
+                        OUTPUT_TRUNCATION_HEADER,
+                        reply.finish_reason.as_deref(),
+                        &corrector.edited_files,
+                        true,
+                    )
+                } else {
+                    stitched
+                }
+            } else if truncated_tool || length_cut_final {
                 build_output_truncation_closing_message(
                     reply.finish_reason.as_deref(),
                     &trunc_names,
@@ -4012,6 +4227,7 @@ async fn run_turn_inner(
                     }
                 };
             let prev_test_count = corrector.edited_test_files.len();
+            let prev_edited_count = corrector.edited_files.len();
             let corrector_input = raw_for_corrector.as_deref().unwrap_or(&content);
             corrector.observe_tool_at_step(
                 &call.name,
@@ -4020,6 +4236,12 @@ async fn run_turn_inner(
                 is_error,
                 step + 1,
             );
+            if !is_error
+                && (corrector.edited_files.len() > prev_edited_count
+                    || is_file_mutating_tool(&call.name))
+            {
+                trunc_state.record_file_progress();
+            }
             // Masalah 9 (v0.5.37): rekam fakta lingkungan terverifikasi per sesi (mis. folder bukan
             // repo git exit 128, biner tidak terpasang exit 127) & persist ke SQLite.
             if matches!(

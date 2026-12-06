@@ -4,6 +4,7 @@ pub mod orchestrator;
 pub mod plan;
 pub mod review;
 pub mod subagent;
+pub mod truncation;
 pub mod ui;
 #[path = "loop.rs"]
 pub mod run;

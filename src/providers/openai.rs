@@ -482,11 +482,25 @@ impl Provider for OpenAiProvider {
         &self.model
     }
 
+    fn configured_max_output_tokens(&self) -> u32 {
+        effective_openai_max_output_tokens(&self.model, self.max_output_tokens)
+    }
+
     async fn stream_chat(
         &self,
         msgs: &[Message],
         tools: &[ToolSpec],
         tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<AssistantReply> {
+        self.stream_chat_with_max_tokens(msgs, tools, tx, None).await
+    }
+
+    async fn stream_chat_with_max_tokens(
+        &self,
+        msgs: &[Message],
+        tools: &[ToolSpec],
+        tx: mpsc::Sender<StreamEvent>,
+        max_output_override: Option<u32>,
     ) -> Result<AssistantReply> {
         let mut wire_msgs = messages_to_openai(msgs);
         let mut wire_tools: Vec<Value> = tools
@@ -499,8 +513,10 @@ impl Provider for OpenAiProvider {
         if should_apply_openai_envelope_cache_control(&self.base_url, &self.model) {
             apply_openai_envelope_cache_control_with_tools(&mut wire_msgs, &mut wire_tools);
         }
-        let eff_max_tokens =
-            effective_openai_max_output_tokens(&self.model, self.max_output_tokens);
+        let base_eff = effective_openai_max_output_tokens(&self.model, self.max_output_tokens);
+        let eff_max_tokens = max_output_override
+            .map(|ov| ov.max(base_eff))
+            .unwrap_or(base_eff);
         let mut body = json!({
             "model": self.model,
             "messages": wire_msgs,

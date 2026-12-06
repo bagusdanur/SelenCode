@@ -369,13 +369,30 @@ impl Provider for AnthropicProvider {
         &self.model
     }
 
+    fn configured_max_output_tokens(&self) -> u32 {
+        self.max_output_tokens
+    }
+
     async fn stream_chat(
         &self,
         msgs: &[Message],
         tools: &[ToolSpec],
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<AssistantReply> {
-        let mut body = build_request(msgs, tools, &self.model, self.max_output_tokens);
+        self.stream_chat_with_max_tokens(msgs, tools, tx, None).await
+    }
+
+    async fn stream_chat_with_max_tokens(
+        &self,
+        msgs: &[Message],
+        tools: &[ToolSpec],
+        tx: mpsc::Sender<StreamEvent>,
+        max_output_override: Option<u32>,
+    ) -> Result<AssistantReply> {
+        let eff_max = max_output_override
+            .map(|ov| ov.max(self.max_output_tokens).min(64_000))
+            .unwrap_or(self.max_output_tokens);
+        let mut body = build_request(msgs, tools, &self.model, eff_max);
         apply_prompt_caching(&mut body);
         let url = format!("{}/v1/messages", self.base_url);
         let est_tokens = crate::agent::context::estimate_tokens(msgs);
