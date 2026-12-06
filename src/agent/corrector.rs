@@ -1715,6 +1715,42 @@ fn compact_cmd_preview(cmd: &str, max_chars: usize) -> String {
     }
 }
 
+fn has_any_inline_interpreter_eval(cmd: &str) -> bool {
+    for part in split_compound_shell_commands(cmd) {
+        for sub in part.split('&') {
+            for stage in sub.split('|') {
+                let st_toks: Vec<String> = normalize_verify_cmd_tokens(stage)
+                    .into_iter()
+                    .skip_while(|t| t.contains('=') && !t.starts_with('-'))
+                    .collect();
+                let Some(first) = st_toks.first().map(String::as_str) else {
+                    continue;
+                };
+                let bin = first.rsplit('/').next().unwrap_or(first);
+                let is_interp = matches!(
+                    bin,
+                    "python"
+                        | "python3"
+                        | "node"
+                        | "nodejs"
+                        | "ruby"
+                        | "perl"
+                        | "deno"
+                        | "bun"
+                        | "sh"
+                        | "bash"
+                        | "dash"
+                        | "zsh"
+                );
+                if is_interp && st_toks.iter().skip(1).any(|t| t == "-c" || t == "-e") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_inline_helper_shell_cmd(cmd: &str) -> bool {
     let toks = normalize_verify_cmd_tokens(cmd);
     let is_node_syntax_check = toks
@@ -1839,14 +1875,18 @@ pub fn classify_verify_failure(
             return VerifyFailureClass::LaunchOrShellError;
         }
     }
-    // Helper inline (`python -c "..."` / `node -e "..."`) yang gagal parse skrip inline-nya sendiri
-    // (mis. akibat kutip shell yang rusak) bukan bukti cacat pada berkas hasil kerja.
-    if is_inline_helper_shell_cmd(cmd) {
+    // Helper inline (`python -c "..."` / `node -e "..."`, termasuk saat dirangkai dengan `&`/`&&`)
+    // yang gagal parse skrip inline-nya sendiri (mis. akibat kutip shell yang rusak) bukan bukti
+    // cacat pada berkas hasil kerja (v0.5.70 + v0.5.72).
+    if has_any_inline_interpreter_eval(cmd) {
         let py_inline_syntax = low.contains("file \"<string>\"")
             && (low.contains("syntaxerror:")
                 || low.contains("indentationerror:")
                 || low.contains("taberror:"));
-        let node_inline_syntax = low.contains("[eval]:") && low.contains("syntaxerror:");
+        let node_inline_syntax = low.contains("syntaxerror:")
+            && (low.contains("[eval]:")
+                || low.contains("invalid or unexpected token")
+                || low.contains("unexpected end of input"));
         if py_inline_syntax || node_inline_syntax {
             return VerifyFailureClass::LaunchOrShellError;
         }
@@ -2217,6 +2257,36 @@ impl VerificationTracker {
                     self.edits_since_last_green_verify = 0;
                 }
                 self.sync_aggregate_verdict();
+            }
+            "browser_exec" => {
+                // v0.5.72: inspeksi/uji langsung di browser headless (`browser_exec`) yang sukses
+                // memuat/mengevaluasi halaman dihitung sebagai kelulusan aspek `RuntimeWeb`
+                // (sehingga menyalip kegagalan probe `curl` lama pada aspek yang sama).
+                let is_close_only = output.contains("Sesi browser ditutup")
+                    && !output.contains("OK:")
+                    && !output.contains("[1]");
+                let has_browser_err = is_error
+                    || output.starts_with("ERROR:")
+                    || output.contains("ERROR: ");
+                if !has_browser_err && !is_close_only && !output.trim().is_empty() {
+                    let now_ts =
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    self.upsert_aspect_record(AspectVerifyRecord {
+                        aspect: VerifyAspect::RuntimeWeb,
+                        cmd: "browser_exec".to_string(),
+                        passed: true,
+                        exit_code: 0,
+                        local_http_failed: false,
+                        key_line: extract_verify_key_line(output),
+                        raw_output: None,
+                        step: (step_1based > 0).then_some(step_1based),
+                        recorded_at: now_ts,
+                    });
+                    self.verified_after_last_edit = true;
+                    self.has_passed_green_verify = true;
+                    self.edits_since_last_green_verify = 0;
+                    self.sync_aggregate_verdict();
+                }
             }
             "run_shell" => {
                 let cmd = args
@@ -2671,6 +2741,55 @@ mod local_http_supersede_tests {
             tracker.last_verify_passed,
             Some(true),
             "cek HTTP lokal 200 OK harus menyalip kegagalan diagnostik curl+ss sebelumnya"
+        );
+    }
+
+    #[test]
+    fn chained_curl_and_node_eval_syntax_error_is_launch_error_and_browser_exec_passes_runtime_web() {
+        let mut tracker = VerificationTracker::new(None);
+        tracker.observe_tool(
+            "edit_file",
+            &json!({"path": "catatan-keuangan/src/lib/SummaryTab.svelte"}),
+            "ok",
+            false,
+        );
+        // 1. Perintah majemuk `curl ... & node -e "..."` kena SyntaxError kutip Windows:
+        //    harus diklasifikasikan `gagal-jalan-di-shell`, BUKAN meracuni vonis GAGAL!
+        tracker.observe_tool_at_step(
+            "run_shell",
+            &json!({"command": "curl -s -o NUL -w \"%{http_code}\" http://127.0.0.1:4400/ & node -e \"console.log('broken)\""}),
+            "exit code: 1\n[eval]:1\nSyntaxError: Invalid or unexpected token\nNode.js v24.15.0",
+            false,
+            20,
+        );
+        assert_ne!(
+            tracker.last_verify_passed,
+            Some(false),
+            "SyntaxError kutip pada node -e berantai tidak boleh meracuni vonis GAGAL"
+        );
+        assert_eq!(tracker.launch_failures.len(), 1);
+
+        // 2. Kegagalan curl HTTP nyata disalip oleh `browser_exec` yang lulus menguji halaman live:
+        tracker.observe_tool_at_step(
+            "run_shell",
+            &json!({"command": "curl -fsS http://127.0.0.1:4400/"}),
+            "exit code: 7\ncurl: (7) Failed to connect",
+            false,
+            21,
+        );
+        assert_eq!(tracker.last_verify_passed, Some(false));
+
+        tracker.observe_tool_at_step(
+            "browser_exec",
+            &json!({"actions": [{"op": "goto", "url": "http://127.0.0.1:4400/"}]}),
+            "[1] OK: goto http://127.0.0.1:4400/",
+            false,
+            22,
+        );
+        assert_eq!(
+            tracker.last_verify_passed,
+            Some(true),
+            "browser_exec yang lulus harus menyalip kegagalan curl pada aspek RuntimeWeb"
         );
     }
 }

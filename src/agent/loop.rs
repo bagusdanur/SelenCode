@@ -10,8 +10,9 @@ use super::context::{
     analyze_token_breakdown, annotate_stale_reads_in_snapshot, auto_outline, build_folder_map,
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cache_aware_proactive_min_reclaim, cap_dynamic_injection, compact_messages_structured,
-    estimate_tokens, expand_at_mentions, head_tail_truncate, needs_compaction,
-    proactive_prune_context_with_archive, proactive_prune_context_with_archive_protecting_turn,
+    compaction_threshold_tokens, estimate_tokens, expand_at_mentions, head_tail_truncate,
+    needs_compaction, proactive_prune_context_with_archive,
+    proactive_prune_context_with_archive_protecting_turn,
     prune_old_skill_results_with_archive_protecting_turn,
     prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
@@ -2146,6 +2147,7 @@ async fn run_turn_inner(
     // agar pemangkasan proaktif menyala berdasarkan ukuran riil, bukan hanya perkiraan kasar.
     let mut last_provider_prompt_tokens: usize = 0;
     let mut last_est_tokens_at_call: usize = 0;
+    let mut last_raw_messages_est_at_call: usize = 0;
     // v0.5.19 Masalah 2 (desain internal SelenCode): landasan histeresis agar prune proaktif tidak
     // memotong prefiks berulang-ulang di setiap panggilan sehingga prompt cache provider tetap menempel.
     let mut proactive_prune_rearm_tokens: usize = 0;
@@ -2257,7 +2259,22 @@ async fn run_turn_inner(
         // ambang pemicu DAN landasan rearm agar prefiks tetap stabil byte-identik di antara gelombang.
         if ctx.tool_budget.proactive_prune_tokens > 0 {
             let est_pre = analyze_token_breakdown(messages, &tools, registry.names().len()).total_tokens();
-            let anchored_tokens = if last_provider_prompt_tokens > 0 {
+            // v0.5.72: pada `lean_resume`, `messages` mentah masih memuat ratusan pesan pra-resume
+            // yang sudah diringkas di `snapshot`. Gunakan delta atas `last_raw_messages_est_at_call`
+            // (bukan membandingkan `messages` mentah dengan `breakdown` snapshot!) agar prune tidak
+            // menyala palsu saat snapshot baru 7k token.
+            let anchored_tokens = if lean_resume {
+                if last_provider_prompt_tokens > 0 {
+                    last_provider_prompt_tokens
+                        .saturating_add(est_pre.saturating_sub(last_raw_messages_est_at_call))
+                } else {
+                    let active_slice = current_turn_start_idx
+                        .map(|ts| &messages[ts.min(messages.len())..])
+                        .unwrap_or(messages.as_slice());
+                    analyze_token_breakdown(active_slice, &tools, registry.names().len())
+                        .total_tokens()
+                }
+            } else if last_provider_prompt_tokens > 0 {
                 est_pre.max(
                     last_provider_prompt_tokens
                         .saturating_add(est_pre.saturating_sub(last_est_tokens_at_call)),
@@ -2325,6 +2342,7 @@ async fn run_turn_inner(
                     last_provider_prompt_tokens =
                         last_provider_prompt_tokens.saturating_sub(pres.reclaimed_tokens);
                     last_est_tokens_at_call = after_est;
+                    last_raw_messages_est_at_call = after_est;
                     // v0.5.41 (port Hermes `rewrite_pruned_rows_in_place` / `commit_compaction`):
                     // bila gelombang prune besar (>= 25 item) membersihkan riwayat panjang, tulis balik
                     // ke SQLite secara atomik agar resume berikutnya tidak mengulang pemangkasan ribuan baris!
@@ -2347,7 +2365,16 @@ async fn run_turn_inner(
             }
         }
         // Kompresi dua tahap: hanya ringkas jika MASIH > 50% sesudah Tahap 1 prune!
-        if needs_compaction(messages, ctx.context_limit_tokens) {
+        // v0.5.72: pada `lean_resume`, ukur berdasarkan ukuran snapshot aktual (`last_provider_prompt_tokens`),
+        // bukan `messages` mentah (yang masih berisi riwayat pra-resume yang sudah diringkas di snapshot),
+        // agar compaction tidak memecah prompt KV cache saat snapshot baru 25–30k token.
+        let should_compact = if lean_resume {
+            let thresh = compaction_threshold_tokens(ctx.context_limit_tokens);
+            thresh > 0 && last_provider_prompt_tokens > thresh
+        } else {
+            needs_compaction(messages, ctx.context_limit_tokens)
+        };
+        if should_compact {
             match &ui {
                 Some(tx) => {
                     let _ = tx
@@ -2366,6 +2393,7 @@ async fn run_turn_inner(
             active_turn_image_strip_offset = 0;
             last_provider_prompt_tokens = 0;
             last_est_tokens_at_call = 0;
+            last_raw_messages_est_at_call = 0;
             dedup.clear_file_reads();
             if let Ok(mut tracker) = ctx.read_tracker.lock() {
                 tracker.reset_generation();
@@ -2472,17 +2500,18 @@ async fn run_turn_inner(
                     .ok()
                     .and_then(|ef| ef.format_for_snapshot());
             }
-            // Pada konteks panjang (>= 12K token), gunakan `turn_frozen_env_facts` agar penemuan
-            // fakta baru di tengah giliran tidak menyisipkan `snapshot[1]` yang memecah 39K+ token
-            // prompt cache riwayat (fakta baru tetap tersimpan di SQLite untuk giliran berikut).
-            let ef_block_for_call = if estimate_tokens(&snapshot) >= 12_000 {
-                turn_frozen_env_facts.clone()
-            } else {
-                ctx.env_facts
+            // v0.5.72 (latch env_facts): di bawah 12K token, perbarui `turn_frozen_env_facts`
+            // agar penemuan awal langsung masuk; begitu melewati 12K, BEKUKAN nilai terakhirnya
+            // (JANGAN kembali mundur ke snapshot kosong langkah 0 yang memutasi `snapshot[1]` dan
+            // memecah 18K+ token KV cache!).
+            if estimate_tokens(&snapshot) < 12_000 {
+                turn_frozen_env_facts = ctx
+                    .env_facts
                     .lock()
                     .ok()
-                    .and_then(|ef| ef.format_for_snapshot())
-            };
+                    .and_then(|ef| ef.format_for_snapshot());
+            }
+            let ef_block_for_call = turn_frozen_env_facts.clone();
             if let Some(ef_block) = ef_block_for_call {
                 volatile_sections.push(format!(
                     "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
@@ -3152,6 +3181,9 @@ async fn run_turn_inner(
             if u.input_tokens > 0 {
                 last_provider_prompt_tokens = u.input_tokens as usize;
                 last_est_tokens_at_call = breakdown.total_tokens();
+                last_raw_messages_est_at_call =
+                    analyze_token_breakdown(messages, &tools, registry.names().len())
+                        .total_tokens();
             }
         }
         // BAGIAN 1 (#4 & #5): catat model aktual yang melayani panggilan & beri tahu user 1x per perpindahan fallback.
@@ -4738,7 +4770,18 @@ async fn run_turn_inner(
         if ctx.tool_budget.proactive_prune_tokens > 0 {
             let est_post =
                 analyze_token_breakdown(messages, &tools, registry.names().len()).total_tokens();
-            let anchored_post = if last_provider_prompt_tokens > 0 {
+            let anchored_post = if lean_resume {
+                if last_provider_prompt_tokens > 0 {
+                    last_provider_prompt_tokens
+                        .saturating_add(est_post.saturating_sub(last_raw_messages_est_at_call))
+                } else {
+                    let active_slice = reanchor_current_turn_user_idx(messages)
+                        .map(|ts| &messages[ts.min(messages.len())..])
+                        .unwrap_or(messages.as_slice());
+                    analyze_token_breakdown(active_slice, &tools, registry.names().len())
+                        .total_tokens()
+                }
+            } else if last_provider_prompt_tokens > 0 {
                 est_post.max(
                     last_provider_prompt_tokens
                         .saturating_add(est_post.saturating_sub(last_est_tokens_at_call)),
@@ -4801,6 +4844,7 @@ async fn run_turn_inner(
                     last_provider_prompt_tokens =
                         last_provider_prompt_tokens.saturating_sub(post_reclaimed);
                     last_est_tokens_at_call = after_est;
+                    last_raw_messages_est_at_call = after_est;
                     if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
                         let _ = store.add_latest_call_pruned_count(sid, post_pruned);
                         if post_pruned >= 25 {

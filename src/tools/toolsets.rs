@@ -117,7 +117,7 @@ pub const EXTENDED_TOOLSETS: &[(&str, &str, &[&str])] = &[
 pub fn activate_toolset_spec() -> ToolSpec {
     ToolSpec {
         name: ACTIVATE_TOOLSET_NAME.to_string(),
-        description: "Aktifkan toolset opsional: fs_list, git_read, verify, git_write, code_nav, lsp, bg, shell_session, visual_preview, browser, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
+        description: "Aktifkan toolset opsional sekaligus (1 panggilan) agar hemat cache: fs_list, git_read, verify, git_write, code_nav, lsp, bg, shell_session, visual_preview, browser, web, cron, plan, skills_view, skills_mem, multi_agent, clarify, history, watch, tg_files, mcp.".to_string(),
         parameters: schema(
             json!({
                 "toolsets": {
