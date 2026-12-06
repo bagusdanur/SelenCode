@@ -1426,7 +1426,7 @@ pub fn is_same_or_broader_verify_cmd(established: &str, candidate: &str) -> bool
         return true;
     }
     // Probe ad-hoc (`python -c ...`, `node -e ...`) tidak pernah boleh menimpa perintah mapan lain!
-    if cand_toks.iter().any(|t| t == "-c" || t == "-e") {
+    if is_inline_helper_shell_cmd(candidate) {
         return false;
     }
     // Perintah majemuk (`npm run check && npm test && npm run build`): terima baik larian ulang
@@ -1717,11 +1717,54 @@ fn compact_cmd_preview(cmd: &str, max_chars: usize) -> String {
 
 fn is_inline_helper_shell_cmd(cmd: &str) -> bool {
     let toks = normalize_verify_cmd_tokens(cmd);
-    let has_eval_flag = toks.iter().any(|t| t == "-c" || t == "-e");
     let is_node_syntax_check = toks
         .windows(2)
         .any(|w| w[0] == "node" && w[1] == "--check");
-    has_eval_flag && !is_node_syntax_check
+    if is_node_syntax_check {
+        return false;
+    }
+    // Hanya anggap probe inline bila interpreter nyata (`python`/`node`/`sh`, dsb.)
+    // dipanggil dengan `-c`/`-e` — BUKAN flag `-c`/`-e` milik utilitas seperti `head -c 300`,
+    // `grep -c`, atau `grep -e` yang menempel pada perintah verifikasi sejati (v0.5.72).
+    let mut saw_interpreter_eval = false;
+    let mut saw_non_probe_verify = false;
+    for part in split_compound_shell_commands(cmd) {
+        if is_local_http_verification_cmd(part) {
+            saw_non_probe_verify = true;
+            continue;
+        }
+        for stage in part.split('|') {
+            let st_toks: Vec<String> = normalize_verify_cmd_tokens(stage)
+                .into_iter()
+                .skip_while(|t| t.contains('=') && !t.starts_with('-'))
+                .collect();
+            let Some(first) = st_toks.first().map(String::as_str) else {
+                continue;
+            };
+            let bin = first.rsplit('/').next().unwrap_or(first);
+            let is_interp = matches!(
+                bin,
+                "python"
+                    | "python3"
+                    | "node"
+                    | "nodejs"
+                    | "ruby"
+                    | "perl"
+                    | "deno"
+                    | "bun"
+                    | "sh"
+                    | "bash"
+                    | "dash"
+                    | "zsh"
+            );
+            if is_interp && st_toks.iter().skip(1).any(|t| t == "-c" || t == "-e") {
+                saw_interpreter_eval = true;
+            } else if verify_runner_family(&st_toks).is_some() {
+                saw_non_probe_verify = true;
+            }
+        }
+    }
+    saw_interpreter_eval && !saw_non_probe_verify
 }
 
 fn line_has_shell_prefix(low_line: &str) -> bool {
