@@ -2311,7 +2311,10 @@ impl VerificationTracker {
                         }
                         let est_toks = normalize_verify_cmd_tokens(&r.cmd);
                         match (verify_runner_family(&est_toks), verify_runner_family(&cand_toks)) {
-                            (Some(ef), Some(cf)) if ef == cf => {
+                            // v0.5.72: cek HTTP lokal (`curl`/`wget`) bukan test-suite bertarget;
+                            // kelulusan `curl http://127.0.0.1:PORT/` yang bersih harus menyalip
+                            // perintah diagnostik majemuk lama (mis. `curl ... | grep ...; ss -ltnp`).
+                            (Some(ef), Some(cf)) if ef == cf && ef != "local_http" => {
                                 !is_same_or_broader_verify_cmd(&r.cmd, &cmd)
                             }
                             _ => false,
@@ -2586,5 +2589,45 @@ impl VerificationTracker {
             "Catatan berkas tes diubah: {}",
             self.edited_test_files.join(", ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod local_http_supersede_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clean_local_http_curl_supersedes_earlier_compound_diagnostic_failure() {
+        let mut tracker = VerificationTracker::new(None);
+        tracker.observe_tool(
+            "edit_file",
+            &json!({"path": "catatan-keuangan/src/app.css"}),
+            "ok",
+            false,
+        );
+        // 1. Perintah diagnostik majemuk gagal karena `ss -ltnp | grep 4400` exit 1 di Termux:
+        tracker.observe_tool_at_step(
+            "run_shell",
+            &json!({"command": "cd ~ && curl -s http://127.0.0.1:4400/src/app.css | grep -n \"after\" | head -20; echo \"=== port/pid ===\"; ss -ltnp 2>/dev/null | grep 4400 || netstat -ltnp 2>/dev/null | grep 4400"}),
+            "exit code: 1\n=== port/pid ===\n",
+            false,
+            10,
+        );
+        assert_eq!(tracker.last_verify_passed, Some(false));
+
+        // 2. Cek HTTP lokal bersih lulus (200 OK): wajib menyalip kegagalan diagnostik tadi!
+        tracker.observe_tool_at_step(
+            "run_shell",
+            &json!({"command": "cd ~ && curl -s -o /dev/null -w \"%{http_code}\\n\" http://127.0.0.1:4400/ ; curl -s http://127.0.0.1:4400/ | head -c 300"}),
+            "exit code: 0\n200\n<!doctype html>\n<html lang=\"id\">",
+            false,
+            11,
+        );
+        assert_eq!(
+            tracker.last_verify_passed,
+            Some(true),
+            "cek HTTP lokal 200 OK harus menyalip kegagalan diagnostik curl+ss sebelumnya"
+        );
     }
 }

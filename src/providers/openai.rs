@@ -344,16 +344,16 @@ fn apply_openai_envelope_cache_control_budget(messages: &mut [Value], max_marker
     }
 }
 
-/// Konversi riwayat pesan internal ke wire JSON OpenAI-compatible (v0.5.50):
+/// Konversi riwayat pesan internal ke wire JSON OpenAI-compatible (v0.5.50 + v0.5.72):
 /// - `Block::Reasoning` diputar ulang (`reasoning_content` & `thought_signature`) HANYA pada
 ///   pesan `Role::Assistant` bertanda `tool_calls` di dalam giliran aktif (`idx > last_user_idx`),
 ///   mengikuti spesifikasi DeepSeek R1/Harness & Hermes `anthropic_thinking_replay.py`.
+/// - `last_user_idx` memakai `reanchor_current_turn_user_idx` (mengabaikan pesan `Role::User`
+///   sintetis seperti `[Lampiran gambar dari read_file: ...]`) agar pembacaan gambar di tengah
+///   giliran tidak menghapus `reasoning_content` sebelumnya dan memecah prompt KV cache.
 /// - Pada giliran lama (`idx < last_user_idx`), blok penalaran otomatis dibuang agar hemat token.
 pub fn messages_to_openai(msgs: &[Message]) -> Vec<Value> {
-    let last_user_idx = msgs
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(0);
+    let last_user_idx = crate::agent::context::reanchor_current_turn_user_idx(msgs).unwrap_or(0);
     let mut out = Vec::new();
     for (idx, m) in msgs.iter().enumerate() {
         match m.role {
@@ -749,5 +749,106 @@ impl Provider for OpenAiProvider {
             finish_reason,
             usage,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_to_openai_preserves_reasoning_across_synthetic_image_attachment() {
+        let msgs = vec![
+            Message::text(Role::System, "sys"),
+            Message::text(Role::User, "giliran lama"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Reasoning {
+                        content: "old-turn-thought".into(),
+                        signature: None,
+                    },
+                    Block::ToolUse {
+                        id: "c0".into(),
+                        name: "read_file".into(),
+                        args: json!({"path": "a.txt"}),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![Block::ToolResult {
+                    id: "c0".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            },
+            Message::text(Role::User, "Lanjutkan perbaikan UI"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Reasoning {
+                        content: "active-turn-thought-before-shot".into(),
+                        signature: None,
+                    },
+                    Block::ToolUse {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        args: json!({"path": "shot-dark.png"}),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![Block::ToolResult {
+                    id: "c1".into(),
+                    content: "gambar dilampirkan".into(),
+                    is_error: false,
+                }],
+            },
+            // Pesan sintetis dari `read_file` gambar di tengah giliran aktif:
+            Message {
+                role: Role::User,
+                content: vec![
+                    Block::Text("[Lampiran gambar dari read_file: shot-dark.png]".into()),
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data_base64: "AAAA".into(),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Reasoning {
+                        content: "active-turn-thought-after-shot".into(),
+                        signature: None,
+                    },
+                    Block::ToolUse {
+                        id: "c2".into(),
+                        name: "edit_file".into(),
+                        args: json!({"path": "app.css"}),
+                    },
+                ],
+            },
+        ];
+
+        let wire = messages_to_openai(&msgs);
+        // Assistant giliran lama (indeks 2): reasoning tetap dibuang agar hemat token.
+        assert!(
+            wire[2].get("reasoning_content").is_none(),
+            "reasoning giliran lama harus dibuang"
+        );
+        // Assistant giliran aktif SEBELUM lampiran gambar sintetis (indeks 5): WAJIB dipertahankan!
+        assert_eq!(
+            wire[5].get("reasoning_content").and_then(|v| v.as_str()),
+            Some("active-turn-thought-before-shot"),
+            "lampiran gambar sintetis tidak boleh menghapus reasoning_content giliran aktif"
+        );
+        // Assistant giliran aktif SESUDAH lampiran gambar sintetis (indeks 8): dipertahankan.
+        assert_eq!(
+            wire[8].get("reasoning_content").and_then(|v| v.as_str()),
+            Some("active-turn-thought-after-shot")
+        );
     }
 }

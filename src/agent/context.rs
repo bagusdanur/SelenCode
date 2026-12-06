@@ -1668,6 +1668,12 @@ fn is_synthetic_user_message(m: &Message) -> bool {
 /// sehingga TUI, Plain REPL, dan `selen web` tidak terus mengirim ulang blob gambar multi-MB tiap langkah.
 pub fn strip_old_image_blocks_in_snapshot(snapshot: &mut [Message], keep_recent_msgs: usize) -> usize {
     let cutoff = snapshot.len().saturating_sub(keep_recent_msgs);
+    strip_image_blocks_before_index(snapshot, cutoff)
+}
+
+/// Pangkas payload `Block::Image` base64 pada seluruh pesan dengan indeks `< cutoff_idx`.
+pub fn strip_image_blocks_before_index(snapshot: &mut [Message], cutoff_idx: usize) -> usize {
+    let cutoff = cutoff_idx.min(snapshot.len());
     let mut stripped = 0usize;
     for msg in &mut snapshot[..cutoff] {
         for block in &mut msg.content {
@@ -1681,6 +1687,75 @@ pub fn strip_old_image_blocks_in_snapshot(snapshot: &mut [Message], keep_recent_
         }
     }
     stripped
+}
+
+/// Pangkas gambar lama secara stabil terhadap prompt KV cache (v0.5.72):
+/// - Seluruh gambar pada giliran SEBELUM giliran user sejati aktif (`idx < turn_start`)
+///   selalu dipangkas secara deterministik sejak langkah pertama giliran baru.
+/// - Di dalam giliran aktif (`idx >= turn_start`), gambar dipertahankan utuh di snapshot agar
+///   prefiks KV cache 100% byte-identik lintas langkah — dan HANYA dipangkas secara episodik
+///   (sekali sapu batch) saat jumlah pesan bergambar aktif melampaui `max_live_images`,
+///   dengan menyisakan `keep_latest_images` gambar terbaru.
+pub fn strip_old_images_cache_stable(
+    snapshot: &mut [Message],
+    active_turn_strip_offset: &mut usize,
+    max_live_images: usize,
+    keep_latest_images: usize,
+) -> usize {
+    if snapshot.is_empty() {
+        return 0;
+    }
+    let turn_start = reanchor_current_turn_user_idx(snapshot).unwrap_or(0);
+    let scan_start = turn_start
+        .saturating_add(*active_turn_strip_offset)
+        .min(snapshot.len());
+    let live_img_idxs: Vec<usize> = snapshot[scan_start..]
+        .iter()
+        .enumerate()
+        .filter_map(|(rel, m)| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, Block::Image { .. }))
+                .then_some(scan_start + rel)
+        })
+        .collect();
+    if live_img_idxs.len() > max_live_images {
+        let keep = keep_latest_images.min(live_img_idxs.len());
+        let new_cutoff = if keep == 0 {
+            snapshot.len()
+        } else {
+            live_img_idxs[live_img_idxs.len() - keep]
+        };
+        *active_turn_strip_offset = new_cutoff.saturating_sub(turn_start);
+    }
+    let cutoff = turn_start
+        .saturating_add(*active_turn_strip_offset)
+        .min(snapshot.len());
+    strip_image_blocks_before_index(snapshot, cutoff)
+}
+
+/// Hitung batas minimum reclaim yang sadar biaya pemecahan prompt KV cache (v0.5.72):
+/// - Pada konteks hangat besar (`>= 20.000` token), jangan memecah KV cache (mis. 45k token)
+///   hanya demi memangkas 4–6k token (biaya uncached ulang langsung > 5× penghematan).
+/// - Mensyaratkan penghematan minimal `max(base_min_reclaim, anchored_tokens / 5)` (20% konteks),
+///   KECUALI ketika konteks masih kecil (`< 20.000`) atau sudah mendekati ambang compaction
+///   (`>= 95% compaction_threshold_tokens`), di mana `base_min_reclaim` tetap dipakai.
+pub fn cache_aware_proactive_min_reclaim(
+    base_min_reclaim: usize,
+    anchored_tokens: usize,
+    context_limit_tokens: usize,
+) -> usize {
+    if anchored_tokens < 20_000 {
+        return base_min_reclaim;
+    }
+    let compaction_thresh = compaction_threshold_tokens(context_limit_tokens);
+    let near_compaction = compaction_thresh > 0
+        && anchored_tokens.saturating_mul(100) >= compaction_thresh.saturating_mul(95);
+    if near_compaction {
+        base_min_reclaim
+    } else {
+        base_min_reclaim.max(anchored_tokens / 5)
+    }
 }
 
 /// Cari ulang indeks baris `Role::User` pembuka giliran aktif (port eksak Hermes
@@ -2820,4 +2895,91 @@ pub fn compact_messages(messages: &[Message]) -> Vec<Message> {
     out.push(Message::text(Role::System, summary));
     out.extend_from_slice(&messages[tail_start..]);
     out
+}
+
+#[cfg(test)]
+mod cache_stability_tests {
+    use super::*;
+
+    fn mk_image_msg(name: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![
+                Block::Text(format!("[Lampiran gambar dari read_file: {name}]")),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                },
+            ],
+        }
+    }
+
+    fn count_live_images(msgs: &[Message]) -> usize {
+        msgs.iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, Block::Image { .. }))
+            .count()
+    }
+
+    #[test]
+    fn strip_old_images_cache_stable_strips_prior_turn_and_batches_active_turn() {
+        let mut history = vec![
+            Message::text(Role::System, "sys"),
+            Message::text(Role::User, "giliran 1"),
+            mk_image_msg("old-shot.png"),
+            Message::text(Role::Assistant, "selesai giliran 1"),
+            Message::text(Role::User, "giliran 2"),
+        ];
+        let mut offset = 0usize;
+
+        // Tambah 6 gambar berturut-turut di giliran aktif: gambar giliran 1 dipangkas,
+        // tapi seluruh 6 gambar giliran aktif tetap utuh & offset tetap 0 (0 cache-bust!).
+        for i in 1..=6 {
+            history.push(mk_image_msg(&format!("shot-{i}.png")));
+            history.push(Message::text(Role::Assistant, format!("cek {i}")));
+            let mut snap = history.clone();
+            let stripped = strip_old_images_cache_stable(&mut snap, &mut offset, 6, 2);
+            assert_eq!(stripped, 1, "hanya 1 gambar dari giliran lama yang dipangkas");
+            assert_eq!(offset, 0, "offset giliran aktif tidak boleh bergeser saat <= 6 gambar");
+            assert_eq!(count_live_images(&snap), i);
+        }
+
+        // Gambar ke-7 masuk -> sapuan episodik tunggal: sisakan 2 gambar terbaru (#6 & #7),
+        // pangkas 5 gambar lama giliran aktif (#1..#5) + 1 gambar giliran 1 = 6 total.
+        history.push(mk_image_msg("shot-7.png"));
+        let mut snap7 = history.clone();
+        let stripped7 = strip_old_images_cache_stable(&mut snap7, &mut offset, 6, 2);
+        assert_eq!(stripped7, 6);
+        assert_eq!(count_live_images(&snap7), 2);
+        let offset_after_sweep = offset;
+        assert!(offset_after_sweep > 0);
+
+        // Gambar ke-8..11 masuk -> offset TETAP stabil (tidak memutasi prefiks lagi!).
+        for i in 8..=11 {
+            history.push(mk_image_msg(&format!("shot-{i}.png")));
+            let mut snap = history.clone();
+            let _ = strip_old_images_cache_stable(&mut snap, &mut offset, 6, 2);
+            assert_eq!(
+                offset, offset_after_sweep,
+                "offset harus tetap beku sampai gelombang >6 berikutnya"
+            );
+            assert_eq!(count_live_images(&snap), 2 + (i - 7));
+        }
+    }
+
+    #[test]
+    fn cache_aware_proactive_min_reclaim_blocks_tiny_prune_on_large_warm_cache() {
+        // Konteks kecil (<20k): tetap hormati base_min_reclaim.
+        assert_eq!(cache_aware_proactive_min_reclaim(1_000, 12_000, 128_000), 1_000);
+
+        // Konteks 45.291 token pada jendela 128k (compaction threshold = 64k):
+        // jangan memecah cache hanya demi 6.110 token — syaratkan minimal 20% (~9.058 token).
+        let req = cache_aware_proactive_min_reclaim(4_096, 45_291, 128_000);
+        assert_eq!(req, 45_291 / 5);
+        assert!(6_110 < req);
+
+        // Dekat ambang compaction (>= 95% dari 64.000 = 60.800): longgarkan kembali ke base 4.096.
+        let near = cache_aware_proactive_min_reclaim(4_096, 61_000, 128_000);
+        assert_eq!(near, 4_096);
+    }
 }

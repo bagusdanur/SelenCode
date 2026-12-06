@@ -9,14 +9,14 @@ use tokio::sync::mpsc;
 use super::context::{
     analyze_token_breakdown, annotate_stale_reads_in_snapshot, auto_outline, build_folder_map,
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
-    cap_dynamic_injection, compact_messages_structured, estimate_tokens, expand_at_mentions,
-    head_tail_truncate, needs_compaction, proactive_prune_context_with_archive,
-    proactive_prune_context_with_archive_protecting_turn,
+    cache_aware_proactive_min_reclaim, cap_dynamic_injection, compact_messages_structured,
+    estimate_tokens, expand_at_mentions, head_tail_truncate, needs_compaction,
+    proactive_prune_context_with_archive, proactive_prune_context_with_archive_protecting_turn,
     prune_old_skill_results_with_archive_protecting_turn,
     prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
     session_archive_dir, spillover_if_needed, spillover_with_preview,
-    strip_old_image_blocks_in_snapshot,
+    strip_old_images_cache_stable,
 };
 use crate::tool_display::{
     build_template_closing_summary_with_status, format_tool_event_from_preview,
@@ -2149,6 +2149,9 @@ async fn run_turn_inner(
     // v0.5.19 Masalah 2 (desain internal SelenCode): landasan histeresis agar prune proaktif tidak
     // memotong prefiks berulang-ulang di setiap panggilan sehingga prompt cache provider tetap menempel.
     let mut proactive_prune_rearm_tokens: usize = 0;
+    // v0.5.72: offset episodik pemangkasan gambar di dalam giliran aktif agar prefiks KV cache
+    // tetap byte-identik saat membaca screenshot tanpa mutasi setiap 2 langkah.
+    let mut active_turn_image_strip_offset: usize = 0;
     // v0.5.19 Masalah 1: pelacak pengulangan perintah verifikasi yang sudah hijau tanpa edit baru.
     let mut green_verify_dedup_hits: usize = 0;
     let mut verified_convergence_stop = false;
@@ -2266,6 +2269,11 @@ async fn run_turn_inner(
                 .tool_budget
                 .proactive_prune_tokens
                 .min((ctx.context_limit_tokens * 45 / 100).max(4_000));
+            let effective_min_reclaim = cache_aware_proactive_min_reclaim(
+                ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                anchored_tokens,
+                ctx.context_limit_tokens,
+            );
             if anchored_tokens >= proactive_trigger
                 && anchored_tokens >= proactive_prune_rearm_tokens
             {
@@ -2275,7 +2283,7 @@ async fn run_turn_inner(
                         &prune_dir,
                         anchored_tokens,
                         proactive_trigger,
-                        ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                        effective_min_reclaim,
                         4,
                         false,
                         Some(ts),
@@ -2286,7 +2294,7 @@ async fn run_turn_inner(
                             &prune_dir,
                             anchored_tokens,
                             proactive_trigger,
-                            ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                            effective_min_reclaim,
                             2,
                             false,
                             Some(ts),
@@ -2355,6 +2363,7 @@ async fn run_turn_inner(
                 let _ = store.replace_session_messages(sid, messages);
             }
             proactive_prune_rearm_tokens = 0;
+            active_turn_image_strip_offset = 0;
             last_provider_prompt_tokens = 0;
             last_est_tokens_at_call = 0;
             dedup.clear_file_reads();
@@ -2417,9 +2426,15 @@ async fn run_turn_inner(
                 annotate_stale_reads_in_snapshot(&mut snap, &turn_read_statuses);
                 snap
             };
-            // v0.5.46: pangkas payload `Block::Image` base64 pada pesan lama di luar 4 pesan terbaru
-            // pada salinan snapshot (melindungi TUI, Plain REPL, & `selen web` dari bloat gambar berulang).
-            let _ = strip_old_image_blocks_in_snapshot(&mut snapshot, 4);
+            // v0.5.46 + v0.5.72: pangkas payload `Block::Image` base64 secara stabil terhadap KV cache —
+            // gambar dari giliran sebelumnya selalu dipangkas sejak langkah 0, sementara gambar di dalam
+            // giliran aktif dipertahankan utuh hingga >6 gambar lalu disapu secara episodik (sisakan 2).
+            let _ = strip_old_images_cache_stable(
+                &mut snapshot,
+                &mut active_turn_image_strip_offset,
+                6,
+                2,
+            );
             // Suntikan kondisional snapshot-only (v0.5.37 + v0.5.51 Prompt Cache Boundary):
             // - Bagian STABIL giliran (`extra_ws`, `turn_frozen_plan_block`, `pending_checkpoint`,
             //   `turn_inject_multistage_directive`, `status_only_turn`) tetap di prefiks `snapshot[0]`
@@ -3019,6 +3034,7 @@ async fn run_turn_inner(
                             if em.pruned_count == 0 {
                                 *messages = compact_messages_structured(messages);
                                 proactive_prune_rearm_tokens = 0;
+                                active_turn_image_strip_offset = 0;
                                 if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
                                     let _ = store.replace_session_messages(sid, messages);
                                 }
@@ -4734,6 +4750,11 @@ async fn run_turn_inner(
                 .tool_budget
                 .proactive_prune_tokens
                 .min((ctx.context_limit_tokens * 45 / 100).max(4_000));
+            let effective_min_reclaim_post = cache_aware_proactive_min_reclaim(
+                ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                anchored_post,
+                ctx.context_limit_tokens,
+            );
             if anchored_post >= proactive_trigger
                 && anchored_post >= proactive_prune_rearm_tokens
             {
@@ -4743,7 +4764,7 @@ async fn run_turn_inner(
                     &prune_dir,
                     anchored_post,
                     proactive_trigger,
-                    ctx.tool_budget.proactive_prune_min_reclaim_tokens,
+                    effective_min_reclaim_post,
                     2,
                     false,
                     active_ts_post,
