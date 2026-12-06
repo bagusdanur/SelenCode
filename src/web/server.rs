@@ -3722,6 +3722,12 @@ async fn handle_chat_stream(
         ask_tx: Some(ask_tx),
     };
 
+    let initial_db_msg_count = clean_sid
+        .as_deref()
+        .and_then(|sid| state.store.load_messages(sid).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
     let exec = Arc::clone(&state.executor);
     let join = tokio::spawn(async move {
         exec.run_chat(chat_req, ev_tx, app_tx).await;
@@ -3731,12 +3737,6 @@ async fn handle_chat_stream(
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (ask_resolved_tx, mut ask_resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
-
-    let initial_db_msg_count = clean_sid
-        .as_deref()
-        .and_then(|sid| state.store.load_messages(sid).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
 
     let run = Arc::new(ActiveRun {
         run_id: run_id.clone(),
@@ -3815,30 +3815,9 @@ async fn handle_chat_stream(
                                 "resumedSessionId": coord_clean_sid,
                                 "source": "selen"
                             });
-                            let need_initial_count = !session_id.is_empty()
-                                && coord_run
-                                    .snap
-                                    .lock()
-                                    .map(|s| {
-                                        s.initial_db_msg_count == 0
-                                            && s.session_id.as_deref() != Some(session_id.as_str())
-                                    })
-                                    .unwrap_or(false);
-                            let loaded_initial_count = if need_initial_count {
-                                coord_state
-                                    .store
-                                    .load_messages(&session_id)
-                                    .map(|m| m.len())
-                                    .unwrap_or(0)
-                            } else {
-                                0
-                            };
                             let seq = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;
                                 if !session_id.is_empty() {
-                                    if need_initial_count && s.initial_db_msg_count == 0 {
-                                        s.initial_db_msg_count = loaded_initial_count;
-                                    }
                                     s.session_id = Some(session_id);
                                 }
                                 s.seq

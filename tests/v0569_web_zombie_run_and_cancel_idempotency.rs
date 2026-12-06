@@ -107,6 +107,7 @@ async fn v0569_z1_background_review_many_stream_chunks_never_deadlocks() {
         .unwrap();
 
     let mut cfg = Config::empty();
+    cfg.aux.review_model = Some("oc/deepseek-v4.1-flash-free".into());
     cfg.review.enabled = true;
     cfg.review.cooldown_mins = 0;
     cfg.review.min_tool_calls = 1;
