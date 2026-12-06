@@ -4757,7 +4757,7 @@ async fn run_turn_inner(
             )
         };
         summary_msgs.push(Message::text(Role::User, closing_prompt));
-        let (stx, _srx) = mpsc::channel::<StreamEvent>(64);
+        let (stx, _) = mpsc::channel::<StreamEvent>(1);
         let p_close = provider.clone();
         let close_timeout_secs = if is_time_budget_checkpoint {
             ctx.turn_deadline
@@ -4859,7 +4859,7 @@ async fn run_turn_inner(
              Tool dimatikan — tulis ringkasan akhir yang ringkas dan faktual (berkas yang dibuat/diubah serta hasil verifikasi yang lulus)."
                 .to_string(),
         ));
-        let (stx, _srx) = mpsc::channel::<StreamEvent>(64);
+        let (stx, _) = mpsc::channel::<StreamEvent>(1);
         let p_close = provider.clone();
         let closing_res = tokio::time::timeout(
             std::time::Duration::from_secs(25),

@@ -206,6 +206,9 @@ struct PendingAskEntry {
 struct RunSnapshot {
     seq: u64,
     session_id: Option<String>,
+    /// Jumlah pesan yang sudah ada di SQLite sebelum giliran run ini menulis balasan asisten baru
+    /// (dipakai `handle_cancel` untuk mencegah duplikasi pesan selesai dengan penanda batal palsu — Z2).
+    initial_db_msg_count: usize,
     text: String,
     reasoning: String,
     plan_steps: Vec<Value>,
@@ -3729,6 +3732,12 @@ async fn handle_chat_stream(
     let (ask_resolved_tx, mut ask_resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
 
+    let initial_db_msg_count = clean_sid
+        .as_deref()
+        .and_then(|sid| state.store.load_messages(sid).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
     let run = Arc::new(ActiveRun {
         run_id: run_id.clone(),
         cwd: cwd.to_string_lossy().to_string(),
@@ -3749,6 +3758,7 @@ async fn handle_chat_stream(
         snap: Mutex::new(RunSnapshot {
             seq: 0,
             session_id: clean_sid.clone(),
+            initial_db_msg_count,
             text: String::new(),
             reasoning: String::new(),
             plan_steps: Vec::new(),
@@ -3805,9 +3815,30 @@ async fn handle_chat_stream(
                                 "resumedSessionId": coord_clean_sid,
                                 "source": "selen"
                             });
+                            let need_initial_count = !session_id.is_empty()
+                                && coord_run
+                                    .snap
+                                    .lock()
+                                    .map(|s| {
+                                        s.initial_db_msg_count == 0
+                                            && s.session_id.as_deref() != Some(session_id.as_str())
+                                    })
+                                    .unwrap_or(false);
+                            let loaded_initial_count = if need_initial_count {
+                                coord_state
+                                    .store
+                                    .load_messages(&session_id)
+                                    .map(|m| m.len())
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
                             let seq = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;
                                 if !session_id.is_empty() {
+                                    if need_initial_count && s.initial_db_msg_count == 0 {
+                                        s.initial_db_msg_count = loaded_initial_count;
+                                    }
                                     s.session_id = Some(session_id);
                                 }
                                 s.seq
@@ -4191,7 +4222,11 @@ async fn handle_chat_stream(
                             break;
                         }
                         None => {
+                            // Z1: begitu kanal `ev_tx` tertutup (executor selesai, kembali lebih awal,
+                            // atau panik), tidak akan ada lagi event/Done — segera hentikan coordinator
+                            // agar run tidak pernah menjadi zombie di `/api/runs/active`.
                             ev_closed = true;
+                            break;
                         }
                     }
                 }
@@ -4333,11 +4368,42 @@ async fn handle_chat_stream(
         }
 
         if !emitted_terminal {
-            if let Ok(mut s) = coord_run.snap.lock() {
+            let sid_opt = coord_run
+                .snap
+                .lock()
+                .ok()
+                .and_then(|s| s.session_id.clone());
+            let mut payload = json!({
+                "type": "error",
+                "runId": coord_run.run_id,
+                "message": "Run berakhir sebelum mengirim sinyal selesai."
+            });
+            if let Some(sid) = sid_opt {
+                payload["sessionId"] = json!(sid);
+                payload["dbSessionId"] = json!(sid);
+            }
+            let frame = if let Ok(mut s) = coord_run.snap.lock() {
+                s.seq += 1;
                 s.finished = true;
                 s.approvals.clear();
                 s.asks.clear();
-            }
+                let f = BroadcastFrame {
+                    seq: s.seq,
+                    event: "error".into(),
+                    payload,
+                    terminal: true,
+                };
+                s.done_frame = Some(f.clone());
+                f
+            } else {
+                BroadcastFrame {
+                    seq: 0,
+                    event: "error".into(),
+                    payload,
+                    terminal: true,
+                }
+            };
+            let _ = coord_run.tx.send(frame);
         }
 
         // Masa tenggang 120 detik setelah selesai agar tab yang baru refresh tetap
@@ -4903,6 +4969,58 @@ fn handle_steer(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpRes
     }))
 }
 
+/// Z2 (v0.5.69): periksa apakah balasan asisten akhir untuk giliran ini SUDAH tersimpan utuh di SQLite
+/// (misalnya ketika `/cancel` tiba di celah sempit sesudah `loop.rs::persist_message` namun sebelum
+/// `WebStreamEvent::Done` diterima coordinator). Mencegah duplikasi pesan tuntas dengan penanda batal palsu.
+fn is_assistant_reply_already_persisted(
+    store: &Store,
+    session_id: &str,
+    initial_db_msg_count: usize,
+    partial_text: &str,
+) -> Option<String> {
+    let trimmed_partial = partial_text.trim();
+    if session_id.trim().is_empty() || trimmed_partial.is_empty() {
+        return None;
+    }
+    let msgs = store.load_messages(session_id).ok()?;
+    if msgs.len() <= initial_db_msg_count {
+        return None;
+    }
+    let last = msgs.last()?;
+    if last.role != Role::Assistant {
+        return None;
+    }
+    // Abaikan pesan asisten perantara yang berisi panggilan tool (itu bukan balasan akhir).
+    if last
+        .content
+        .iter()
+        .any(|b| matches!(b, crate::providers::Block::ToolUse { .. }))
+    {
+        return None;
+    }
+    let db_text = last
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            crate::providers::Block::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let db_trimmed = db_text.trim();
+    if db_trimmed.is_empty() {
+        return None;
+    }
+    if db_trimmed == trimmed_partial
+        || db_trimmed.starts_with(trimmed_partial)
+        || trimmed_partial.starts_with(db_trimmed)
+    {
+        Some(db_text)
+    } else {
+        None
+    }
+}
+
 fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
     let removed = state
         .runs
@@ -4911,6 +5029,27 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
         .and_then(|mut runs| runs.remove(run_id));
     match removed {
         Some(ar) => {
+            // Z2 (v0.5.69): jika run SUDAH tuntas (`s.finished == true`, mis. masih di masa tenggang
+            // 120 detik reattach), cancel WAJIB bersifat idempoten — JANGAN menulis ulang, menggandakan,
+            // atau menempelkan penanda batal palsu ke SQLite.
+            let (already_finished, existing_sid) = ar
+                .snap
+                .lock()
+                .map(|s| (s.finished, s.session_id.clone()))
+                .unwrap_or((false, None));
+            if already_finished {
+                let mut resp_json = json!({
+                    "ok": true,
+                    "cancelled": false,
+                    "alreadyFinished": true
+                });
+                if let Some(sid) = existing_sid.as_deref().filter(|x| !x.is_empty()) {
+                    resp_json["sessionId"] = json!(sid);
+                    resp_json["dbSessionId"] = json!(sid);
+                }
+                return HttpResponse::ok_json(&resp_json);
+            }
+
             ar.abort_exec.abort();
             if let Ok(mut g) = ar.abort_coord.lock() {
                 if let Some(h) = g.take() {
@@ -4918,6 +5057,114 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                 }
             }
             let dur = ar.started_instant.elapsed().as_millis() as u64;
+
+            // Cek apakah balasan asisten akhir SUDAH tersimpan di SQLite (celah race antara
+            // `persist_message` dan `Done`) SEBELUM memutuskan menulis pesan batal parsial.
+            let (sid_opt_pre, initial_count, partial_pre) = ar
+                .snap
+                .lock()
+                .map(|s| (s.session_id.clone(), s.initial_db_msg_count, s.text.clone()))
+                .unwrap_or((None, 0, String::new()));
+            let persisted_final = sid_opt_pre
+                .as_deref()
+                .and_then(|sid| {
+                    is_assistant_reply_already_persisted(&state.store, sid, initial_count, &partial_pre)
+                });
+
+            if let Some(final_db_text) = persisted_final {
+                let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
+                let (tool_events_acc, improvements_acc, files_acc) =
+                    if let Ok(mut s) = ar.snap.lock() {
+                        let snap = &mut *s;
+                        for ev in snap.tool_events.iter_mut() {
+                            if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                                ev["status"] = json!("ok");
+                                snap.seq += 1;
+                                closed_frames.push(BroadcastFrame {
+                                    seq: snap.seq,
+                                    event: "tool_event".into(),
+                                    payload: json!({
+                                        "type": "tool_event",
+                                        "runId": ar.run_id,
+                                        "event": ev.clone()
+                                    }),
+                                    terminal: false,
+                                });
+                            }
+                        }
+                        (
+                            snap.tool_events.clone(),
+                            snap.improvements.clone(),
+                            snap.files.clone(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    };
+                for cf in closed_frames {
+                    let _ = ar.tx.send(cf);
+                }
+                let sid_str = sid_opt_pre.clone().unwrap_or_default();
+                let asst_msg = json!({
+                    "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
+                    "role": "assistant",
+                    "content": final_db_text,
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "model": ar.model,
+                    "provider": ar.provider,
+                    "planMode": ar.plan_mode,
+                    "status": "ok",
+                    "durationMs": dur,
+                    "exitCode": 0,
+                    "toolEvents": tool_events_acc,
+                    "improvements": improvements_acc,
+                    "files": files_acc
+                });
+                let done_payload = json!({
+                    "type": "done",
+                    "runId": ar.run_id,
+                    "sessionId": sid_str,
+                    "dbSessionId": sid_str,
+                    "text": final_db_text,
+                    "assistantMessage": asst_msg,
+                    "exitCode": 0,
+                    "durationMs": dur
+                });
+                let frame = if let Ok(mut s) = ar.snap.lock() {
+                    s.seq += 1;
+                    s.finished = true;
+                    s.approvals.clear();
+                    s.asks.clear();
+                    let f = BroadcastFrame {
+                        seq: s.seq,
+                        event: "done".into(),
+                        payload: done_payload,
+                        terminal: true,
+                    };
+                    s.done_frame = Some(f.clone());
+                    f
+                } else {
+                    BroadcastFrame {
+                        seq: 0,
+                        event: "done".into(),
+                        payload: done_payload,
+                        terminal: true,
+                    }
+                };
+                let _ = ar.tx.send(frame);
+
+                let mut resp_json = json!({
+                    "ok": true,
+                    "cancelled": false,
+                    "alreadyFinished": true,
+                    "durationMs": dur
+                });
+                if !sid_str.is_empty() {
+                    resp_json["sessionId"] = json!(sid_str);
+                    resp_json["dbSessionId"] = json!(sid_str);
+                }
+                return HttpResponse::ok_json(&resp_json);
+            }
+
             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
             let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
                 if let Ok(mut s) = ar.snap.lock() {

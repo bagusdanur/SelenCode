@@ -224,7 +224,7 @@ Aturan KETAT:\n\
     let skill_tool = ManageSkill;
     let specs = vec![skill_tool.spec()];
     let breakdown = analyze_token_breakdown(&review_msgs, &specs, 1);
-    let (tx, _rx) = mpsc::channel::<StreamEvent>(64);
+    let (tx, _) = mpsc::channel::<StreamEvent>(1);
     let reply = provider.stream_chat(&review_msgs, &specs, tx).await?;
 
     if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
@@ -2692,7 +2692,7 @@ pub async fn run_background_review(
             }
         }
 
-        let (tx, _rx) = mpsc::channel::<StreamEvent>(32);
+        let (tx, _) = mpsc::channel::<StreamEvent>(1);
         let reply = match provider.stream_chat(&fork_msgs, &review_tools, tx).await {
             Ok(r) => r,
             Err(e) => {
@@ -3160,7 +3160,7 @@ pub async fn run_background_review(
                         let retry_est = estimate_review_request_tokens(&retry_msgs, &[])
                             .saturating_add(gateway_overhead);
                         if retry_est <= call_cap {
-                            let (rtx, _rrx) = mpsc::channel::<StreamEvent>(16);
+                            let (rtx, _) = mpsc::channel::<StreamEvent>(1);
                             if let Ok(r_reply) = provider.stream_chat(&retry_msgs, &[], rtx).await {
                                 let ru = r_reply.usage.unwrap_or(Usage {
                                     input_tokens: retry_est,

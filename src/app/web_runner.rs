@@ -270,43 +270,42 @@ impl WebChatExecutor for NativeWebExecutor {
 
         match turn_res {
             Ok(final_text) => {
-                if let Some(rev_prov) =
-                    make_review_provider(&cfg_snap, &prov_name, &pcfg, Arc::clone(&provider))
-                {
-                    if let Ok(Some(outcome)) = run_background_review(
-                        rev_prov,
-                        &cfg_snap,
-                        &self.store,
-                        &req.cwd,
-                        &session_id,
-                        &messages,
-                        true,
-                    )
-                    .await
-                    {
-                        if let Some(rep) = outcome.report_message {
-                            let clean = rep
-                                .trim()
-                                .strip_prefix("💾 Selena improvement:")
-                                .map(str::trim)
-                                .unwrap_or_else(|| rep.trim())
-                                .to_string();
-                            let _ = events
-                                .send(WebStreamEvent::Improvement {
-                                    id: format!("imp-live-{}", uuid::Uuid::new_v4().simple()),
-                                    text: clean.clone(),
-                                    raw_line: format!("💾 Selena improvement: {clean}"),
-                                })
-                                .await;
-                        }
-                    }
-                }
+                // Z1 (v0.5.69): kirim `Done` SEGERA setelah giliran utama tuntas agar siklus hidup
+                // run langsung ditutup, `/api/runs/active` kosong dalam milidetik, dan pemilih model
+                // bebas. Selena Improvement (`run_background_review`) dijalankan benar-benar di latar
+                // (`tokio::spawn` dengan timeout keras) agar tidak pernah memblokir/menahan run aktif;
+                // hasil improvement tetap tersimpan di `review_runs` dan menempel inline di bawah pesan pemicu.
                 let _ = events
                     .send(WebStreamEvent::Done {
-                        session_id,
+                        session_id: session_id.clone(),
                         final_text,
                     })
                     .await;
+
+                if let Some(rev_prov) =
+                    make_review_provider(&cfg_snap, &prov_name, &pcfg, Arc::clone(&provider))
+                {
+                    let bg_cfg = cfg_snap.clone();
+                    let bg_store = Arc::clone(&self.store);
+                    let bg_cwd = req.cwd.clone();
+                    let bg_sid = session_id;
+                    let bg_msgs = messages;
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            run_background_review(
+                                rev_prov,
+                                &bg_cfg,
+                                &bg_store,
+                                &bg_cwd,
+                                &bg_sid,
+                                &bg_msgs,
+                                true,
+                            ),
+                        )
+                        .await;
+                    });
+                }
             }
             Err(e) => {
                 let _ = events
