@@ -306,7 +306,8 @@ async fn v0564_review_final_step_blocks_read_only_tools_after_hint() {
     let mut cfg = prod_config("Helbi/deepseek-v4.1-flash-1017");
     cfg.review.enabled = true;
     cfg.review.cooldown_mins = 0;
-    cfg.review.max_tokens = DEFAULT_REVIEW_EVENT_MAX_TOKENS;
+    // Override eksplisit pagu ketat 27.000 untuk memverifikasi blokir tool baca pada langkah terakhir.
+    cfg.review.max_tokens = 27_000;
 
     struct StubbornReadReviewProvider {
         replies: Mutex<Vec<AssistantReply>>,

@@ -10,13 +10,12 @@ use super::context::{
     analyze_token_breakdown, annotate_stale_reads_in_snapshot, auto_outline, build_folder_map,
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cache_aware_proactive_min_reclaim, cap_dynamic_injection, compact_messages_structured,
-    compaction_threshold_tokens, estimate_tokens, expand_at_mentions, head_tail_truncate,
-    needs_compaction, proactive_prune_context_with_archive,
-    proactive_prune_context_with_archive_protecting_turn,
-    prune_old_tool_results_with_archive_protecting_turn,
+    compaction_threshold_tokens_for_model, estimate_tokens, expand_at_mentions, head_tail_truncate,
+    proactive_prune_context_with_archive, proactive_prune_context_with_archive_protecting_turn,
+    proactive_prune_pressure_threshold, prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
-    session_archive_dir, spillover_if_needed, spillover_with_preview,
-    strip_old_images_cache_stable,
+    session_archive_dir, should_use_lean_resume, spillover_if_needed, spillover_with_preview,
+    strip_old_images_cache_stable, DEFAULT_COMPACTION_THRESHOLD_PERCENT,
 };
 use crate::tool_display::{
     build_template_closing_summary_with_status, format_tool_event_from_preview,
@@ -1603,6 +1602,22 @@ fn check_active_turn_skill_dedup(
     None
 }
 
+/// Format baris pelaporan penutup pemakaian token & jumlah panggilan LLM per tugas (`v0.5.76` Butir 5):
+/// pelaporan transparan menggantikan penolakan/pemotongan berbasis angka mati.
+pub fn format_turn_usage_summary_line(calls: usize, usage: &Usage) -> String {
+    let total = usage.input_tokens.saturating_add(usage.output_tokens);
+    let cache_part = if usage.input_tokens > 0 && usage.cache_read_tokens > 0 {
+        let pct = (usage.cache_read_tokens.saturating_mul(100)) / usage.input_tokens;
+        format!(" ({pct}% cache)")
+    } else {
+        String::new()
+    };
+    format!(
+        "✦ Pemakaian tugas: {calls} panggilan · {} in{cache_part} · {} out · total {total} token",
+        usage.input_tokens, usage.output_tokens
+    )
+}
+
 /// Klasifikasi kegagalan panggilan API dalam giliran aktif untuk menentukan jalur pemulihan
 /// (desain internal SelenCode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1843,7 +1858,11 @@ async fn run_turn_inner(
     };
     let eligible_skills =
         crate::skills::filter_skills_for_index(&installed_skills, &skill_filter_ctx);
-    let lean_resume = ctx.is_resumed_session && !messages.is_empty();
+    let provider_max_output_tokens = provider.configured_max_output_tokens() as usize;
+    // v0.5.76 (ekonomi konteks berbasis tekanan ala Hermes): `lean_resume` menilai tekanan terhadap
+    // jendela konteks model aktif (`>= 25%` jendela efektif), bukan aktif tanpa syarat pada konteks longgar!
+    let lean_resume = ctx.is_resumed_session
+        && should_use_lean_resume(messages, ctx.context_limit_tokens, provider_max_output_tokens);
     // Perbaikan 2 (v0.5.11) + Perbaikan 1 (v0.5.13) + v0.5.74: jaring pengaman sempit gerbang skill
     // hanya untuk 2 disiplin inti (`systematic-debugging` & `test-driven-development`) dari daftar
     // `eligible_skills` (menghormati daftar nonaktif & kondisi); instruksi opt-out pengguna selalu menang.
@@ -2139,6 +2158,7 @@ async fn run_turn_inner(
     let mut last_text = String::new();
     let mut turn_usage = Usage::default();
     let mut have_usage = false;
+    let mut turn_llm_calls: usize = 0;
     let mut tool_calls_executed = 0usize;
     let mut skill_touched_in_turn = false;
     let turn_checkpoint_id = if ctx.self_correct && mode == TurnMode::Execute {
@@ -2230,17 +2250,14 @@ async fn run_turn_inner(
         .unwrap_or_else(|| "ephemeral".to_string());
     let prune_dir = session_archive_dir("pruned", &sid_for_archive);
     let mut turn_tool_chars_used = 0usize;
-    // v0.5.17 Masalah 2: JANGAN menggelembungkan pagu output tool per giliran hingga 180.000 char
-    // hanya karena model di atas kertas berjendela 1M (mis. Gemini di 9Router). Skala hanya turun
-    // untuk model kecil (<100k), dan patok batas atas pada `turn_budget_chars` (bawaan 60.000 char).
-    let scaled_turn_budget = if ctx.context_limit_tokens < 100_000 {
-        ((ctx.tool_budget.turn_budget_chars as u128)
-            * (ctx.context_limit_tokens.max(20_000) as u128)
-            / 100_000)
-            .clamp(20_000, ctx.tool_budget.turn_budget_chars.max(20_000) as u128) as usize
-    } else {
-        ctx.tool_budget.turn_budget_chars.clamp(24_000, 60_000)
-    };
+    // v0.5.76 (jaring pengaman patologi berbasis jendela model aktif, bukan pagu sempit 24k–60k):
+    // skalakan anggaran spillover agregat per giliran dari jendela konteks model aktif (min 120.000 char)
+    // agar sesi kerja normal tidak terpotong, sambil tetap menjaga perlindungan bom output patologis.
+    let scaled_turn_budget = ctx
+        .tool_budget
+        .turn_budget_chars
+        .max(ctx.context_limit_tokens.saturating_mul(2))
+        .max(120_000);
     let mut last_step_deduped = 0usize;
     let mut last_announced_fallback_model: Option<String> = None;
     let mut unconfirmed_search_calls: usize = 0;
@@ -2379,10 +2396,11 @@ async fn run_turn_inner(
             } else {
                 est_pre
             };
-            let proactive_trigger = ctx
-                .tool_budget
-                .proactive_prune_tokens
-                .min((ctx.context_limit_tokens * 45 / 100).max(4_000));
+            let proactive_trigger = proactive_prune_pressure_threshold(
+                ctx.context_limit_tokens,
+                provider_max_output_tokens,
+                ctx.tool_budget.proactive_prune_tokens,
+            );
             let effective_min_reclaim = cache_aware_proactive_min_reclaim(
                 ctx.tool_budget.proactive_prune_min_reclaim_tokens,
                 anchored_tokens,
@@ -2462,14 +2480,20 @@ async fn run_turn_inner(
             }
         }
         // Kompresi dua tahap: hanya ringkas jika MASIH > 50% sesudah Tahap 1 prune!
-        // v0.5.72: pada `lean_resume`, ukur berdasarkan ukuran snapshot aktual (`last_provider_prompt_tokens`),
-        // bukan `messages` mentah (yang masih berisi riwayat pra-resume yang sudah diringkas di snapshot),
-        // agar compaction tidak memecah prompt KV cache saat snapshot baru 25–30k token.
-        let should_compact = if lean_resume {
-            let thresh = compaction_threshold_tokens(ctx.context_limit_tokens);
-            thresh > 0 && last_provider_prompt_tokens > thresh
+        // Kompresi dua tahap berbasis tekanan jendela konteks model aktif (`v0.5.76`, port Hermes
+        // `_compute_threshold_tokens`): hanya menyala bila konteks riil melampaui 50% jendela efektif
+        // (`limit - max_output_tokens`), tanpa angka mati `.min(200_000)`.
+        let compaction_thresh = compaction_threshold_tokens_for_model(
+            ctx.context_limit_tokens,
+            provider_max_output_tokens,
+            DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+        );
+        let should_compact = if compaction_thresh == 0 {
+            false
+        } else if lean_resume {
+            last_provider_prompt_tokens > compaction_thresh
         } else {
-            needs_compaction(messages, ctx.context_limit_tokens)
+            estimate_tokens(messages) > compaction_thresh
         };
         if should_compact {
             match &ui {
@@ -3333,6 +3357,7 @@ async fn run_turn_inner(
             });
         }
         last_step_deduped = 0;
+        turn_llm_calls = turn_llm_calls.saturating_add(1);
         if let Some(u) = reply.usage {
             turn_usage.input_tokens += u.input_tokens;
             turn_usage.output_tokens += u.output_tokens;
@@ -3843,6 +3868,15 @@ async fn run_turn_inner(
                 }
             }
             let _ = (tool_calls_executed, skill_touched_in_turn);
+            if turn_llm_calls > 0 && have_usage {
+                let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
+                match &ui {
+                    Some(tx) => {
+                        let _ = tx.send(UiEvent::Info(usage_line)).await;
+                    }
+                    None => eprintln!("[selen] {usage_line}"),
+                }
+            }
             if let Some(tx) = &ui {
                 let reported = reply
                     .usage
@@ -5020,10 +5054,11 @@ async fn run_turn_inner(
             } else {
                 est_post
             };
-            let proactive_trigger = ctx
-                .tool_budget
-                .proactive_prune_tokens
-                .min((ctx.context_limit_tokens * 45 / 100).max(4_000));
+            let proactive_trigger = proactive_prune_pressure_threshold(
+                ctx.context_limit_tokens,
+                provider_max_output_tokens,
+                ctx.tool_budget.proactive_prune_tokens,
+            );
             let effective_min_reclaim_post = cache_aware_proactive_min_reclaim(
                 ctx.tool_budget.proactive_prune_min_reclaim_tokens,
                 anchored_post,
@@ -5488,6 +5523,15 @@ async fn run_turn_inner(
             }
         }
     }
+    if turn_llm_calls > 0 && have_usage {
+        let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
+        match &ui {
+            Some(tx) => {
+                let _ = tx.send(UiEvent::Info(usage_line)).await;
+            }
+            None => eprintln!("[selen] {usage_line}"),
+        }
+    }
     if let Some(tx) = &ui {
         let _ = tx
             .send(UiEvent::TurnDone {
@@ -5600,9 +5644,10 @@ fn shape_tool_output(
     shaped
 }
 
-/// Potong hasil tool agar konteks tidak meledak (16KB, aman UTF-8).
+/// Potong hasil tool ekstrem sebagai jaring pengaman patologi (64KB, aman UTF-8; hasil > 50KB
+/// sudah diarsipkan penuh lebih dulu oleh `spillover_if_needed`, `v0.5.76`).
 fn truncate(s: String) -> String {
-    const MAX: usize = 16 * 1024;
+    const MAX: usize = 64 * 1024;
     if s.len() <= MAX {
         s
     } else {
@@ -5612,7 +5657,7 @@ fn truncate(s: String) -> String {
         }
         let mut cut = s;
         cut.truncate(end);
-        cut.push_str("\n... (hasil dipotong 16KB)");
+        cut.push_str("\n... (hasil dipotong 64KB)");
         cut
     }
 }

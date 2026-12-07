@@ -634,5 +634,11 @@ pub(crate) async fn interactive_plain(
             }
         }
     }
+    if let Ok(rows) = s.store.usage_by_model(&s.session_id) {
+        let total_calls: usize = rows.iter().map(|r| r.calls).sum();
+        if total_calls > 0 {
+            println!("[Ringkasan penutup — {}]", s.usage_line());
+        }
+    }
     Ok(())
 }

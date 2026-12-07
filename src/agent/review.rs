@@ -36,12 +36,49 @@ use tokio::sync::mpsc;
 
 /// Jumlah minimum panggilan tool untuk helper review manual lama (kompatibilitas mundur tes).
 pub const AUTO_REVIEW_MIN_TOOLS: usize = 6;
-/// Pagu keras maksimum token input per panggilan review/fork (Addendum v0.5.36 / v0.5.39: naik 5.000 -> 9.000).
-pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 9_000;
-/// Pagu bawaan total token per event review/fork (3 × 9.000 = 27.000; menjaga fork tetap berbatas).
-pub const DEFAULT_REVIEW_EVENT_MAX_TOKENS: u64 = 27_000;
-/// Batas langkah maksimum fork review berperkakas dalam satu peristiwa review (v0.5.36).
-pub const MAX_REVIEW_FORK_STEPS: usize = 6;
+/// Fraksi jendela konteks model review untuk pagu pengaman patologi per event (port eksak Hermes
+/// `agent/background_review.py:257`, `_REVIEW_INPUT_CONTEXT_FRACTION = 0.75`, `v0.5.76`).
+pub const REVIEW_INPUT_CONTEXT_FRACTION_PCT: u64 = 75;
+/// Langit-langit patologi keras agregat input per event review (port eksak Hermes
+/// `agent/background_review.py:256`, `_REVIEW_MAX_INPUT_TOKENS_CAP = 600_000`, `v0.5.76`).
+pub const REVIEW_MAX_INPUT_TOKENS_CAP: u64 = 600_000;
+/// Jaring pengaman patologi per panggilan review (75% dari jendela 128k; bukan lagi pagu ketat 9.000
+/// yang mematikan siklus review wajar, `v0.5.76`).
+pub const MAX_REVIEW_CALL_INPUT_TOKENS: u64 = 96_000;
+/// Nilai bawaan pagu total per event review saat jendela model tak dikenal / mode otomatis berbasis
+/// tekanan jendela model aktif (port eksak Hermes `agent/background_review.py:258`,
+/// `_REVIEW_MAX_INPUT_TOKENS_FALLBACK = 120_000`, `v0.5.76`).
+pub const DEFAULT_REVIEW_EVENT_MAX_TOKENS: u64 = 120_000;
+/// Batas iterasi maksimum fork review berperkakas dalam satu peristiwa review (port eksak Hermes
+/// `agent/background_review.py:249`, `_REVIEW_MAX_ITERATIONS = 16`, `v0.5.76`).
+pub const MAX_REVIEW_FORK_STEPS: usize = 16;
+
+/// Hitung `(event_budget, call_cap)` fork review berbasis tekanan jendela konteks model aktif
+/// (`v0.5.76`, port Hermes `agent/background_review.py::_context_derived_review_input_budget`):
+/// - Bila `configured_max_tokens == 0` atau sama dengan default (`DEFAULT_REVIEW_EVENT_MAX_TOKENS`),
+///   turunkan otomatis dari `75%` jendela konteks model review aktif (capped `600_000`), dengan
+///   `call_cap` = `75%` dari anggaran event (min 16.000) sehingga pekerjaan review normal tidak pernah
+///   mati prematur di pagu 9.000/27.000.
+/// - Bila pengguna/tes menyetel nilai kustom eksplisit lain, hormati nilai tersebut secara deterministik.
+pub fn review_context_derived_budget(model_name: &str, configured_max_tokens: u64) -> (u64, u64) {
+    if configured_max_tokens > 0 && configured_max_tokens != DEFAULT_REVIEW_EVENT_MAX_TOKENS {
+        let ev = configured_max_tokens.max(1_000);
+        let call = ev.min(MAX_REVIEW_CALL_INPUT_TOKENS);
+        return (ev, call);
+    }
+    let ctx_win = crate::agent::context::infer_context_limit_tokens(model_name) as u64;
+    let derived_event = if ctx_win > 0 {
+        ctx_win
+            .saturating_mul(REVIEW_INPUT_CONTEXT_FRACTION_PCT)
+            / 100
+    } else {
+        DEFAULT_REVIEW_EVENT_MAX_TOKENS
+    }
+    .clamp(16_000, REVIEW_MAX_INPUT_TOKENS_CAP);
+    let derived_call = (derived_event.saturating_mul(75) / 100)
+        .clamp(16_000, REVIEW_MAX_INPUT_TOKENS_CAP);
+    (derived_event, derived_call)
+}
 
 /// Penanda deterministik pada panggilan terakhir review yang masih muat dalam pagu `max_tokens`
 /// agar model langsung menulis perubahan (`memory`/`skill_manage`) atau menutup bersih
@@ -1162,9 +1199,12 @@ pub fn build_pruned_review_prompt_with_reads_for_session(
     };
 
     // Tahapan pemangkasan progresif sampai TOTAL request (System beku + User) <= target_budget.
-    // v0.5.39 (Addendum 9.000/panggilan): dua tahap awal yang lebih kaya menampung transkrip panjang
-    // & skill lebih utuh, lalu menyusut bertahap bila pagu atau overhead gateway lebih sempit.
+    // v0.5.76 (berbasis tekanan jendela model aktif): tahap awal menyediakan isi skill penuh &
+    // transkrip kaya tanpa mencekik review normal; hanya menyusut bertahap bila pengguna/tes
+    // memasang batas sempit atau mendekati jendela konteks.
     let stages: &[(usize, usize, usize, usize, usize, bool, bool)] = &[
+        (8000, 16000, 3, 4000, 24000, false, false),
+        (4000, 8000, 3, 2400, 14000, false, false),
         (1600, 2800, 3, 1200, 7500, false, false),
         (1200, 2000, 3, 900, 4800, false, false),
         (900, 1200, 3, 700, 2600, false, false),
@@ -1609,9 +1649,9 @@ fn compact_fork_tool_results(fork_msgs: &mut [Message]) {
         }
         for b in &mut msg.content {
             if let Block::ToolResult { content, .. } = b {
-                if content.chars().count() > 260 {
-                    let head: String = content.chars().take(240).collect();
-                    *content = format!("{head}… [diringkas]");
+                if content.chars().count() > 1_800 {
+                    let head: String = content.chars().take(1_600).collect();
+                    *content = format!("{head}… [diringkas karena tekanan konteks fork]");
                 }
             }
         }
@@ -1739,7 +1779,10 @@ fn execute_review_fork_tool(
                             read_skill_paths.insert(ref_full);
                         }
                         let safe = redact_secrets(&content);
-                        let cut: String = safe.chars().take(2_200).collect();
+                        let cut: String = safe
+                            .chars()
+                            .take(crate::tools::skill::SKILL_VIEW_PAGE_MAX_CHARS)
+                            .collect();
                         (
                             format!("[Skill `{}` ({}) — `{rel}`]\n{cut}", info.name, info.scope),
                             false,
@@ -1758,7 +1801,10 @@ fn execute_review_fork_tool(
                         read_skill_paths.insert(canon);
                         read_skill_paths.insert(info.path.clone());
                         let safe = redact_secrets(&content);
-                        let cut: String = safe.chars().take(2_200).collect();
+                        let cut: String = safe
+                            .chars()
+                            .take(crate::tools::skill::SKILL_VIEW_PAGE_MAX_CHARS)
+                            .collect();
                         let refs_line = if refs.is_empty() {
                             String::new()
                         } else {
@@ -2606,9 +2652,8 @@ pub async fn run_background_review(
         return Ok(None);
     }
 
-    let max_tokens = cfg.review.max_tokens.max(1000);
-    let call_cap = max_tokens.min(MAX_REVIEW_CALL_INPUT_TOKENS);
     let model_name = provider.model_name().to_string();
+    let (max_tokens, call_cap) = review_context_derived_budget(&model_name, cfg.review.max_tokens);
     let gateway_overhead = provider_base_overhead_tokens(&model_name);
     let review_tools = review_fork_tool_specs();
     let tools_est = estimate_review_request_tokens(&[], &review_tools);

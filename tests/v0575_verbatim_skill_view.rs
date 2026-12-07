@@ -950,18 +950,20 @@ async fn addendum_fresh_103_skill_index_has_60_char_descriptions_while_lean_resu
         "sesi segar wajib memuat deskripsi frontmatter di indeks: {fresh_sys}"
     );
 
-    // Sesi lean_resume (`is_resumed_session = true` + memiliki giliran sebelumnya)
+    // Sesi lean_resume (`is_resumed_session = true` + tekanan riwayat >= 25% jendela model aktif, v0.5.76)
     let mut ctx_resume = Ctx::new(dir.clone(), true);
     ctx_resume.is_resumed_session = true;
+    ctx_resume.context_limit_tokens = 4_000;
     let prov_resume = Arc::new(ScriptedProvider::new(vec![AssistantReply {
         text: "Lanjut.".into(),
         tool_calls: vec![],
         finish_reason: Some("stop".into()),
         usage: None,
     }]));
+    let heavy_prior = "riwayat pekerjaan sebelumnya yang cukup panjang untuk melewati tekanan lean_resume ".repeat(65);
     let mut resume_msgs = vec![
         Message::text(Role::System, "sys lama"),
-        Message::text(Role::User, "halo sebelumnya"),
+        Message::text(Role::User, format!("halo sebelumnya: {heavy_prior}")),
         Message::text(Role::Assistant, "siap sebelumnya"),
     ];
     let _ = run_turn_mode(

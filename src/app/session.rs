@@ -1736,9 +1736,21 @@ impl Session {
 
     /// Ringkasan token sesi + estimasi biaya bila harga dikonfigurasi.
     pub(crate) fn usage_line(&self) -> String {
-        match self.store.total_usage(&self.session_id) {
-            Ok((i, o)) => {
-                let mut s = format!("token sesi ini: {i} in / {o} out");
+        match self.store.usage_by_model(&self.session_id) {
+            Ok(rows) => {
+                let calls: usize = rows.iter().map(|r| r.calls).sum();
+                let i: u64 = rows.iter().map(|r| r.input_tokens).sum();
+                let o: u64 = rows.iter().map(|r| r.output_tokens).sum();
+                let cr: u64 = rows.iter().map(|r| r.cache_read_tokens).sum();
+                let total = i.saturating_add(o);
+                let cache_part = if i > 0 && cr > 0 {
+                    format!(" ({}% cache)", cr.saturating_mul(100) / i)
+                } else {
+                    String::new()
+                };
+                let mut s = format!(
+                    "sesi ini: {calls} panggilan · {i} in{cache_part} / {o} out · total {total} token"
+                );
                 if let (Some(pin), Some(pout)) = (self.pcfg.price_in, self.pcfg.price_out) {
                     let cost = (i as f64 / 1_000_000.0) * pin + (o as f64 / 1_000_000.0) * pout;
                     s.push_str(&format!(" · estimasi biaya ${cost:.4}"));

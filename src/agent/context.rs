@@ -1777,21 +1777,26 @@ pub fn strip_old_images_cache_stable(
     strip_image_blocks_before_index(snapshot, cutoff)
 }
 
-/// Hitung batas minimum reclaim yang sadar biaya pemecahan prompt KV cache (v0.5.72):
-/// - Pada konteks hangat besar (`>= 20.000` token), jangan memecah KV cache (mis. 45k token)
-///   hanya demi memangkas 4–6k token (biaya uncached ulang langsung > 5× penghematan).
+/// Hitung batas minimum reclaim yang sadar biaya pemecahan prompt KV cache (`v0.5.72`–`v0.5.76`):
+/// - Pada konteks hangat (`>= min(20.000, compaction_thresh / 3)`), jangan memecah KV cache
+///   hanya demi memangkas sedikit token (biaya uncached ulang langsung > 5× penghematan).
 /// - Mensyaratkan penghematan minimal `max(base_min_reclaim, anchored_tokens / 5)` (20% konteks),
-///   KECUALI ketika konteks masih kecil (`< 20.000`) atau sudah mendekati ambang compaction
+///   KECUALI ketika konteks masih kecil atau sudah mendekati ambang compaction
 ///   (`>= 95% compaction_threshold_tokens`), di mana `base_min_reclaim` tetap dipakai.
 pub fn cache_aware_proactive_min_reclaim(
     base_min_reclaim: usize,
     anchored_tokens: usize,
     context_limit_tokens: usize,
 ) -> usize {
-    if anchored_tokens < 20_000 {
+    let compaction_thresh = compaction_threshold_tokens(context_limit_tokens);
+    let warm_floor = if compaction_thresh > 0 {
+        (compaction_thresh / 3).min(20_000).max(4_000)
+    } else {
+        20_000
+    };
+    if anchored_tokens < warm_floor {
         return base_min_reclaim;
     }
-    let compaction_thresh = compaction_threshold_tokens(context_limit_tokens);
     let near_compaction = compaction_thresh > 0
         && anchored_tokens.saturating_mul(100) >= compaction_thresh.saturating_mul(95);
     if near_compaction {
@@ -2928,21 +2933,96 @@ impl AuxCooldownState {
     }
 }
 
-/// Ambang token compaction untuk batas konteks `limit_tokens` (Masalah 4 v0.5.20):
-/// mengikuti rasio 50% terstruktur (`agent/context_compressor.py:2663`, `threshold_percent = 0.50`)
-/// tanpa memotong prematur di 48.000 token pada model berjendela jumbo (200k–1M) agar prefiks
-/// prompt cache tetap utuh sepanjang sesi bangun aplikasi; dipatok aman di maks 200.000 token
-/// agar payload proxy/router tetap terkendali.
-pub fn compaction_threshold_tokens(limit_tokens: usize) -> usize {
+/// Fraksi bawaan jendela konteks efektif untuk pemicu compaction berbasis tekanan
+/// (port eksak Hermes `agent/context_compressor.py:2803`, `threshold_percent = 0.50`, `v0.5.76`).
+pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: f64 = 0.50;
+
+/// Nilai bawaan `ToolBudgetCfg::proactive_prune_tokens` yang menandakan mode otomatis berbasis
+/// tekanan jendela model aktif (`85%` dari ambang compaction model, `v0.5.76`).
+pub const PROACTIVE_PRUNE_DEFAULT_SENTINEL: usize = 96_000;
+
+/// Ambang token compaction berbasis tekanan murni terhadap jendela konteks model aktif (`v0.5.76`,
+/// port Hermes `agent/context_compressor.py::_compute_threshold_tokens`):
+/// - Mengurangi reservasi `max_output_tokens` dari jendela mentah (bila `< 50%` jendela) agar
+///   jendela kecil tidak menabrak 400 provider sebelum compaction sempat menyala.
+/// - Menerapkan fraksi `threshold_percent` (bawaan `0.50`) TANPA angka mati `.min(200_000)` sehingga
+///   model 1M benar-benar memakai jendela 1M (~500k) dan model 128k memakai ~56k–64k secara proporsional.
+pub fn compaction_threshold_tokens_for_model(
+    limit_tokens: usize,
+    max_output_tokens: usize,
+    threshold_percent: f64,
+) -> usize {
     if limit_tokens == 0 {
         return 0;
     }
-    (limit_tokens * 50 / 100)
-        .min(200_000)
-        .max(limit_tokens.min(10))
+    let effective_window = if max_output_tokens > 0 && max_output_tokens.saturating_mul(2) < limit_tokens {
+        limit_tokens - max_output_tokens
+    } else {
+        limit_tokens
+    };
+    let pct = threshold_percent.clamp(0.10, 0.90);
+    let raw = ((effective_window as f64) * pct).floor() as usize;
+    let upper_guard = (effective_window * 85 / 100).max(1);
+    raw.min(upper_guard).max(limit_tokens.min(10))
 }
 
-/// Compaction memicu pada 50% batas konteks (Tahap 5 terstruktur , maks 200.000 token untuk model jumbo).
+/// Ambang token compaction berbasis tekanan untuk jendela konteks `limit_tokens` (`v0.5.76`):
+/// fraksi 50% murni dari jendela model aktif tanpa angka mati `.min(200_000)`.
+pub fn compaction_threshold_tokens(limit_tokens: usize) -> usize {
+    compaction_threshold_tokens_for_model(limit_tokens, 0, DEFAULT_COMPACTION_THRESHOLD_PERCENT)
+}
+
+/// Ambang pemicu prune proaktif berbasis tekanan terhadap jendela model aktif (`v0.5.76`):
+/// - `configured_override == 0` -> nonaktif (`0`, menghormati opt-out eksplisit).
+/// - `configured_override == PROACTIVE_PRUNE_DEFAULT_SENTINEL` (default bawaan) -> `85%` dari ambang
+///   compaction model aktif (~42.5% jendela efektif), sehingga tidak pernah memangkas pada konteks
+///   yang masih longgar (mis. 96k di model 1M).
+/// - Nilai eksplisit lain di config -> dipakai sebagai override pengguna (terjepit aman <= 90% ambang compaction).
+pub fn proactive_prune_pressure_threshold(
+    limit_tokens: usize,
+    max_output_tokens: usize,
+    configured_override: usize,
+) -> usize {
+    if configured_override == 0 || limit_tokens == 0 {
+        return 0;
+    }
+    let compaction_thresh = compaction_threshold_tokens_for_model(
+        limit_tokens,
+        max_output_tokens,
+        DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+    );
+    let pressure_trigger = (compaction_thresh * 85 / 100).max(limit_tokens.min(10));
+    if configured_override == PROACTIVE_PRUNE_DEFAULT_SENTINEL {
+        pressure_trigger
+    } else {
+        configured_override.min((compaction_thresh * 90 / 100).max(configured_override.min(4_000)))
+    }
+}
+
+/// Tentukan apakah sesi resume perlu mengaktifkan pemadatan `lean_resume` berdasarkan tekanan
+/// terhadap jendela konteks model aktif (`v0.5.76`, bukan angka mati):
+/// - Aktif hanya bila estimasi riwayat sesi >= `50%` dari ambang compaction model aktif (~25% jendela
+///   efektif: mis. ~28k tok pada model 128k, ~46k tok pada 200k, ~258k tok pada 1M).
+/// - Selama konteks masih longgar di bawah tekanan tersebut, sesi resume melanjutkan riwayat penuh
+///   beserta indeks skill berdeskripsi tanpa pengetatan prematur.
+pub fn should_use_lean_resume(
+    messages: &[Message],
+    limit_tokens: usize,
+    max_output_tokens: usize,
+) -> bool {
+    if messages.is_empty() || limit_tokens == 0 {
+        return false;
+    }
+    let compaction_thresh = compaction_threshold_tokens_for_model(
+        limit_tokens,
+        max_output_tokens,
+        DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+    );
+    let lean_pressure = (compaction_thresh / 2).max(1);
+    estimate_tokens(messages) >= lean_pressure
+}
+
+/// Compaction memicu berdasarkan tekanan 50% jendela konteks model aktif (`v0.5.76`).
 pub fn needs_compaction(messages: &[Message], limit_tokens: usize) -> bool {
     if limit_tokens == 0 {
         return false;

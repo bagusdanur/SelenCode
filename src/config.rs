@@ -623,10 +623,10 @@ fn default_spillover_chars() -> usize {
     50_000
 }
 fn default_turn_budget_chars() -> usize {
-    60_000
+    240_000
 }
 fn default_dynamic_inject_max_tokens() -> usize {
-    1_500
+    4_000
 }
 fn default_file_read_max_chars() -> usize {
     crate::tools::file::DEFAULT_FILE_READ_MAX_CHARS

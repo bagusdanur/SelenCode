@@ -671,11 +671,11 @@ async fn m3_skip_rereading_own_written_files_and_nudge_targeted_edit_on_large_fi
 
 #[tokio::test]
 async fn m4_large_context_preserves_cache_prefix_without_premature_prune_or_compaction() {
-    // 1. Ambang bawaan baru mencegah cache break prematur di sesi bangun 30k–80k token pada jendela 1M
+    // 1. v0.5.76: ambang compaction murni berbasis tekanan 50% jendela model aktif tanpa angka mati `.min(200_000)`
     let tb = ToolBudgetCfg::default();
     assert_eq!(tb.proactive_prune_tokens, 96_000);
     assert_eq!(tb.proactive_prune_min_reclaim_tokens, 4_096);
-    assert_eq!(compaction_threshold_tokens(1_048_576), 200_000);
+    assert_eq!(compaction_threshold_tokens(1_048_576), 524_288);
     assert_eq!(compaction_threshold_tokens(100_000), 50_000);
     assert_eq!(compaction_threshold_tokens(64_000), 32_000);
 

@@ -359,9 +359,11 @@ fn hermes_lean_tail_6_rounds_bounds_marathon_turn() {
 async fn addendum_review_9000_rich_transcript_completes_patch_with_ag_overhead() {
     let _guard = env_lock().lock().await;
 
-    assert_eq!(MAX_REVIEW_CALL_INPUT_TOKENS, 9_000);
-    assert_eq!(DEFAULT_REVIEW_EVENT_MAX_TOKENS, 27_000);
-    assert_eq!(ReviewCfg::default().max_tokens, 27_000);
+    // v0.5.76: pagu review kini berbasis tekanan jendela model aktif (Hermes 75% jendela / fallback 120k,
+    // langit-langit patologi 96k/call) agar siklus review wajar tidak mati di angka 9.000/27.000.
+    assert_eq!(MAX_REVIEW_CALL_INPUT_TOKENS, 96_000);
+    assert_eq!(DEFAULT_REVIEW_EVENT_MAX_TOKENS, 120_000);
+    assert_eq!(ReviewCfg::default().max_tokens, 120_000);
 
     let data_root = temp_dir("rev9k_data");
     let proj_dir = temp_dir("rev9k_proj");

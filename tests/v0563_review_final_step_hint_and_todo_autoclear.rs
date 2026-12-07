@@ -139,11 +139,12 @@ impl WebChatExecutor for NoopExecutor {
 
 #[test]
 fn v0563_should_inject_review_final_step_hint_unit_matrix() {
+    const TIGHT_BUDGET: u64 = 27_000;
     // 1. Bila perubahan sudah ditulis -> jangan pernah injeksi hint lagi.
     assert!(!should_inject_review_final_step_hint(
         20_000,
         6_000,
-        DEFAULT_REVIEW_EVENT_MAX_TOKENS,
+        TIGHT_BUDGET,
         2,
         true
     ));
@@ -152,7 +153,7 @@ fn v0563_should_inject_review_final_step_hint_unit_matrix() {
     assert!(!should_inject_review_final_step_hint(
         4_774,
         5_500,
-        DEFAULT_REVIEW_EVENT_MAX_TOKENS,
+        TIGHT_BUDGET,
         0,
         false
     ));
@@ -162,7 +163,7 @@ fn v0563_should_inject_review_final_step_hint_unit_matrix() {
     assert!(should_inject_review_final_step_hint(
         10_351,
         8_300,
-        DEFAULT_REVIEW_EVENT_MAX_TOKENS,
+        TIGHT_BUDGET,
         1,
         false
     ));
@@ -171,7 +172,7 @@ fn v0563_should_inject_review_final_step_hint_unit_matrix() {
     assert!(should_inject_review_final_step_hint(
         14_949,
         8_900,
-        DEFAULT_REVIEW_EVENT_MAX_TOKENS,
+        TIGHT_BUDGET,
         1,
         false
     ));
@@ -222,7 +223,8 @@ async fn v0563_review_final_step_hint_injects_on_penultimate_budget_and_commits_
     let mut cfg = prod_config("oc/deepseek-v4.1-flash-free");
     cfg.review.enabled = true;
     cfg.review.cooldown_mins = 0;
-    cfg.review.max_tokens = DEFAULT_REVIEW_EVENT_MAX_TOKENS;
+    // Override eksplisit pagu ketat 27.000 untuk menguji injeksi sinyal langkah terakhir.
+    cfg.review.max_tokens = 27_000;
 
     // Simulasikan pola Termux #3:
     // - Call #1 (step 0): membaca `skills_list` (7.800 + 200 = 8.000 token -> sisa longgar, belum ada hint)
