@@ -66,7 +66,7 @@ pub fn review_context_derived_budget(model_name: &str, configured_max_tokens: u6
         let call = ev.min(MAX_REVIEW_CALL_INPUT_TOKENS);
         return (ev, call);
     }
-    let ctx_win = crate::agent::context::infer_context_limit_tokens(model_name) as u64;
+    let ctx_win = crate::agent::context::infer_model_context_limit(model_name) as u64;
     let derived_event = if ctx_win > 0 {
         ctx_win
             .saturating_mul(REVIEW_INPUT_CONTEXT_FRACTION_PCT)
