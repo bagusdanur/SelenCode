@@ -3925,7 +3925,7 @@ async fn handle_chat_stream(
     )));
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (ask_resolved_tx, mut ask_resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
-    let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
+    let (tx, rx) = broadcast::channel::<BroadcastFrame>(2048);
 
     let run = Arc::new(ActiveRun {
         run_id: run_id.clone(),
