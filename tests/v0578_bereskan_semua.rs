@@ -126,9 +126,10 @@ fn brief1_cli_undo_shell_delete_run_resume_and_consistent_context_window() {
         kind: "openai".into(),
         base_url: Some("http://127.0.0.1:9999/v1".into()),
         api_key: Some("dummy".into()),
-        api_key_env: None,
+        api_key_env: String::new(),
         model: "oc/nemotron-3.5-super-vl-free".into(),
         models: vec!["oc/nemotron-3.5-super-vl-free".into()],
+        fallback: None,
         context_limit: None,
         price_in: None,
         price_out: None,
@@ -285,7 +286,7 @@ async fn brief2_frontend_skill_gate_fires_3_of_3_and_zero_on_non_ui() {
     .await
     .unwrap();
 
-    let events = store.list_skill_usage_events(&sid).unwrap();
+    let events = store.list_session_skill_loads(&sid).unwrap();
     let gate_ev = events
         .iter()
         .find(|e| e.skill_name == "frontend-design" && e.source == "gate")
