@@ -1192,11 +1192,11 @@ pub fn format_skills_prompt_section_compact_names(
     let mut lines: Vec<String> = Vec::new();
     for (cat, mut names) in by_cat {
         names.sort();
-        lines.push(format!("  {cat}: {}", names.join(", ")));
+        lines.push(format!("{cat}: {}", names.join(", ")));
     }
     format!(
-        "## Skills\nPindai `<available_skills>`; bila ada yang cocok/relevan sebagian, muat lewat `skill_view(name)` dan nyatakan alasannya.\n<available_skills>\n{}\n</available_skills>",
-        lines.join("\n")
+        "## Skills (pindai sebelum kerja; muat yang cocok/relevan via `skill_view(name)`)\n<available_skills>{}</available_skills>",
+        lines.join(" | ")
     )
 }
 
