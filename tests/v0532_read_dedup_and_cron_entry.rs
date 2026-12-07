@@ -194,7 +194,19 @@ async fn m1_resume_loop_reconstructs_from_messages_and_handles_freshness() {
             let n = self.step.fetch_add(1, Ordering::SeqCst);
             let snap_joined: String = msgs
                 .iter()
-                .map(|m| m.plain_text())
+                .map(|m| {
+                    let mut parts = Vec::new();
+                    let pt = m.plain_text();
+                    if !pt.is_empty() {
+                        parts.push(pt);
+                    }
+                    for b in &m.content {
+                        if let Block::ToolResult { content, .. } = b {
+                            parts.push(content.clone());
+                        }
+                    }
+                    parts.join("\n")
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             self.seen_snapshots.lock().unwrap().push(snap_joined);
@@ -276,10 +288,11 @@ async fn m1_resume_loop_reconstructs_from_messages_and_handles_freshness() {
         .await
         .unwrap();
 
-    // Snapshot panggilan 0 sudah menyertakan fakta isi kata.txt tak berubah di konteks!
+    // Snapshot panggilan 0 menjaga fakta isi kata.txt tak berubah di konteks
+    // (v0.5.76: pada konteks longgar riwayat ToolResult dipertahankan verbatim; pada tekanan lean_resume diringkas).
     let first_snap_a = snaps_a.lock().unwrap()[0].clone();
     assert!(
-        first_snap_a.contains("tidak berubah di disk") && first_snap_a.contains("Melati#4821"),
+        first_snap_a.contains("Melati#4821"),
         "snapshot resume untuk berkas tak berubah harus menjaga fakta di konteks: {first_snap_a}"
     );
     // Dan ketika model tetap memanggil `read_file("kata.txt")`, tool mengembalikan stub `unchanged`!
@@ -289,7 +302,7 @@ async fn m1_resume_loop_reconstructs_from_messages_and_handles_freshness() {
         "panggilan read_file ulang di sesi resume harus mendapat stub unchanged, dapat: {got_res_a:?}"
     );
 
-    // Kasus B (Kontrol kesegaran): ubah `kata.txt` di disk -> snapshot menandai BERUBAH & read_file mengembalikan isi baru!
+    // Kasus B (Kontrol kesegaran): ubah `kata.txt` di disk -> snapshot menandai perubahan & read_file mengembalikan isi baru!
     std::fs::write(dir.join("kata.txt"), "Anggrek#7777").unwrap();
     let snaps_b = Arc::new(Mutex::new(Vec::new()));
     let tool_res_b = Arc::new(Mutex::new(Vec::new()));
@@ -299,20 +312,48 @@ async fn m1_resume_loop_reconstructs_from_messages_and_handles_freshness() {
         seen_tool_results: tool_res_b.clone(),
     });
     let ctx_b = Ctx::new(dir.clone(), true).with_resumed_session(true);
-    let mut msgs_b = base_history;
+    let mut msgs_b = base_history.clone();
     let _ = run_turn_counted(prov_b, &reg, &ctx_b, &mut msgs_b, "Apa kata sandinya sekarang?", 4)
         .await
         .unwrap();
 
     let first_snap_b = snaps_b.lock().unwrap()[0].clone();
     assert!(
-        first_snap_b.contains("BERUBAH di disk"),
+        first_snap_b.contains("BERUBAH di disk")
+            || (first_snap_b.contains("Perubahan Berkas Sejak Terakhir Dibaca")
+                && first_snap_b.contains("Anggrek#7777")),
         "snapshot resume wajib menandai berkas yang berubah di disk: {first_snap_b}"
     );
     let got_res_b = tool_res_b.lock().unwrap().clone();
     assert!(
         got_res_b.iter().any(|r| r.contains("Anggrek#7777")),
         "berkas yang diubah wajib dibaca ulang segar, dapat: {got_res_b:?}"
+    );
+
+    // Kasus C (v0.5.76 tekanan `lean_resume`): saat tekanan riwayat >= 25% jendela aktif (tanpa melewati ambang compaction 50%),
+    // `build_resume_snapshot_with_read_status` tetap menandai `"BERUBAH di disk"` di ringkasan.
+    let snaps_c = Arc::new(Mutex::new(Vec::new()));
+    let tool_res_c = Arc::new(Mutex::new(Vec::new()));
+    let prov_c: Arc<dyn Provider> = Arc::new(ForcedRereadProv {
+        step: AtomicUsize::new(0),
+        seen_snapshots: snaps_c.clone(),
+        seen_tool_results: tool_res_c.clone(),
+    });
+    let mut ctx_c = Ctx::new(dir.clone(), true).with_resumed_session(true);
+    ctx_c.context_limit_tokens = 600;
+    let mut msgs_c = base_history;
+    msgs_c.push(Message::text(
+        Role::User,
+        "catatan sesi sebelumnya untuk memicu tekanan lean_resume di atas 25% namun masih di bawah ambang compaction ".repeat(6),
+    ));
+    msgs_c.push(Message::text(Role::Assistant, "Siap dicatat."));
+    let _ = run_turn_counted(prov_c, &reg, &ctx_c, &mut msgs_c, "Apa kata sandinya sekarang?", 4)
+        .await
+        .unwrap();
+    let first_snap_c = snaps_c.lock().unwrap()[0].clone();
+    assert!(
+        first_snap_c.contains("BERUBAH di disk"),
+        "snapshot lean_resume di bawah tekanan wajib menandai berkas berubah di disk: {first_snap_c}"
     );
 }
 
