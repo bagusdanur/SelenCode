@@ -132,8 +132,16 @@ pub fn run_doctor(
             CheckStatus::Fail
         },
         detail: if prov_ok {
+            let model_ctx_cache = store.load_model_context_cache();
+            let ctx_limit = crate::agent::context::resolve_effective_context_limit(
+                pcfg.context_limit,
+                model_ctx_cache.get(&pcfg.model).copied(),
+                cfg.agent.context_limit_tokens,
+                &pcfg.model,
+            );
+            let ctx_exact = crate::agent::context::format_context_tokens_exact(ctx_limit);
             format!(
-                "{} / {} (config: {})",
+                "{} / {} · konteks {ctx_exact} (config: {})",
                 provider_name,
                 pcfg.model,
                 cfg_path.display()

@@ -43,7 +43,10 @@ pub(crate) fn make_provider(
     pcfg: &ProviderCfg,
     api_key: &str,
 ) -> Result<Arc<dyn Provider>> {
-    let max_tokens = cfg.agent.max_output_tokens;
+    let max_tokens = selencode::agent::context::recommended_initial_max_output_tokens(
+        &pcfg.model,
+        cfg.agent.max_output_tokens,
+    );
     let timeouts = cfg.timeouts.to_durations();
     match pcfg.kind.as_str() {
         "openai" => {

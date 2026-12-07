@@ -723,6 +723,37 @@ impl Session {
 
     pub(crate) fn handle_undo(&self) -> Result<String> {
         self.ctx.sandbox.check_write_allowed("undo", "workspace")?;
+        // v0.5.78 (Butir 1.1): SATU sumber kebenaran bersama dengan Panel Perubahan Web (`run_changes` / `run_change_files`)!
+        // Memulihkan berkas diubah, menghapus berkas baru (+ direktori kosong), DAN menghidupkan kembali
+        // berkas yang dihapus lewat `run_shell` secara byte-identik.
+        if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
+            if let Some(latest_run) = store.latest_unrestored_run_changes(sid)? {
+                let rep = store.restore_run_changes(&latest_run.run_id, Some(&self.ctx.cwd))?;
+                // Segarkan juga read_tracker memori untuk sesi aktif.
+                if let Ok(mut tr) = self.ctx.read_tracker.lock() {
+                    tr.clear();
+                }
+                let mut parts = Vec::new();
+                if !rep.restored_files.is_empty() {
+                    parts.push(format!("dipulihkan: {}", rep.restored_files.join(", ")));
+                }
+                if !rep.recreated_files.is_empty() {
+                    parts.push(format!("dihidupkan kembali: {}", rep.recreated_files.join(", ")));
+                }
+                if !rep.removed_files.is_empty() {
+                    parts.push(format!("dihapus kembali: {}", rep.removed_files.join(", ")));
+                }
+                let short_run: String = rep.run_id.chars().take(8).collect();
+                let detail = if parts.is_empty() {
+                    "folder dipulihkan ke snapshot sebelum run".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                return Ok(format!(
+                    "# Undo Berhasil (Run {short_run})\n* dipulihkan | {detail} | byte-identik ke sebelum run"
+                ));
+            }
+        }
         let mut stack = self.ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
         match stack.undo()? {
             Some(msg) => Ok(format!(

@@ -32,15 +32,23 @@ async fn main() -> Result<()> {
             if prompt.trim().is_empty() {
                 anyhow::bail!("prompt kosong. Contoh: selen run \"jelaskan project ini\"");
             }
+            // v0.5.78 (Butir 1.2): `selen run` di folder sama melanjutkan sesi terakhir secara bawaan
+            // (gunakan `selen run --new` untuk memulai sesi baru yang bersih).
+            let should_resume = !cli.new;
             let mut s = Session::build(
                 cli.provider.as_deref(),
                 cli.yes,
-                false,
+                should_resume,
                 Some(&prompt),
                 None,
                 false,
             )
             .await?;
+            let cwd_str = s.ctx.cwd.to_string_lossy().to_string();
+            let _ = s.store.set_cli_last_session(&cwd_str, &s.session_id);
+            if let Some(note) = s.resumed_note.as_deref() {
+                eprintln!("[selen] {note} (gunakan `selen run --new` untuk sesi segar)");
+            }
             // Perbaikan 2 (v0.5.9): cek 1 putaran pantauan aktif milik folder ini saat sesi CLI dibuka.
             for rep in s.poll_cli_watches_on_open().await {
                 println!("{rep}");

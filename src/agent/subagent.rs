@@ -134,6 +134,7 @@ pub async fn run_subagent_with_log(
         steer_rx: None,
         active_run_id: None,
         last_run_changes: Arc::new(Mutex::new(None)),
+        visual_review_screenshots: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let mut messages = vec![Message::text(
         Role::System,
@@ -272,6 +273,7 @@ pub async fn run_worktree_subagent_with_log(
         steer_rx: None,
         active_run_id: None,
         last_run_changes: Arc::new(Mutex::new(None)),
+        visual_review_screenshots: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
 
     let mut messages = vec![Message::text(

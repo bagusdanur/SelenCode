@@ -1057,7 +1057,176 @@ fn classify_required_skill_for_turn_raw(
         }
     }
 
+    // 3. Bangun / ubah antarmuka web / frontend UI -> `frontend-design` (v0.5.78 — gerbang kelas desain)
+    // Menjamin pemuatan konsisten 3/3 (bukan hanya persuasif dari indeks) sambil menjaga 0 pemuatan
+    // pada tugas non-UI (skrip Python/CLI/CSV, tanya-jawab, atau penolakan eksplisit pengguna).
+    if has_skill("frontend-design") && is_frontend_ui_prompt(trimmed) {
+        return Some("frontend-design".to_string());
+    }
+
     None
+}
+
+/// Deteksi deterministik apakah instruksi pengguna termasuk kelas tugas bangun/poles antarmuka web (UI/frontend).
+/// Dipakai bersama oleh:
+/// - Gerbang skill `frontend-design` (`v0.5.78` Brief 2)
+/// - Standar verifikasi jangkauan UI (`v0.5.78` Brief 3)
+/// - Tinjau visual terbatas <= 2 tangkapan layar (`v0.5.78` Brief 4)
+pub fn is_frontend_ui_prompt(prompt: &str) -> bool {
+    let low = prompt.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let is_trivial_qa = [
+        "jelaskan ",
+        "apa itu ",
+        "ringkas ",
+        "balas ",
+        "tulis satu kalimat",
+        "sapa ",
+        "sebutkan ",
+        "apa kata sandi",
+        "apa kode rahasia",
+        "cek status",
+        "sampai mana",
+        "sudah belum",
+        "udah belum",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+    if is_trivial_qa {
+        return false;
+    }
+
+    let explicit_ui_artifact = [
+        "landing page",
+        "halaman web",
+        "website",
+        "situs web",
+        "web app",
+        "webapp",
+        "aplikasi web",
+        "frontend",
+        "front-end",
+        "dashboard",
+        "antarmuka",
+        "ui/ux",
+        "desain ui",
+        "desain web",
+        "tampilan web",
+        "halaman utama",
+        "halaman login",
+        "halaman profil",
+        "index.html",
+        ".html",
+        ".css",
+        ".svelte",
+        ".jsx",
+        ".tsx",
+        "tailwind",
+        "mockup",
+        "company profile",
+        "profil usaha",
+        "toko online",
+        "katalog digital",
+        "menu digital",
+        "aplikasi kasir",
+        "pos web",
+        "single-page",
+        "single page",
+        "spa ",
+        "responsive",
+        "responsif",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    let has_ui_build_verb = [
+        "buat",
+        "bikin",
+        "bangun",
+        "rancang",
+        "desain",
+        "design",
+        "build",
+        "create",
+        "redesign",
+        "poles",
+        "percantik",
+        "tulis ",
+        "implement",
+        "ubah tampilan",
+        "perbaiki tampilan",
+        "kembangkan",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    let has_page_or_ui_noun = [
+        "halaman ",
+        " web ",
+        " web.",
+        " web,",
+        " ui ",
+        " ui.",
+        " ui,",
+        "tampilan",
+        "layout",
+        "portofolio",
+        "portfolio",
+        "barbershop",
+        "kafe",
+        "kedai kopi",
+        "restoran",
+        "warung",
+        "salon",
+        "klinik",
+        "toko ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    // Saring skrip CLI / pengolahan data murni (mis. `rekap.py`, `nilai.csv`, `calc.js`) bila tidak ada
+    // sinyal artefak UI/HTML/website yang tegas.
+    let pure_cli_or_data_script = [
+        ".py",
+        "python",
+        "csv",
+        "stdin",
+        "stdout",
+        "stderr",
+        "skrip ",
+        "script ",
+        "cli ",
+        "kalkulator cli",
+        "unit test",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if pure_cli_or_data_script && !explicit_ui_artifact {
+        return false;
+    }
+
+    if explicit_ui_artifact && (has_ui_build_verb || low.len() >= 18) {
+        return true;
+    }
+    // Frasa singkat alami seperti "buat web barbershop" atau "bikin tampilan portofolio"
+    let has_web_or_visual_cue = [
+        "web",
+        "halaman",
+        "tampilan",
+        "layout",
+        "ui",
+        "html",
+        "css",
+        "desain",
+        "design",
+        "estetik",
+        "redesign",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    has_ui_build_verb && has_page_or_ui_noun && has_web_or_visual_cue
 }
 
 fn is_file_mutating_tool(name: &str) -> bool {
@@ -2180,6 +2349,8 @@ async fn run_turn_inner(
     if let Ok(mut slot) = ctx.last_run_changes.lock() {
         *slot = None;
     }
+    ctx.visual_review_screenshots
+        .store(0, std::sync::atomic::Ordering::SeqCst);
     let undo_start_mark = ctx.undo_stack.lock().map(|st| st.undo_len()).unwrap_or(0);
     let pre_run_snapshot = (mode == TurnMode::Execute)
         .then(|| crate::run_changes::PreRunSnapshot::capture(&ctx.cwd));
@@ -3673,10 +3844,14 @@ async fn run_turn_inner(
                                 tp,
                             );
                         }
-                        sv_out.push_str(
+                        let gate_note = if req_sk.eq_ignore_ascii_case("frontend-design") {
+                            "\n\n[Gerbang Skill Harness] Aksi ubah berkas ditahan sebelum skill desain UI ini dimuat. \
+                             Ikuti panduan desain, tipografi, dan tata letak di atas terlebih dahulu, lalu lanjutkan penulisan berkas."
+                        } else {
                             "\n\n[Gerbang Skill Harness] Aksi ubah berkas ditahan sebelum skill ini dimuat. \
-                             Ikuti prosedur investigasi/tes di atas terlebih dahulu, lalu lanjutkan perubahan berkas.",
-                        );
+                             Ikuti prosedur investigasi/tes di atas terlebih dahulu, lalu lanjutkan perubahan berkas."
+                        };
+                        sv_out.push_str(gate_note);
                     }
                     let gate_asst = Message {
                         role: Role::Assistant,
@@ -3807,6 +3982,50 @@ async fn run_turn_inner(
                         None => eprintln!("[selen] {info_note}"),
                     }
                     let nudge_msg = Message::text(Role::User, nudge_text);
+                    persist_message(ctx, &nudge_msg);
+                    messages.push(nudge_msg);
+                    continue;
+                }
+            }
+            // v0.5.78 (Brief 3 — Standar Verifikasi UI): tolak bukti klik JS buta sebelum menutup!
+            // Bila giliran mengedit berkas UI dan bukti belum lolos pemeriksaan keterlihatan +
+            // `elementFromPoint` + ketukan koordinat nyata, tahan penutupan 1x untuk mendorong
+            // `browser_exec(verify_flow/tap)` — bila tetap tak dijalankan, cap penutup akan
+            // menuliskan `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]` (tidak pernah LULUS).
+            if mode == TurnMode::Execute
+                && ctx.guard.enabled
+                && !status_only_turn
+                && !pure_delivery_turn
+                && !turn_requests_partial_stop
+                && !near_deadline
+                && !near_step_cap
+                && !corrector.ui_unverified_nudge_sent
+                && !reply_awaits_user_or_blocked(&reply.text)
+            {
+                if let Some(ui_reason) = corrector.ui_verification_is_insufficient(&reply.text) {
+                    corrector.ui_unverified_nudge_sent = true;
+                    if registry.get("browser_exec").is_some()
+                        && crate::tools::browser::browser_is_available()
+                        && active_toolsets.insert("browser".to_string())
+                    {
+                        tools = crate::tools::toolsets::active_tool_specs_for_turn(
+                            registry,
+                            &active_toolsets,
+                            &loaded_mcp_tools,
+                            mode,
+                            lean_resume,
+                        );
+                    }
+                    let nudge_msg = Message::text(
+                        Role::User,
+                        format!(
+                            "[GERBANG VERIFIKASI UI — BUKTI BELUM SAH] {ui_reason}. \
+                             Jalankan pemeriksaan jangkauan nyata pada alur inti UI memakai \
+                             `browser_exec` dengan `op: \"verify_flow\"` atau `op: \"tap\"` \
+                             (keterlihatan + `elementFromPoint` + ketukan koordinat CDP nyata) atau uji ketuk Playwright nyata \
+                             sebelum menutup. Bila browser tidak tersedia di mesin ini, nyatakan jujur bahwa alur UI belum terverifikasi."
+                        ),
+                    );
                     persist_message(ctx, &nudge_msg);
                     messages.push(nudge_msg);
                     continue;

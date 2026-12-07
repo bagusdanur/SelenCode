@@ -251,6 +251,7 @@ fn child_ctx_for_role(parent_ctx: &Ctx) -> Ctx {
         steer_rx: None,
         active_run_id: None,
         last_run_changes: Arc::new(Mutex::new(None)),
+        visual_review_screenshots: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
 }
 

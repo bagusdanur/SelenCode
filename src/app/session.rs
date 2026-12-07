@@ -2,7 +2,8 @@ use super::{make_review_provider, make_routed_provider};
 use anyhow::Result;
 use selencode::agent::context::{
     compact_messages, compact_messages_with_llm, estimate_tokens, format_context_compact,
-    format_context_tokens_exact, infer_model_context_limit, sanitize_interrupted_messages,
+    format_context_tokens_exact, infer_model_context_limit, resolve_effective_context_limit,
+    sanitize_interrupted_messages,
 };
 use selencode::agent::ui::{ModelPickerData, ResumePickerData, ResumePickerItem};
 use selencode::config::{self, Config, ProviderCfg};
@@ -346,17 +347,12 @@ impl Session {
             None => Arc::new(Approver::stdin_with_policy(policy)),
         };
         let model_context_cache = store.load_model_context_cache();
-        let init_ctx_limit = pcfg
-            .context_limit
-            .filter(|&n| n > 0)
-            .or_else(|| model_context_cache.get(&pcfg.model).copied().filter(|&n| n > 0))
-            .unwrap_or_else(|| {
-                if cfg.agent.context_limit_tokens != 100_000 && cfg.agent.context_limit_tokens > 0 {
-                    cfg.agent.context_limit_tokens
-                } else {
-                    infer_model_context_limit(&pcfg.model)
-                }
-            });
+        let init_ctx_limit = resolve_effective_context_limit(
+            pcfg.context_limit,
+            model_context_cache.get(&pcfg.model).copied(),
+            cfg.agent.context_limit_tokens,
+            &pcfg.model,
+        );
         let sandbox = Arc::new(selencode::sandbox::SandboxController::from_config(
             &cfg.sandbox,
             selencode::sandbox::default_audit_log_path(),
@@ -502,19 +498,12 @@ impl Session {
     /// 1) override `[providers.<nama>].context_limit`, 2) metadata API `/models`,
     /// 3) override eksplisit `[agent].context_limit_tokens`, 4) deteksi otomatis nama model AI.
     pub(crate) fn resolve_context_limit(&self) -> usize {
-        if let Some(n) = self.pcfg.context_limit.filter(|&n| n > 0) {
-            return n;
-        }
-        if let Some(&n) = self.model_context_cache.get(&self.pcfg.model) {
-            if n > 0 {
-                return n;
-            }
-        }
-        if self.cfg.agent.context_limit_tokens != 100_000 && self.cfg.agent.context_limit_tokens > 0
-        {
-            return self.cfg.agent.context_limit_tokens;
-        }
-        infer_model_context_limit(&self.pcfg.model)
+        resolve_effective_context_limit(
+            self.pcfg.context_limit,
+            self.model_context_cache.get(&self.pcfg.model).copied(),
+            self.cfg.agent.context_limit_tokens,
+            &self.pcfg.model,
+        )
     }
 
     pub(crate) fn model_context_for(&self, model_id: &str) -> usize {

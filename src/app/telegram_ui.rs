@@ -4,7 +4,9 @@
 
 use super::session::Session;
 use anyhow::Result;
-use selencode::agent::context::{format_context_tokens_exact, infer_model_context_limit};
+use selencode::agent::context::{
+    format_context_tokens_exact, resolve_effective_context_limit,
+};
 use selencode::config;
 use selencode::providers::{anthropic, gemini, openai};
 use selencode::security::ApprovalMode;
@@ -137,20 +139,13 @@ pub(crate) fn tg_resolve_model_ctx(
     model_id: &str,
     cache: &HashMap<String, usize>,
 ) -> usize {
-    if model_id == pcfg.model {
-        if let Some(n) = pcfg.context_limit.filter(|&n| n > 0) {
-            return n;
-        }
-    }
-    if let Some(&n) = cache.get(model_id) {
-        if n >= 1024 {
-            return n;
-        }
-    }
-    if cfg.agent.context_limit_tokens != 100_000 && cfg.agent.context_limit_tokens > 0 {
-        return cfg.agent.context_limit_tokens;
-    }
-    infer_model_context_limit(model_id)
+    let prov_ovr = if model_id == pcfg.model {
+        pcfg.context_limit
+    } else {
+        None
+    };
+    let cached = cache.get(model_id).copied().filter(|&n| n >= 1024);
+    resolve_effective_context_limit(prov_ovr, cached, cfg.agent.context_limit_tokens, model_id)
 }
 
 /// Bangun kartu pemilih model Telegram untuk provider indeks `view_pidx` halaman `page`.

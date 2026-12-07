@@ -508,12 +508,153 @@ impl ApprovalMode {
     }
 }
 
-/// Kebijakan persetujuan bersama antara `Approver`, UI TUI (tombol `[a]`), dan `/approve`.
+/// Kelas persetujuan per-run (`v0.5.78` Brief 4.1):
+/// memungkinkan pemilik menyetujui satu kelas aman (mis. tulis berkas di folder kerja, perintah uji)
+/// atau semua kelas aman untuk seluruh sisa run — sementara aksi destruktif / di luar folder kerja
+/// (`DestructiveOrExternal`) SELALU tetap meminta persetujuan eksplisit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalClass {
+    /// `write_file`, `edit_file`, `lsp_rename` di dalam folder kerja.
+    WorkspaceWrite,
+    /// Perintah uji / build / lint / verifikasi aman di dalam folder kerja.
+    WorkspaceTestCmd,
+    /// Otomasi browser lokal (`browser_exec`) untuk verifikasi/tinjau UI.
+    BrowserVerify,
+    /// Perintah shell non-destruktif lainnya di dalam folder kerja.
+    WorkspaceShell,
+    /// Aksi destruktif, keluar folder kerja, menyentuh rahasia, atau perubahan git berbahaya.
+    DestructiveOrExternal,
+}
+
+impl ApprovalClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrite => "workspace_write",
+            Self::WorkspaceTestCmd => "workspace_test",
+            Self::BrowserVerify => "browser_verify",
+            Self::WorkspaceShell => "workspace_shell",
+            Self::DestructiveOrExternal => "destructive_or_external",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrite => "tulis berkas di folder kerja",
+            Self::WorkspaceTestCmd => "perintah uji & verifikasi",
+            Self::BrowserVerify => "verifikasi browser lokal",
+            Self::WorkspaceShell => "perintah shell aman di folder kerja",
+            Self::DestructiveOrExternal => "destruktif / di luar folder kerja",
+        }
+    }
+
+    pub fn is_safe_for_run_grant(self) -> bool {
+        !matches!(self, Self::DestructiveOrExternal)
+    }
+}
+
+/// Deteksi apakah judul/detail approval mengandung aksi destruktif, berbahaya, atau keluar workspace.
+pub fn is_destructive_or_external_action(title: &str, detail: &str) -> bool {
+    let combined = format!("{title}\n{detail}").to_ascii_lowercase();
+    if is_forbidden_command(&combined) {
+        return true;
+    }
+    let danger_patterns = [
+        "rm -rf",
+        "rm -fr",
+        "del /s /q",
+        "rmdir /s",
+        "remove-item -recurse -force",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "git clean -fd",
+        "sudo ",
+        "chmod 777",
+        "chown -r",
+        "curl ",
+        "wget ",
+        "| sh",
+        "| bash",
+        "../",
+        "..\\",
+        "/etc/",
+        "c:\\windows",
+        ".env",
+        "id_rsa",
+    ];
+    // Khusus `curl`/`wget`: hanya dianggap eksternal/destruktif bila mengarah ke host non-localhost atau dipipa ke shell.
+    for pat in danger_patterns {
+        if matches!(pat, "curl " | "wget ") {
+            if combined.contains(pat)
+                && !combined.contains("127.0.0.1")
+                && !combined.contains("localhost")
+            {
+                return true;
+            }
+            continue;
+        }
+        if combined.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Klasifikasikan permintaan approval ke `ApprovalClass` deterministik (`v0.5.78`).
+pub fn classify_approval(title: &str, detail: &str) -> ApprovalClass {
+    let cat = tool_category_from_title(title);
+    if is_destructive_or_external_action(title, detail) {
+        return ApprovalClass::DestructiveOrExternal;
+    }
+    match cat.as_str() {
+        "write_file" | "edit_file" | "lsp_rename" => ApprovalClass::WorkspaceWrite,
+        "browser_exec" | "visual_preview" => ApprovalClass::BrowserVerify,
+        "run_shell" | "shell_session" | "verify_project" => {
+            let low = format!("{title} {detail}").to_ascii_lowercase();
+            let is_test_or_verify = [
+                "pytest",
+                "npm test",
+                "npm run build",
+                "npm run lint",
+                "npm run check",
+                "cargo test",
+                "cargo check",
+                "cargo build",
+                "playwright",
+                "vitest",
+                "jest",
+                "node --check",
+                "python -m unittest",
+                "python -m http.server",
+                "tsc ",
+                "eslint",
+                "verify_project",
+            ]
+            .iter()
+            .any(|k| low.contains(k));
+            if is_test_or_verify {
+                ApprovalClass::WorkspaceTestCmd
+            } else {
+                ApprovalClass::WorkspaceShell
+            }
+        }
+        "git_commit" => ApprovalClass::DestructiveOrExternal,
+        _ => ApprovalClass::WorkspaceShell,
+    }
+}
+
+/// Kebijakan persetujuan bersama antara `Approver`, UI TUI (tombol `[a]`), Web UI, dan `/approve`.
 #[derive(Debug, Default)]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
     /// Kategori tool yang diizinkan user untuk seluruh sisa sesi via `[a]`.
     pub session_allowed: HashSet<String>,
+    /// Kelas aksi aman yang diizinkan untuk seluruh sisa run (`v0.5.78` Brief 4.1).
+    pub run_allowed_classes: HashSet<ApprovalClass>,
+    /// Izinkan seluruh kelas aman (kecuali `DestructiveOrExternal`) untuk seluruh sisa run (`v0.5.78`).
+    pub run_allow_all_safe: bool,
+    /// Jejak audit pemberian & pencabutan izin per-run.
+    pub grant_audit_log: Vec<String>,
 }
 
 impl ApprovalPolicy {
@@ -521,6 +662,9 @@ impl ApprovalPolicy {
         Self {
             mode,
             session_allowed: HashSet::new(),
+            run_allowed_classes: HashSet::new(),
+            run_allow_all_safe: false,
+            grant_audit_log: Vec::new(),
         }
     }
 
@@ -533,8 +677,62 @@ impl ApprovalPolicy {
         by_mode || self.session_allowed.contains(category)
     }
 
+    /// Evaluasi persetujuan berbasis kelas + jaring pengaman aksi destruktif (`v0.5.78`):
+    /// `DestructiveOrExternal` TIDAK PERNAH diizinkan otomatis oleh izin per-kelas atau `run_allow_all_safe`.
+    pub fn is_auto_allowed_for(&self, title: &str, detail: &str) -> bool {
+        let cls = classify_approval(title, detail);
+        if cls == ApprovalClass::DestructiveOrExternal {
+            return self.mode == ApprovalMode::AutoAll;
+        }
+        if self.run_allow_all_safe || self.run_allowed_classes.contains(&cls) {
+            return true;
+        }
+        let category = tool_category_from_title(title);
+        self.is_auto_allowed(&category)
+    }
+
     pub fn allow_category(&mut self, category: impl Into<String>) {
-        self.session_allowed.insert(category.into());
+        let c = category.into();
+        self.grant_audit_log
+            .push(format!("grant_category:{c}"));
+        self.session_allowed.insert(c);
+    }
+
+    /// Berikan izin per-run untuk satu kelas aman (`DestructiveOrExternal` ditolak).
+    pub fn grant_class(&mut self, cls: ApprovalClass) -> bool {
+        if !cls.is_safe_for_run_grant() {
+            return false;
+        }
+        self.run_allowed_classes.insert(cls);
+        self.grant_audit_log
+            .push(format!("grant_class:{}", cls.as_str()));
+        true
+    }
+
+    /// Berikan izin per-run untuk seluruh kelas aman (tidak pernah mencakup `DestructiveOrExternal`).
+    pub fn grant_all_safe_for_run(&mut self) {
+        self.run_allow_all_safe = true;
+        self.grant_audit_log.push("grant_all_safe_for_run".into());
+    }
+
+    /// Cabut seluruh izin kelas & per-run yang diberikan sebelumnya.
+    pub fn revoke_run_grants(&mut self) {
+        self.run_allowed_classes.clear();
+        self.run_allow_all_safe = false;
+        self.grant_audit_log.push("revoke_run_grants".into());
+    }
+
+    pub fn granted_class_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .run_allowed_classes
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        if self.run_allow_all_safe {
+            out.push("all_safe".to_string());
+        }
+        out.sort();
+        out
     }
 }
 
@@ -644,12 +842,12 @@ impl Approver {
 
     /// Minta persetujuan. true = disetujui.
     pub async fn ask(&self, title: &str, detail: &str) -> bool {
-        let category = tool_category_from_title(title);
+        let cls = classify_approval(title, detail);
         let allowed = {
             let policy = self.policy();
             let ok = policy
                 .lock()
-                .map(|p| p.is_auto_allowed(&category))
+                .map(|p| p.is_auto_allowed_for(title, detail))
                 .unwrap_or(false);
             ok
         };
@@ -661,11 +859,18 @@ impl Approver {
         }
         match self {
             Approver::Stdin { policy } => {
-                println!("\n--- PERLU PERSETUJUAN: {title} ---");
+                println!("\n--- PERLU PERSETUJUAN: {title} [{}] ---", cls.label());
                 if !detail.is_empty() {
                     println!("{detail}");
                 }
-                print!("Jalankan? [y] setuju / [a] selalu izinkan '{category}' sesi ini / [N] tolak: ");
+                if cls.is_safe_for_run_grant() {
+                    print!(
+                        "Jalankan? [y] sekali / [c] izinkan '{}' selama run / [a] izinkan semua aman selama run / [N] tolak: ",
+                        cls.label()
+                    );
+                } else {
+                    print!("Aksi destruktif/eksternal — jalankan sekali ini saja? [y] setuju / [N] tolak: ");
+                }
                 let _ = std::io::stdout().flush();
                 let mut line = String::new();
                 if std::io::stdin().read_line(&mut line).is_err() {
@@ -673,9 +878,15 @@ impl Approver {
                 }
                 match line.trim().to_lowercase().as_str() {
                     "y" | "yes" => true,
-                    "a" | "always" => {
+                    "c" | "class" if cls.is_safe_for_run_grant() => {
                         if let Ok(mut p) = policy.lock() {
-                            p.allow_category(category);
+                            p.grant_class(cls);
+                        }
+                        true
+                    }
+                    "a" | "always" if cls.is_safe_for_run_grant() => {
+                        if let Ok(mut p) = policy.lock() {
+                            p.grant_all_safe_for_run();
                         }
                         true
                     }

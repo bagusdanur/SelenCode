@@ -249,6 +249,7 @@ struct ActiveRun {
     abort_exec: tokio::task::AbortHandle,
     abort_coord: Mutex<Option<tokio::task::AbortHandle>>,
     approve_all: Arc<AtomicBool>,
+    approval_policy: Arc<Mutex<crate::security::ApprovalPolicy>>,
     resolved_tx: mpsc::UnboundedSender<(String, String)>,
     ask_resolved_tx: mpsc::UnboundedSender<(String, String)>,
     steer_tx: mpsc::UnboundedSender<String>,
@@ -3915,6 +3916,13 @@ async fn handle_chat_stream(
     });
     let abort_exec = join.abort_handle();
     let approve_all_flag = Arc::new(AtomicBool::new(auto_approve));
+    let approval_policy = Arc::new(Mutex::new(crate::security::ApprovalPolicy::new(
+        if auto_approve {
+            crate::security::ApprovalMode::AutoAll
+        } else {
+            crate::security::ApprovalMode::Ask
+        },
+    )));
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (ask_resolved_tx, mut ask_resolved_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (tx, rx) = broadcast::channel::<BroadcastFrame>(256);
@@ -3932,6 +3940,7 @@ async fn handle_chat_stream(
         abort_exec,
         abort_coord: Mutex::new(None),
         approve_all: Arc::clone(&approve_all_flag),
+        approval_policy: Arc::clone(&approval_policy),
         resolved_tx,
         ask_resolved_tx,
         steer_tx,
@@ -4419,23 +4428,41 @@ async fn handle_chat_stream(
                 app = app_rx.recv(), if !app_closed => {
                     match app {
                         Some(req) => {
-                            if coord_run.approve_all.load(Ordering::SeqCst) {
+                            let cls = crate::security::classify_approval(&req.title, &req.detail);
+                            let auto_ok = coord_run
+                                .approval_policy
+                                .lock()
+                                .map(|p| p.is_auto_allowed_for(&req.title, &req.detail))
+                                .unwrap_or(false)
+                                || (coord_run.approve_all.load(Ordering::SeqCst)
+                                    && cls.is_safe_for_run_grant());
+                            if auto_ok {
                                 let _ = req.reply.send(true);
                                 continue;
                             }
                             let aid = format!("appr-{}", uuid::Uuid::new_v4().simple());
                             let title = req.title.clone();
                             let detail = req.detail.clone();
+                            let risk = match cls {
+                                crate::security::ApprovalClass::DestructiveOrExternal => "high",
+                                crate::security::ApprovalClass::WorkspaceWrite
+                                | crate::security::ApprovalClass::WorkspaceTestCmd
+                                | crate::security::ApprovalClass::BrowserVerify => "low",
+                                crate::security::ApprovalClass::WorkspaceShell => "medium",
+                            };
                             let approval_obj = json!({
                                 "id": aid,
                                 "runId": coord_run.run_id,
                                 "title": title,
                                 "toolName": title,
                                 "command": detail,
-                                "description": "",
+                                "description": cls.label(),
                                 "promptText": "",
                                 "detail": detail,
-                                "risk": "medium",
+                                "risk": risk,
+                                "approvalClass": cls.as_str(),
+                                "approvalClassLabel": cls.label(),
+                                "isDestructive": !cls.is_safe_for_run_grant(),
                                 "createdAt": chrono::Utc::now().to_rfc3339(),
                                 "source": "selen"
                             });
@@ -4978,10 +5005,12 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
         }
     };
     let raw_dec = body.decision.trim().to_ascii_lowercase();
-    let (norm_dec, approved, is_approve_all) = match raw_dec.as_str() {
-        "approve_all" => ("approve_all", true, true),
-        "approve" | "allow" | "yes" => ("approve", true, false),
-        _ => ("deny", false, false),
+    let (norm_dec, approved, is_approve_all, is_approve_class, is_revoke) = match raw_dec.as_str() {
+        "approve_all" | "allow_all" | "allow_run" => ("approve_all", true, true, false, false),
+        "approve_class" | "allow_class" => ("approve_class", true, false, true, false),
+        "revoke" | "revoke_grants" => ("revoke_grants", false, false, false, true),
+        "approve" | "allow" | "yes" => ("approve", true, false, false, false),
+        _ => ("deny", false, false, false, false),
     };
     let req_aid = body
         .approval_id
@@ -4997,8 +5026,25 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
             &json!({"error": "Permintaan approval tidak ditemukan atau sudah selesai."}),
         );
     };
+    if is_revoke {
+        run.approve_all.store(false, Ordering::SeqCst);
+        let granted = if let Ok(mut p) = run.approval_policy.lock() {
+            p.revoke_run_grants();
+            p.granted_class_names()
+        } else {
+            Vec::new()
+        };
+        return HttpResponse::ok_json(&json!({
+            "ok": true,
+            "revoked": true,
+            "grantedClasses": granted
+        }));
+    }
     if is_approve_all {
         run.approve_all.store(true, Ordering::SeqCst);
+        if let Ok(mut p) = run.approval_policy.lock() {
+            p.grant_all_safe_for_run();
+        }
     }
 
     let popped = run.snap.lock().ok().and_then(|mut s| {
@@ -5012,11 +5058,42 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
             }
         };
         let primary = s.approvals.remove(idx);
-        let extra = if is_approve_all {
-            std::mem::take(&mut s.approvals)
-        } else {
-            Vec::new()
-        };
+        let primary_title = primary
+            .payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let primary_detail = primary
+            .payload
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let primary_cls = crate::security::classify_approval(primary_title, primary_detail);
+        if is_approve_class {
+            if let Ok(mut p) = run.approval_policy.lock() {
+                p.grant_class(primary_cls);
+            }
+        }
+        let mut extra = Vec::new();
+        if is_approve_all || is_approve_class {
+            let mut keep = Vec::new();
+            for entry in std::mem::take(&mut s.approvals) {
+                let et = entry.payload.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let ed = entry.payload.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                let ec = crate::security::classify_approval(et, ed);
+                let auto_resolve = if is_approve_all {
+                    ec.is_safe_for_run_grant()
+                } else {
+                    ec.is_safe_for_run_grant() && ec == primary_cls
+                };
+                if auto_resolve {
+                    extra.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            s.approvals = keep;
+        }
         Some((primary, extra))
     });
 
@@ -5028,13 +5105,19 @@ fn handle_approve(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpR
             for other in extra {
                 let oid = other.id;
                 let _ = other.reply.send(true);
-                let _ = run.resolved_tx.send((oid, "approve_all".to_string()));
+                let _ = run.resolved_tx.send((oid, norm_dec.to_string()));
             }
+            let granted = run
+                .approval_policy
+                .lock()
+                .map(|p| p.granted_class_names())
+                .unwrap_or_default();
             HttpResponse::ok_json(&json!({
                 "ok": true,
                 "approved": approved,
                 "approvalId": aid,
-                "decision": norm_dec
+                "decision": norm_dec,
+                "grantedClasses": granted
             }))
         }
         None => HttpResponse::json_status(

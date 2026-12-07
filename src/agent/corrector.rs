@@ -1656,6 +1656,9 @@ pub enum VerifyFailureClass {
     LaunchOrShellError,
     /// Alat pemeriksa benar-benar berjalan terhadap berkas kerja dan menyatakan gagal.
     ExecutionFailure,
+    /// Klaim alur UI hanya didukung klik/event JS buta tanpa pemeriksaan keterlihatan,
+    /// `elementFromPoint`, dan ketukan koordinat nyata (`v0.5.78`).
+    UiReachabilityUnverified,
 }
 
 impl VerifyFailureClass {
@@ -1663,8 +1666,77 @@ impl VerifyFailureClass {
         match self {
             Self::LaunchOrShellError => "gagal-jalan-di-shell",
             Self::ExecutionFailure => "dijalankan-dan-gagal",
+            Self::UiReachabilityUnverified => "belum-terverifikasi-jangkauan-ui",
         }
     }
+}
+
+/// Apakah berkas merupakan artefak antarmuka web (HTML/CSS/komponen UI) yang tunduk pada
+/// standar verifikasi jangkauan UI (`v0.5.78`).
+pub fn is_ui_web_file(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    [".html", ".htm", ".css", ".scss", ".svelte", ".jsx", ".tsx", ".vue"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+/// Deteksi apakah jawaban akhir mengklaim alur/interaksi UI sudah lulus/berfungsi.
+pub fn reply_claims_ui_verified(reply: &str) -> bool {
+    let low = reply.to_ascii_lowercase();
+    let claim_markers = [
+        "lulus",
+        "terverifikasi",
+        "berfungsi semua",
+        "semua alur",
+        "semua tombol",
+        "50/50",
+        "100%",
+        "all tests pass",
+        "verified",
+        "passed",
+        "uji klik",
+        "uji ketuk",
+        "diuji di browser",
+        "sudah diuji",
+    ];
+    claim_markers.iter().any(|m| low.contains(m))
+}
+
+/// Deteksi apakah perintah/keluaran verifikasi shell memakai interaksi ketuk/klik nyata
+/// (Playwright locator click/tap, `page.mouse.click`, atau pemeriksaan `elementFromPoint` + `getBoundingClientRect`).
+pub fn is_real_ui_reachability_shell_cmd(cmd: &str, output: &str) -> bool {
+    let combined = format!("{cmd}\n{output}").to_ascii_lowercase();
+    if combined.contains("[ui_reachability_verified]") {
+        return true;
+    }
+    let has_real_playwright = (combined.contains("playwright") || combined.contains("chromium") || combined.contains("puppeteer"))
+        && (combined.contains(".locator(")
+            || combined.contains("getbyrole(")
+            || combined.contains("getbytext(")
+            || combined.contains("page.click(")
+            || combined.contains("page.tap(")
+            || combined.contains("mouse.click(")
+            || combined.contains("elementfrompoint"));
+    let has_explicit_reachability = combined.contains("elementfrompoint")
+        && (combined.contains("dispatchmouseevent")
+            || combined.contains("mouse.click")
+            || combined.contains("getboundingclientrect")
+            || combined.contains("reachability"));
+    has_real_playwright || has_explicit_reachability
+}
+
+/// Deteksi apakah perintah/keluaran shell hanya melakukan klik JS buta (`el.click()`, `dispatchEvent`)
+/// tanpa pemeriksaan keterlihatan + `elementFromPoint` + ketukan koordinat nyata.
+pub fn is_blind_js_click_shell_cmd(cmd: &str, output: &str) -> bool {
+    if is_real_ui_reachability_shell_cmd(cmd, output) {
+        return false;
+    }
+    let combined = format!("{cmd}\n{output}").to_ascii_lowercase();
+    combined.contains("[blind_js_click]")
+        || (combined.contains("queryselector") && combined.contains(".click("))
+        || (combined.contains(".evaluate(") && combined.contains(".click("))
+        || combined.contains("dispatchevent(new mouseevent")
+        || combined.contains("dispatchevent(new event('click'")
 }
 
 /// Aspek verifikasi yang dinilai secara terpisah agar kelulusan belakangan pada aspek yang sama
@@ -2062,6 +2134,17 @@ pub struct VerificationTracker {
     pub launch_failures: Vec<LaunchFailureRecord>,
     /// Kelas kegagalan dari status agregat terakhir (bila ada).
     pub last_verify_failure_class: Option<VerifyFailureClass>,
+    /// True bila giliran ini membuat/mengubah berkas antarmuka web (`.html`/`.css`/`.svelte`/`.jsx`/`.tsx`/`.vue`, `v0.5.78`).
+    pub edited_ui_file: bool,
+    /// True HANYA bila pemeriksaan jangkauan UI nyata (`visible` + `elementFromPoint` + ketukan koordinat CDP/Playwright)
+    /// benar-benar LULUS sesudah edit UI terakhir (`v0.5.78`).
+    pub ui_reachability_verified: bool,
+    /// True bila satu-satunya bukti interaksi UI yang terekam adalah klik/event JS buta (`v0.5.78`).
+    pub ui_blind_js_click_only: bool,
+    /// Detail kegagalan jangkauan UI terakhir bila `verify_flow`/`tap` menemukan elemen tersembunyi/tertutup.
+    pub ui_reachability_failure_detail: Option<String>,
+    /// Sudah pernah mengirim 1x dorongan pemeriksaan jangkauan UI pada giliran ini (`v0.5.78`).
+    pub ui_unverified_nudge_sent: bool,
 }
 
 impl VerificationTracker {
@@ -2163,6 +2246,11 @@ impl VerificationTracker {
                     if is_code_file(path) {
                         self.edited_code_file = true;
                     }
+                    if is_ui_web_file(path) {
+                        self.edited_ui_file = true;
+                        self.ui_reachability_verified = false;
+                        self.ui_reachability_failure_detail = None;
+                    }
                     if is_test_file_path(path)
                         && !self.edited_test_files.iter().any(|p| p == path)
                     {
@@ -2259,21 +2347,64 @@ impl VerificationTracker {
                 self.sync_aggregate_verdict();
             }
             "browser_exec" => {
-                // v0.5.72: inspeksi/uji langsung di browser headless (`browser_exec`) yang sukses
-                // memuat/mengevaluasi halaman dihitung sebagai kelulusan aspek `RuntimeWeb`
-                // (sehingga menyalip kegagalan probe `curl` lama pada aspek yang sama).
+                // v0.5.78 (Brief 3 — Standar Verifikasi UI):
+                // Bedakan bukti jangkauan nyata (`[UI_REACHABILITY_VERIFIED]`: visible + elementFromPoint + CDP tap)
+                // dari klik JS buta (`[BLIND_JS_CLICK]` / `click` / `eval`). Klik JS buta TIDAK PERNAH boleh
+                // melahirkan cap LULUS pada giliran yang mengedit UI web!
                 let is_close_only = output.contains("Sesi browser ditutup")
                     && !output.contains("OK:")
                     && !output.contains("[1]");
                 let has_browser_err = is_error
                     || output.starts_with("ERROR:")
                     || output.contains("ERROR: ");
-                if !has_browser_err && !is_close_only && !output.trim().is_empty() {
-                    let now_ts =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let has_reach_pass =
+                    output.contains(crate::tools::browser::UI_REACHABILITY_VERIFIED_MARKER)
+                        && !output.contains(crate::tools::browser::UI_REACHABILITY_FAILED_MARKER);
+                let has_reach_fail =
+                    output.contains(crate::tools::browser::UI_REACHABILITY_FAILED_MARKER);
+                let used_blind_click_op = output
+                    .contains(crate::tools::browser::BLIND_JS_CLICK_MARKER)
+                    || args
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter().any(|a| {
+                                let op = a
+                                    .get("op")
+                                    .or_else(|| a.get("action"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                matches!(op.as_str(), "click" | "eval")
+                            })
+                        })
+                        .unwrap_or(false);
+
+                let now_ts =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                if has_reach_fail {
+                    self.ui_reachability_verified = false;
+                    self.ui_reachability_failure_detail = Some(extract_verify_key_line(output));
                     self.upsert_aspect_record(AspectVerifyRecord {
                         aspect: VerifyAspect::RuntimeWeb,
-                        cmd: "browser_exec".to_string(),
+                        cmd: "browser_exec(verify_flow)".to_string(),
+                        passed: false,
+                        exit_code: 1,
+                        local_http_failed: false,
+                        key_line: extract_verify_key_line(output),
+                        raw_output: Some(cap_raw_verify_output(output, 4_000)),
+                        step: (step_1based > 0).then_some(step_1based),
+                        recorded_at: now_ts,
+                    });
+                    self.verified_after_last_edit = true;
+                    self.sync_aggregate_verdict();
+                } else if has_reach_pass && !has_browser_err {
+                    self.ui_reachability_verified = true;
+                    self.ui_blind_js_click_only = false;
+                    self.ui_reachability_failure_detail = None;
+                    self.upsert_aspect_record(AspectVerifyRecord {
+                        aspect: VerifyAspect::RuntimeWeb,
+                        cmd: "browser_exec(verify_flow)".to_string(),
                         passed: true,
                         exit_code: 0,
                         local_http_failed: false,
@@ -2286,6 +2417,29 @@ impl VerificationTracker {
                     self.has_passed_green_verify = true;
                     self.edits_since_last_green_verify = 0;
                     self.sync_aggregate_verdict();
+                } else if !has_browser_err && !is_close_only && !output.trim().is_empty() {
+                    if used_blind_click_op && !self.ui_reachability_verified {
+                        self.ui_blind_js_click_only = true;
+                    }
+                    // Pada giliran yang mengedit UI web, aksi browser_exec tanpa bukti jangkauan nyata
+                    // (mis. klik JS buta / eval / sekadar buka halaman) TIDAK boleh menyalakan cap LULUS!
+                    if !self.edited_ui_file {
+                        self.upsert_aspect_record(AspectVerifyRecord {
+                            aspect: VerifyAspect::RuntimeWeb,
+                            cmd: "browser_exec".to_string(),
+                            passed: true,
+                            exit_code: 0,
+                            local_http_failed: false,
+                            key_line: extract_verify_key_line(output),
+                            raw_output: None,
+                            step: (step_1based > 0).then_some(step_1based),
+                            recorded_at: now_ts,
+                        });
+                        self.verified_after_last_edit = true;
+                        self.has_passed_green_verify = true;
+                        self.edits_since_last_green_verify = 0;
+                        self.sync_aggregate_verdict();
+                    }
                 }
             }
             "run_shell" => {
@@ -2446,6 +2600,17 @@ impl VerificationTracker {
                 };
 
                 if ok {
+                    if self.edited_ui_file {
+                        if is_real_ui_reachability_shell_cmd(&cmd, &clean_output) {
+                            self.ui_reachability_verified = true;
+                            self.ui_blind_js_click_only = false;
+                            self.ui_reachability_failure_detail = None;
+                        } else if is_blind_js_click_shell_cmd(&cmd, &clean_output)
+                            && !self.ui_reachability_verified
+                        {
+                            self.ui_blind_js_click_only = true;
+                        }
+                    }
                     // v0.5.70 (Agregasi per Aspek #2): kelulusan pada perintah majemuk menyalip
                     // seluruh aspek sub-perintah di dalamnya; kelulusan pemeriksa nyata non-probe
                     // juga menyalip kegagalan probe inline sebelumnya.
@@ -2503,6 +2668,32 @@ impl VerificationTracker {
     ///   yang berhasil jalan -> `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]` sambil menyebut kelasnya.
     /// - Tanpa exit code tercatat atau bila verifikasi terakhir sebenarnya LULUS lalu ada edit baru
     ///   (basi): cap berbunyi `[Status Verifikasi Akhir — BELUM TERVERIFIKASI]`, tidak pernah GAGAL.
+    /// Periksa apakah klaim verifikasi UI pada giliran ini belum memenuhi standar bukti jangkauan nyata (`v0.5.78`):
+    /// mengembalikan alasan spesifik bila giliran mengedit berkas UI tetapi hanya memiliki bukti klik JS buta
+    /// atau mengklaim alur UI lulus tanpa pemeriksaan `visible` + `elementFromPoint` + ketukan koordinat nyata.
+    pub fn ui_verification_is_insufficient(&self, final_reply: &str) -> Option<&'static str> {
+        if !self.edited_ui_file || self.ui_reachability_verified {
+            return None;
+        }
+        // Bila kegagalan eksekusi nyata sudah tercatat (GAGAL), biar status GAGAL yang berbicara.
+        if self.last_verify_passed == Some(false)
+            && self.last_verify_failure_class == Some(VerifyFailureClass::ExecutionFailure)
+        {
+            return None;
+        }
+        if self.ui_blind_js_click_only {
+            return Some(
+                "bukti yang tercatat hanya klik/event JS tanpa pemeriksaan keterlihatan, titik klik (elementFromPoint), dan ketukan koordinat nyata",
+            );
+        }
+        if reply_claims_ui_verified(final_reply) {
+            return Some(
+                "klaim keberhasilan alur UI belum disertai pemeriksaan jangkauan nyata (keterlihatan elemen, elementFromPoint, dan ketukan koordinat nyata)",
+            );
+        }
+        None
+    }
+
     pub fn honest_unverified_closing_note(&self, final_reply: &str) -> Option<String> {
         let has_mutation = self.edited_code_file || !self.edited_files.is_empty();
         if !has_mutation {
@@ -2510,6 +2701,13 @@ impl VerificationTracker {
         }
         if final_reply.contains("[Status Verifikasi Akhir") {
             return None;
+        }
+        // v0.5.78 (Brief 3): gerbang menolak bukti klik JS buta untuk klaim UI — wajib cap BELUM TERVERIFIKASI!
+        if let Some(ui_reason) = self.ui_verification_is_insufficient(final_reply) {
+            return Some(format!(
+                "\n\n[Status Verifikasi Akhir — BELUM TERVERIFIKASI] Verifikasi alur UI belum sah ({}): {ui_reason}.",
+                VerifyFailureClass::UiReachabilityUnverified.label()
+            ));
         }
         if !self.has_verification_run {
             // Bila satu-satunya yang terjadi hanyalah kegagalan peluncuran di shell, laporkan
@@ -2611,6 +2809,12 @@ impl VerificationTracker {
         let has_mutation = self.edited_code_file || !self.edited_files.is_empty();
         if !has_mutation {
             return None;
+        }
+        if self.edited_ui_file && !self.ui_reachability_verified && self.ui_blind_js_click_only {
+            return Some(format!(
+                "Verifikasi: belum terverifikasi [{}] — bukti yang tercatat hanya klik/event JS tanpa pemeriksaan keterlihatan, elementFromPoint, dan ketukan koordinat nyata.",
+                VerifyFailureClass::UiReachabilityUnverified.label()
+            ));
         }
         if self.has_verification_run {
             if let Some(ec) = self.last_verify_exit_code {

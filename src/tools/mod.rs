@@ -136,6 +136,8 @@ pub struct Ctx {
     pub active_run_id: Option<String>,
     /// Ringkasan perubahan berkas hasil giliran terakhir (`v0.5.77`) untuk Web SSE `done`, CLI, dan Telegram.
     pub last_run_changes: Arc<std::sync::Mutex<Option<crate::run_changes::RunChangeSummary>>>,
+    /// Penghitung tangkapan layar tinjau visual pada giliran aktif (`v0.5.78`, dibatasi keras maks 2).
+    pub visual_review_screenshots: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Ctx {
@@ -188,6 +190,7 @@ impl Ctx {
             steer_rx: None,
             active_run_id: None,
             last_run_changes: Arc::new(std::sync::Mutex::new(None)),
+            visual_review_screenshots: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
     pub fn with_turn_deadline(

@@ -6,7 +6,9 @@
 use super::{make_review_provider, make_routed_provider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use selencode::agent::context::{infer_model_context_limit, sanitize_interrupted_messages};
+use selencode::agent::context::{
+    resolve_effective_context_limit, sanitize_interrupted_messages,
+};
 use selencode::agent::plan::TurnMode;
 use selencode::agent::ui::UiEvent;
 use selencode::agent::{run_background_review, run_turn_ui_mode};
@@ -149,9 +151,13 @@ impl WebChatExecutor for NativeWebExecutor {
         let effective_auto_approve = req.auto_approve || self.default_auto_approve;
         let mut ctx = Ctx::new(req.cwd.clone(), effective_auto_approve);
         ctx.approver = Arc::new(Approver::channel(effective_auto_approve, approvals));
-        ctx.context_limit_tokens =
-            pcfg.context_limit
-                .unwrap_or_else(|| infer_model_context_limit(&pcfg.model));
+        let model_ctx_cache = self.store.load_model_context_cache();
+        ctx.context_limit_tokens = resolve_effective_context_limit(
+            pcfg.context_limit,
+            model_ctx_cache.get(&pcfg.model).copied(),
+            cfg_snap.agent.context_limit_tokens,
+            &pcfg.model,
+        );
         ctx.store = Some(Arc::clone(&self.store));
         ctx.session_id = Some(session_id.clone());
         ctx.active_run_id = Some(req.run_id.clone());

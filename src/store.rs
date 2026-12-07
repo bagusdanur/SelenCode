@@ -2419,6 +2419,28 @@ impl Store {
         }
     }
 
+    /// Ambil run perubahan berkas paling baru yang BELUM dipulihkan (`restored_at IS NULL`) untuk satu sesi (`v0.5.78`).
+    /// Dipakai oleh `/undo` CLI agar menggunakan satu sumber kebenaran yang identik dengan panel web
+    /// (termasuk memulihkan berkas yang dihapus lewat `run_shell` secara byte-identik).
+    pub fn latest_unrestored_run_changes(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::run_changes::RunChangeSummary>> {
+        let latest_id: Option<String> = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            conn.query_row(
+                "SELECT run_id FROM run_changes WHERE session_id = ?1 AND restored_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        match latest_id {
+            Some(rid) => self.get_run_change_summary(&rid),
+            None => Ok(None),
+        }
+    }
+
     /// Hitung unified diff untuk satu berkas (`rel_path`) di dalam `run_id`.
     pub fn get_run_file_diff(
         &self,

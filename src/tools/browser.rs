@@ -38,6 +38,18 @@ const MAX_EVAL_CHARS: usize = 3_000;
 const MAX_TOTAL_OUTPUT_CHARS: usize = 8_000;
 const DEFAULT_VIEWPORT_W: u32 = 1280;
 const DEFAULT_VIEWPORT_H: u32 = 800;
+const MOBILE_VIEWPORT_W: u32 = 390;
+const MOBILE_VIEWPORT_H: u32 = 844;
+
+/// Penanda baku harness bahwa verifikasi UI telah lolos pemeriksaan jangkauan nyata
+/// (elemen ada + terlihat + bebas tutupan lewat `elementFromPoint` + ketukan koordinat CDP nyata, `v0.5.78`).
+pub const UI_REACHABILITY_VERIFIED_MARKER: &str = "[UI_REACHABILITY_VERIFIED]";
+/// Penanda baku harness bahwa pemeriksaan jangkauan UI menemukan elemen tersembunyi/tertutup/tak terjangkau (`v0.5.78`).
+pub const UI_REACHABILITY_FAILED_MARKER: &str = "[UI_REACHABILITY_FAILED]";
+/// Penanda bahwa aksi klik dilakukan lewat JS langsung (`el.click()`), bukan ketukan koordinat nyata (`v0.5.78`).
+pub const BLIND_JS_CLICK_MARKER: &str = "[BLIND_JS_CLICK]";
+/// Batas keras tangkapan layar tinjau visual per giliran untuk tugas frontend (`v0.5.78` Brief 4.3: maks 2).
+pub const MAX_VISUAL_REVIEW_SCREENSHOTS: usize = 2;
 
 /// Cek cepat berbasis fakta mesin (bukan tebakan kata): apakah browser CDP siap dipakai
 /// (`SELEN_BROWSER_CDP_URL` terisi oleh pemilik atau biner Chromium/Chrome/Edge tersedia di host).
@@ -816,7 +828,212 @@ async fn execute_single_action(
                 return Err(anyhow!("aksi 'click' wajib menyertakan 'selector' atau 'text'"));
             }
             let v = ws.eval_js(&build_click_js(sel, txt)).await?;
-            Ok(v.as_str().unwrap_or("click selesai").to_string())
+            Ok(format!(
+                "{BLIND_JS_CLICK_MARKER} {} (catatan: klik JS langsung tidak membuktikan keterlihatan/jangkauan — pakai op 'tap' atau 'verify_flow' untuk bukti UI sah)",
+                v.as_str().unwrap_or("click selesai")
+            ))
+        }
+        "check_reachability" => {
+            if let Some(vp) = action.get("viewport").and_then(|v| v.as_str()) {
+                apply_viewport_preset(ws, vp).await?;
+            }
+            let mut targets: Vec<(Option<String>, Option<String>)> = Vec::new();
+            if let Some(arr) = action.get("selectors").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        targets.push((Some(s.to_string()), None));
+                    } else if let Some(obj) = item.as_object() {
+                        targets.push((
+                            obj.get("selector").and_then(|v| v.as_str()).map(String::from),
+                            obj.get("text").and_then(|v| v.as_str()).map(String::from),
+                        ));
+                    }
+                }
+            }
+            if targets.is_empty() {
+                let sel = action.get("selector").and_then(|v| v.as_str()).map(String::from);
+                let txt = action.get("text").and_then(|v| v.as_str()).map(String::from);
+                if sel.is_none() && txt.is_none() {
+                    return Err(anyhow!(
+                        "aksi 'check_reachability' wajib menyertakan 'selector', 'text', atau 'selectors[]'"
+                    ));
+                }
+                targets.push((sel, txt));
+            }
+            let mut reports = Vec::with_capacity(targets.len());
+            let mut all_ok = true;
+            for (sel, txt) in &targets {
+                let probe = probe_element_reachability(ws, sel.as_deref(), txt.as_deref()).await?;
+                if !probe.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    all_ok = false;
+                }
+                reports.push(probe);
+            }
+            let tag = if all_ok {
+                UI_REACHABILITY_VERIFIED_MARKER
+            } else {
+                UI_REACHABILITY_FAILED_MARKER
+            };
+            Ok(format!(
+                "{tag} check_reachability ({} target, semua_terjangkau={all_ok}): {}",
+                reports.len(),
+                serde_json::to_string(&reports).unwrap_or_else(|_| "[]".into())
+            ))
+        }
+        "tap" | "real_click" => {
+            if let Some(vp) = action.get("viewport").and_then(|v| v.as_str()) {
+                apply_viewport_preset(ws, vp).await?;
+            }
+            let sel = action.get("selector").and_then(|v| v.as_str());
+            let txt = action.get("text").and_then(|v| v.as_str());
+            if sel.is_none() && txt.is_none() {
+                return Err(anyhow!("aksi 'tap' wajib menyertakan 'selector' atau 'text'"));
+            }
+            let expect_vis = action.get("expect_visible").and_then(|v| v.as_str());
+            let probe = probe_element_reachability(ws, sel, txt).await?;
+            let reachable = probe.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !reachable {
+                let reason = probe
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("elemen tidak terlihat atau tertutup");
+                return Ok(format!(
+                    "{UI_REACHABILITY_FAILED_MARKER} tap ditolak: {reason} | detail={}",
+                    serde_json::to_string(&probe).unwrap_or_default()
+                ));
+            }
+            let cx = probe.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cy = probe.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            dispatch_real_tap_at(ws, cx, cy).await?;
+            if let Some(exp_sel) = expect_vis {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let exp_probe = probe_element_reachability(ws, Some(exp_sel), None).await?;
+                if !exp_probe.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let ereason = exp_probe
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("elemen target pasca-tap tidak terlihat");
+                    return Ok(format!(
+                        "{UI_REACHABILITY_FAILED_MARKER} tap @ ({cx:.0},{cy:.0}) terkirim tetapi expect_visible '{exp_sel}' gagal: {ereason}"
+                    ));
+                }
+            }
+            Ok(format!(
+                "{UI_REACHABILITY_VERIFIED_MARKER} tap koordinat nyata @ ({cx:.0},{cy:.0}) sukses (visible=true, elementFromPoint=ok)"
+            ))
+        }
+        "verify_flow" => {
+            if let Some(vp) = action.get("viewport").and_then(|v| v.as_str()) {
+                apply_viewport_preset(ws, vp).await?;
+            }
+            let steps = action
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("aksi 'verify_flow' wajib menyertakan array 'steps[]'"))?;
+            if steps.is_empty() {
+                return Err(anyhow!("aksi 'verify_flow' membutuhkan minimal 1 langkah pada 'steps[]'"));
+            }
+            let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
+            let mut failed_reason: Option<String> = None;
+            for (idx, st) in steps.iter().enumerate() {
+                let kind = st
+                    .get("action")
+                    .or_else(|| st.get("op"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tap")
+                    .to_ascii_lowercase();
+                let sel = st.get("selector").and_then(|v| v.as_str());
+                let txt = st.get("text").and_then(|v| v.as_str());
+                let label = st
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .or(sel)
+                    .or(txt)
+                    .unwrap_or("langkah");
+                let probe = probe_element_reachability(ws, sel, txt).await?;
+                let reachable = probe.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !reachable {
+                    let r = probe
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tidak terlihat / tertutup");
+                    step_results.push(json!({
+                        "step": idx + 1,
+                        "label": label,
+                        "action": kind,
+                        "ok": false,
+                        "probe": probe
+                    }));
+                    failed_reason = Some(format!("langkah #{} ('{label}'): {r}", idx + 1));
+                    break;
+                }
+                let cx = probe.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let cy = probe.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let mut tapped = false;
+                if matches!(kind.as_str(), "tap" | "click" | "real_click") {
+                    dispatch_real_tap_at(ws, cx, cy).await?;
+                    tapped = true;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                } else if kind == "fill" {
+                    let val = st
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    dispatch_real_tap_at(ws, cx, cy).await?;
+                    if let Some(s) = sel {
+                        let _ = ws.eval_js(&build_fill_js(s, val)).await?;
+                    }
+                    tapped = true;
+                }
+                if let Some(exp_sel) = st.get("expect_visible").and_then(|v| v.as_str()) {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let exp_probe = probe_element_reachability(ws, Some(exp_sel), None).await?;
+                    if !exp_probe.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let er = exp_probe
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tidak terlihat");
+                        step_results.push(json!({
+                            "step": idx + 1,
+                            "label": label,
+                            "action": kind,
+                            "ok": false,
+                            "expect_visible": exp_sel,
+                            "expect_probe": exp_probe
+                        }));
+                        failed_reason = Some(format!(
+                            "langkah #{} ('{label}') expect_visible '{exp_sel}': {er}",
+                            idx + 1
+                        ));
+                        break;
+                    }
+                }
+                step_results.push(json!({
+                    "step": idx + 1,
+                    "label": label,
+                    "action": kind,
+                    "ok": true,
+                    "visible": true,
+                    "occluded": false,
+                    "tapped_at": [cx.round(), cy.round()],
+                    "tap_dispatched": tapped
+                }));
+            }
+            if let Some(reason) = failed_reason {
+                Ok(format!(
+                    "{UI_REACHABILITY_FAILED_MARKER} verify_flow gagal ({}/{} langkah): {reason} | detail={}",
+                    step_results.len().saturating_sub(1),
+                    steps.len(),
+                    serde_json::to_string(&step_results).unwrap_or_default()
+                ))
+            } else {
+                Ok(format!(
+                    "{UI_REACHABILITY_VERIFIED_MARKER} verify_flow LULUS ({}/{} langkah nyata: visible + elementFromPoint + CDP tap): {}",
+                    steps.len(),
+                    steps.len(),
+                    serde_json::to_string(&step_results).unwrap_or_default()
+                ))
+            }
         }
         "fill" | "type" => {
             let sel = action
@@ -915,6 +1132,17 @@ async fn execute_single_action(
             Ok(clip_chars(v.as_str().unwrap_or("(tidak ada tautan)"), 3_000))
         }
         "screenshot" => {
+            let taken = ctx
+                .visual_review_screenshots
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if taken >= MAX_VISUAL_REVIEW_SCREENSHOTS {
+                return Ok(format!(
+                    "Batas tinjau visual tercapai ({taken}/{MAX_VISUAL_REVIEW_SCREENSHOTS} tangkapan layar pada giliran ini) — lakukan perbaikan dari temuan visual yang sudah ada tanpa mengambil tangkapan layar tambahan."
+                ));
+            }
+            if let Some(vp) = action.get("viewport").and_then(|v| v.as_str()) {
+                apply_viewport_preset(ws, vp).await?;
+            }
             let full_page = action
                 .get("full_page")
                 .and_then(|v| v.as_bool())
@@ -950,8 +1178,12 @@ async fn execute_single_action(
                 .ok_or_else(|| anyhow!("CDP Page.captureScreenshot tidak mengembalikan data PNG"))?;
             let bytes = decode_base64(b64)?;
             std::fs::write(&resolved, &bytes)?;
+            let new_cnt = ctx
+                .visual_review_screenshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             Ok(format!(
-                "screenshot tersimpan: {} ({} byte) — periksa dengan read_file atau kirim via send_file",
+                "screenshot tersimpan ({new_cnt}/{MAX_VISUAL_REVIEW_SCREENSHOTS}): {} ({} byte) — periksa dengan read_file untuk tinjau visual lalu poles bila ada cacat kasat mata",
                 resolved.display(),
                 bytes.len()
             ))
@@ -970,9 +1202,169 @@ async fn execute_single_action(
             Ok(clip_chars(&formatted, MAX_EVAL_CHARS))
         }
         other => Err(anyhow!(
-            "aksi browser_exec tidak dikenal: '{other}' (pilihan: goto, wait, snapshot, click, fill, select, press, scroll, extract_text, extract_links, screenshot, eval, close)"
+            "aksi browser_exec tidak dikenal: '{other}' (pilihan: goto, wait, snapshot, check_reachability, tap, verify_flow, click, fill, select, press, scroll, extract_text, extract_links, screenshot, eval, close)"
         )),
     }
+}
+
+/// Bangun skrip JS pemeriksa jangkauan nyata satu elemen (`v0.5.78`):
+/// memeriksa keberadaan, keterlihatan penuh (`display`, `visibility`, `opacity`, `rect`, rantai induk),
+/// menggulir ke viewport, menghitung titik tengah `(cx, cy)`, dan menguji `document.elementFromPoint(cx, cy)`
+/// untuk memastikan titik klik tidak tertutup elemen lain.
+pub fn build_reachability_probe_js(selector: Option<&str>, text: Option<&str>) -> String {
+    let sel_json = selector
+        .and_then(|s| serde_json::to_string(s).ok())
+        .unwrap_or_else(|| "null".to_string());
+    let txt_json = text
+        .and_then(|s| serde_json::to_string(s).ok())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        r#"(() => {{
+  const sel = {sel_json};
+  const txt = {txt_json};
+  let el = null;
+  if (sel) {{
+    try {{ el = document.querySelector(sel); }} catch (e) {{
+      return JSON.stringify({{ selector: sel, exists: false, visible: false, occluded: false, reachable: false, reason: 'selector tidak valid: ' + e.message }});
+    }}
+  }}
+  if (!el && txt) {{
+    const low = txt.toLowerCase();
+    const cands = Array.from(document.querySelectorAll('button,a,input,select,textarea,[role="button"],[onclick]'));
+    el = cands.find(c => ((c.innerText || c.textContent || c.getAttribute('aria-label') || '').trim().toLowerCase().includes(low))) || null;
+  }}
+  if (!el) {{
+    return JSON.stringify({{ selector: sel || txt, exists: false, visible: false, occluded: false, reachable: false, reason: 'elemen tidak ditemukan di DOM' }});
+  }}
+  const describe = (node) => {{
+    if (!node) return 'null';
+    const tag = (node.tagName || 'node').toLowerCase();
+    const id = node.id ? '#' + node.id : '';
+    const cls = typeof node.className === 'string' && node.className.trim()
+      ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.')
+      : '';
+    return tag + id + cls;
+  }};
+  let cur = el;
+  while (cur && cur.nodeType === 1) {{
+    const st = window.getComputedStyle(cur);
+    if (st.display === 'none') {{
+      return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: false, reachable: false, reason: 'tersembunyi (display:none pada ' + describe(cur) + ')' }});
+    }}
+    if (st.visibility === 'hidden' || st.visibility === 'collapse') {{
+      return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: false, reachable: false, reason: 'tersembunyi (visibility:' + st.visibility + ' pada ' + describe(cur) + ')' }});
+    }}
+    if (parseFloat(st.opacity || '1') <= 0.01) {{
+      return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: false, reachable: false, reason: 'tidak terlihat (opacity:0 pada ' + describe(cur) + ')' }});
+    }}
+    if (cur.hasAttribute('inert')) {{
+      return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: false, reachable: false, reason: 'tidak interaktif (inert pada ' + describe(cur) + ')' }});
+    }}
+    cur = cur.parentElement;
+  }}
+  try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+  const r = el.getBoundingClientRect();
+  if (!r || r.width < 1 || r.height < 1) {{
+    return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: false, reachable: false, reason: 'ukuran elemen nol (' + Math.round(r ? r.width : 0) + 'x' + Math.round(r ? r.height : 0) + ')' }});
+  }}
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  if (cx < 0 || cy < 0 || cx > vw || cy > vh) {{
+    return JSON.stringify({{ selector: sel || txt, exists: true, visible: false, occluded: true, occluded_by: 'outside-viewport', cx: Math.round(cx), cy: Math.round(cy), reachable: false, reason: 'titik tengah di luar viewport (' + Math.round(cx) + ',' + Math.round(cy) + ' vs ' + vw + 'x' + vh + ')' }});
+  }}
+  const hit = document.elementFromPoint(cx, cy);
+  const hitOk = Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el) && el.tagName === 'SPAN'));
+  if (!hitOk) {{
+    const cov = describe(hit);
+    return JSON.stringify({{ selector: sel || txt, exists: true, visible: true, occluded: true, occluded_by: cov, cx: Math.round(cx), cy: Math.round(cy), reachable: false, reason: 'titik klik (' + Math.round(cx) + ',' + Math.round(cy) + ') tertutup oleh ' + cov }});
+  }}
+  return JSON.stringify({{ selector: sel || txt, exists: true, visible: true, occluded: false, occluded_by: null, cx: cx, cy: cy, width: Math.round(r.width), height: Math.round(r.height), reachable: true, reason: 'ok' }});
+}})()"#
+    )
+}
+
+async fn probe_element_reachability(
+    ws: &mut CdpWsClient,
+    selector: Option<&str>,
+    text: Option<&str>,
+) -> Result<Value> {
+    let raw = ws.eval_js(&build_reachability_probe_js(selector, text)).await?;
+    let s = raw.as_str().unwrap_or("{}");
+    serde_json::from_str::<Value>(s).or_else(|_| {
+        Ok(json!({
+            "selector": selector.or(text).unwrap_or(""),
+            "exists": false,
+            "visible": false,
+            "occluded": false,
+            "reachable": false,
+            "reason": "gagal membaca hasil probe jangkauan"
+        }))
+    })
+}
+
+async fn dispatch_real_tap_at(ws: &mut CdpWsClient, cx: f64, cy: f64) -> Result<()> {
+    let _ = ws
+        .call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved",
+                "x": cx,
+                "y": cy,
+                "button": "none",
+                "clickCount": 0
+            }),
+        )
+        .await?;
+    let _ = ws
+        .call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": cx,
+                "y": cy,
+                "button": "left",
+                "clickCount": 1
+            }),
+        )
+        .await?;
+    let _ = ws
+        .call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": cx,
+                "y": cy,
+                "button": "left",
+                "clickCount": 1
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn apply_viewport_preset(ws: &mut CdpWsClient, viewport: &str) -> Result<()> {
+    let low = viewport.trim().to_ascii_lowercase();
+    let (w, h, mobile) = if low == "mobile" || low == "phone" || low == "390x844" {
+        (MOBILE_VIEWPORT_W, MOBILE_VIEWPORT_H, true)
+    } else if low == "desktop" || low == "1280x800" {
+        (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H, false)
+    } else {
+        return Ok(());
+    };
+    let _ = ws
+        .call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": if mobile { 2 } else { 1 },
+                "mobile": mobile
+            }),
+        )
+        .await?;
+    Ok(())
 }
 
 pub struct BrowserExec;
@@ -984,10 +1376,12 @@ impl Tool for BrowserExec {
             name: "browser_exec".into(),
             description: "Otomasi browser headless Chromium ringan via CDP (adaptasi Hermes `browser_exec`). \
 Gabungkan beberapa aksi sekaligus dalam `actions[]` (hemat token): \
-`goto`, `wait`, `snapshot` (daftar tombol/input/link ringkas), `click`, `fill`, `select`, `press`, \
-`scroll`, `extract_text`, `extract_links`, `screenshot`, `eval`, `close`. \
-Sesi tab/cookie terjaga antar panggilan hingga idle 3 menit atau `keep_session=false`. \
-Untuk halaman statis biasa tetap utamakan `fetch_url`."
+`goto`, `wait`, `snapshot`, `check_reachability` (uji ada+terlihat+elementFromPoint), \
+`tap` (ketukan koordinat CDP nyata setelah uji jangkauan — WAJIB untuk verifikasi UI sah), \
+`verify_flow` (uji seluruh alur inti UI dalam 1 panggilan: visible + elementFromPoint + ketukan koordinat CDP nyata), \
+`click` (klik JS langsung, BUKAN bukti UI sah), `fill`, `select`, `press`, `scroll`, \
+`extract_text`, `extract_links`, `screenshot` (opsional `viewport:\"mobile\"|\"desktop\"`, maks 2/giliran untuk poles desain), `eval`, `close`. \
+Sesi tab/cookie terjaga antar panggilan hingga idle 3 menit atau `keep_session=false`."
                 .into(),
             parameters: schema(
                 json!({
@@ -1003,10 +1397,14 @@ Untuk halaman statis biasa tetap utamakan `fetch_url`."
                             "properties": {
                                 "op": {
                                     "type": "string",
-                                    "enum": ["goto", "wait", "snapshot", "click", "fill", "select", "press", "scroll", "extract_text", "extract_links", "screenshot", "eval", "close"]
+                                    "enum": ["goto", "wait", "snapshot", "check_reachability", "tap", "verify_flow", "click", "fill", "select", "press", "scroll", "extract_text", "extract_links", "screenshot", "eval", "close"]
                                 },
                                 "url": { "type": "string" },
                                 "selector": { "type": "string" },
+                                "selectors": { "type": "array", "items": { "type": "string" } },
+                                "steps": { "type": "array", "items": { "type": "object" } },
+                                "expect_visible": { "type": "string" },
+                                "viewport": { "type": "string", "enum": ["mobile", "desktop"] },
                                 "text": { "type": "string" },
                                 "value": { "type": "string" },
                                 "key": { "type": "string" },
