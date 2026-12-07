@@ -238,7 +238,7 @@ fn main_agent_lean_prompt_cap_unchanged_v0548() {
     let simple_specs = active_tool_specs(&reg, &simple_ts, TurnMode::Execute);
     let sys = build_system_prompt(&dir, &simple_specs);
     assert!(sys.contains("PATUHI PERSIS"));
-    assert!(sys.contains("modul kecil"));
+    assert!(sys.contains("utuh/kohesif"));
     let msgs = vec![
         Message::text(Role::System, sys),
         Message::text(Role::User, "buat file hello.txt berisi Halo Dunia"),
