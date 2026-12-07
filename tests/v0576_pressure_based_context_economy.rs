@@ -349,12 +349,20 @@ async fn background_review_completes_14k_skill_patch_above_legacy_27k_cap() {
         .unwrap()
         .expect("siklus review wajib tuntas tanpa mati di pagu 9k/27k lama");
 
-    // Pastikan `skill_view` di dalam fork review memuat bagian akhir skill 14k secara utuh!
+    // Pastikan `skill_view` di dalam fork review memuat bagian akhir skill 14k secara utuh di Block::ToolResult!
     let seen = prov.seen_msgs.lock().unwrap();
-    let call2_joined: String = seen[1].iter().map(|m| m.plain_text()).collect::<Vec<_>>().join("\n");
+    let sv_result = seen[1]
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|b| match b {
+            Block::ToolResult { id, content, .. } if id == "rv_sv" => Some(content.as_str()),
+            _ => None,
+        })
+        .expect("hasil ToolResult skill_view (rv_sv) wajib hadir di panggilan ke-2 fork review");
     assert!(
-        call2_joined.contains("Kirim artefak ke /tmp/staging."),
-        "skill_view di fork review wajib melihat bagian akhir SKILL.md 14k (bukan terpotong 2.200 char!)"
+        sv_result.chars().count() > 13_500 && sv_result.contains("Kirim artefak ke /tmp/staging."),
+        "skill_view di fork review wajib melihat seluruh SKILL.md 14k termasuk bagian akhir (bukan terpotong 2.200 char!), len={}",
+        sv_result.chars().count()
     );
     // Pastikan patch benar-benar tertulis di disk & total token (> 42k) tercatat tanpa ditolak!
     let updated = std::fs::read_to_string(sk_dir.join("SKILL.md")).unwrap();
