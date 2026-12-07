@@ -4471,6 +4471,7 @@ async fn handle_chat_stream(
                                 "runId": coord_run.run_id,
                                 "approval": approval_obj
                             });
+                            let aid_for_timeout = aid.clone();
                             let seq = if let Ok(mut s) = coord_run.snap.lock() {
                                 s.seq += 1;
                                 s.approvals.push(PendingApprovalEntry {
@@ -4488,6 +4489,29 @@ async fn handle_chat_stream(
                                 payload,
                                 terminal: false,
                             });
+                            // Fail-closed approval timeout ala Hermes (default 300 detik, dapat diatur via
+                            // `SELEN_APPROVAL_TIMEOUT_SECS`; `0` menonaktifkan). Jika operator tidak merespons,
+                            // approval otomatis ditolak (`timeout_deny`) agar aksi VPS tidak pernah menggantung/lolos.
+                            let timeout_secs = std::env::var("SELEN_APPROVAL_TIMEOUT_SECS")
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                .unwrap_or(300);
+                            if timeout_secs > 0 {
+                                let run_ref = Arc::clone(&coord_run);
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+                                    let expired = run_ref.snap.lock().ok().and_then(|mut s| {
+                                        let pos = s.approvals.iter().position(|e| e.id == aid_for_timeout)?;
+                                        Some(s.approvals.remove(pos))
+                                    });
+                                    if let Some(entry) = expired {
+                                        let _ = entry.reply.send(false);
+                                        let _ = run_ref
+                                            .resolved_tx
+                                            .send((entry.id, "timeout_deny".to_string()));
+                                    }
+                                });
+                            }
                         }
                         None => {
                             app_closed = true;

@@ -552,10 +552,483 @@ impl ApprovalClass {
     }
 }
 
-/// Deteksi apakah judul/detail approval mengandung aksi destruktif, berbahaya, atau keluar workspace.
+/// Deteksi apakah sebuah perintah shell menyentuh aksi mutasi/destruktif Ops Web & VPS
+/// (setara lapisan `DANGEROUS_PATTERNS` Hermes, namun tetap membedakan perintah baca-saja
+/// seperti `systemctl status`, `pm2 list/logs`, `docker ps/logs`, `nginx -t`, `ufw status`,
+/// `iptables -L`, `crontab -l`, dan `SELECT` agar tidak menimbulkan false positive).
+pub fn is_ops_vps_mutating_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. Pola SQL destruktif & migrasi DB live pada teks perintah utuh.
+    let db_danger_phrases = [
+        "drop table",
+        "drop database",
+        "drop schema",
+        "drop index",
+        "drop view",
+        "truncate table",
+        "delete from ",
+        "alter table ",
+        "grant all ",
+        "revoke ",
+        "prisma migrate deploy",
+        "prisma migrate reset",
+        "prisma db push",
+        "alembic upgrade",
+        "alembic downgrade",
+        "knex migrate",
+        "sequelize db:migrate",
+        "manage.py migrate",
+        "rails db:migrate",
+        "diesel migration run",
+        "sqlx migrate run",
+        "goose up",
+        "goose down",
+        "flyway migrate",
+        "flyway clean",
+    ];
+    if db_danger_phrases.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    // 2. Analisis per segmen perintah berantai (`&&`, `||`, `;`, `|`, newline).
+    for segment in split_shell_segments(&lower) {
+        let raw_tokens: Vec<String> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | '`' | '(' | ')')).to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+
+        // Lewati prefix wrapper (`VAR=VAL`, `env`, `command`, `exec`, `nohup`, `timeout <dur>`, `run_shell:`).
+        let mut idx = 0usize;
+        while idx < raw_tokens.len() {
+            let tok = raw_tokens[idx].as_str();
+            if tok.ends_with(':') && matches!(tok, "run_shell:" | "shell_session:" | "bg_start:") {
+                idx += 1;
+                continue;
+            }
+            if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+                idx += 1;
+                continue;
+            }
+            if matches!(tok, "env" | "command" | "exec" | "nohup" | "sudo") {
+                idx += 1;
+                continue;
+            }
+            if tok == "timeout" {
+                idx += 1;
+                if idx < raw_tokens.len() {
+                    idx += 1; // lewati argumen durasi timeout
+                }
+                continue;
+            }
+            break;
+        }
+        if idx >= raw_tokens.len() {
+            continue;
+        }
+
+        let cmd_clean = raw_tokens[idx].replace('\\', "");
+        let bin = cmd_clean.rsplit('/').next().unwrap_or(&cmd_clean);
+        let args: Vec<&str> = raw_tokens[idx + 1..].iter().map(String::as_str).collect();
+        let first_sub = args
+            .iter()
+            .copied()
+            .find(|a| !a.starts_with('-'))
+            .unwrap_or("");
+
+        // A. Systemd & SysV service control
+        if bin == "systemctl" {
+            if args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "stop"
+                        | "restart"
+                        | "reload"
+                        | "try-restart"
+                        | "reload-or-restart"
+                        | "start"
+                        | "enable"
+                        | "disable"
+                        | "mask"
+                        | "unmask"
+                        | "daemon-reload"
+                        | "daemon-reexec"
+                        | "kill"
+                        | "reset-failed"
+                        | "reboot"
+                        | "poweroff"
+                        | "halt"
+                )
+            }) {
+                return true;
+            }
+        }
+        if bin == "service" {
+            // `service <name> <action>`
+            if let Some(&action) = args.iter().filter(|a| !a.starts_with('-')).nth(1) {
+                if matches!(action, "stop" | "restart" | "reload" | "force-reload" | "start") {
+                    return true;
+                }
+            }
+        }
+
+        // B. Process managers (PM2 / Supervisor) & kill proses
+        if bin == "pm2" {
+            if matches!(
+                first_sub,
+                "restart"
+                    | "reload"
+                    | "gracefulreload"
+                    | "stop"
+                    | "delete"
+                    | "del"
+                    | "kill"
+                    | "start"
+                    | "scale"
+                    | "save"
+                    | "flush"
+                    | "reset"
+                    | "resurrect"
+                    | "startup"
+                    | "unstartup"
+                    | "update"
+                    | "deploy"
+            ) {
+                return true;
+            }
+        }
+        if bin == "supervisorctl" {
+            if matches!(
+                first_sub,
+                "restart"
+                    | "stop"
+                    | "start"
+                    | "reread"
+                    | "update"
+                    | "reload"
+                    | "shutdown"
+                    | "remove"
+                    | "add"
+                    | "clear"
+            ) {
+                return true;
+            }
+        }
+        if matches!(bin, "killall" | "pkill" | "taskkill") {
+            return true;
+        }
+        if bin == "kill" {
+            // Izinkan `kill -0 <pid>` (hanya cek hidup/mati proses tanpa mematikan).
+            let is_probe_only = args.iter().any(|a| *a == "-0")
+                && !args.iter().any(|a| a.starts_with('-') && *a != "-0");
+            if !is_probe_only && !args.is_empty() {
+                return true;
+            }
+        }
+
+        // C. Docker & Docker Compose mutations
+        if bin == "docker" {
+            if args.contains(&"compose") {
+                if args.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "up" | "down"
+                            | "restart"
+                            | "stop"
+                            | "start"
+                            | "rm"
+                            | "kill"
+                            | "exec"
+                            | "push"
+                            | "scale"
+                    )
+                }) {
+                    return true;
+                }
+            } else if matches!(
+                first_sub,
+                "rm" | "rmi"
+                    | "stop"
+                    | "kill"
+                    | "restart"
+                    | "pause"
+                    | "unpause"
+                    | "start"
+                    | "run"
+                    | "exec"
+                    | "push"
+                    | "deploy"
+                    | "swarm"
+                    | "stack"
+                    | "service"
+                    | "secret"
+                    | "config"
+            ) {
+                return true;
+            } else if matches!(first_sub, "system" | "container" | "image" | "volume" | "network") {
+                if args.iter().skip(1).any(|a| {
+                    matches!(
+                        *a,
+                        "prune" | "rm" | "stop" | "kill" | "restart" | "disconnect" | "create"
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+        if bin == "docker-compose" {
+            if args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "up" | "down"
+                        | "restart"
+                        | "stop"
+                        | "start"
+                        | "rm"
+                        | "kill"
+                        | "exec"
+                        | "push"
+                        | "scale"
+                )
+            }) {
+                return true;
+            }
+        }
+
+        // D. Web server / Reverse proxy / SSL
+        if bin == "nginx" && args.contains(&"-s") {
+            return true;
+        }
+        if bin == "caddy"
+            && matches!(
+                first_sub,
+                "stop" | "reload" | "start" | "run" | "trust" | "untrust"
+            )
+        {
+            return true;
+        }
+        if matches!(bin, "apache2ctl" | "apachectl")
+            && matches!(
+                first_sub,
+                "stop" | "restart" | "graceful" | "graceful-stop" | "start"
+            )
+        {
+            return true;
+        }
+        if bin == "certbot"
+            && matches!(
+                first_sub,
+                "certonly"
+                    | "run"
+                    | "renew"
+                    | "delete"
+                    | "revoke"
+                    | "install"
+                    | "enhance"
+                    | "register"
+                    | "unregister"
+            )
+        {
+            return true;
+        }
+
+        // E. Firewall, Cron, Disk, Power, & Administrasi user
+        if bin == "ufw"
+            && matches!(
+                first_sub,
+                "enable"
+                    | "disable"
+                    | "allow"
+                    | "deny"
+                    | "reject"
+                    | "limit"
+                    | "delete"
+                    | "reset"
+                    | "reload"
+                    | "default"
+                    | "insert"
+                    | "route"
+            )
+        {
+            return true;
+        }
+        if matches!(bin, "iptables" | "ip6tables")
+            && args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "-a" | "-d"
+                        | "-i"
+                        | "-r"
+                        | "-f"
+                        | "-x"
+                        | "-p"
+                        | "-n"
+                        | "-z"
+                        | "--append"
+                        | "--delete"
+                        | "--insert"
+                        | "--replace"
+                        | "--flush"
+                        | "--policy"
+                )
+            })
+        {
+            return true;
+        }
+        if bin == "nft"
+            && (matches!(
+                first_sub,
+                "add" | "delete" | "flush" | "replace" | "insert" | "create" | "destroy"
+            ) || args.contains(&"-f"))
+        {
+            return true;
+        }
+        if bin == "crontab" && !args.contains(&"-l") && !args.is_empty() {
+            return true;
+        }
+        if matches!(
+            bin,
+            "reboot"
+                | "shutdown"
+                | "poweroff"
+                | "halt"
+                | "telinit"
+                | "fdisk"
+                | "parted"
+                | "mount"
+                | "umount"
+                | "swapoff"
+                | "useradd"
+                | "userdel"
+                | "usermod"
+                | "groupadd"
+                | "groupdel"
+                | "passwd"
+                | "visudo"
+        ) || bin == "mkfs"
+            || bin.starts_with("mkfs.")
+        {
+            return true;
+        }
+        if bin == "dd" && args.iter().any(|a| a.starts_with("of=") || a.starts_with("if=")) {
+            return true;
+        }
+
+        // F. Redis destructive CLI
+        if bin == "redis-cli"
+            && args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "flushall" | "flushdb" | "shutdown" | "del" | "unlink" | "config"
+                )
+            })
+        {
+            // Khusus `config`, hanya blokir bila `config set` / `config rewrite`.
+            let is_config_read = args.contains(&"config")
+                && args.contains(&"get")
+                && !args.contains(&"set")
+                && !args.contains(&"rewrite")
+                && !args.iter().any(|a| matches!(*a, "flushall" | "flushdb" | "shutdown" | "del" | "unlink"));
+            if !is_config_read {
+                return true;
+            }
+        }
+
+        // G. Akses remote host (SSH/SCP/SFTP/Rsync remote)
+        if matches!(bin, "ssh" | "scp" | "sftp" | "ssh-copy-id") {
+            return true;
+        }
+        if bin == "rsync"
+            && args.iter().any(|a| {
+                if a.starts_with('-') {
+                    return false;
+                }
+                if a.contains('@') {
+                    return true;
+                }
+                // Remote `host:path` (bukan drive Windows `c:\...` atau `c:/...`).
+                match a.find(':') {
+                    Some(pos) if pos >= 2 => true,
+                    _ => false,
+                }
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn split_shell_segments(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b';' || b == b'\n' || b == b'\r' || b == b'|' {
+            if i > start {
+                out.push(&s[start..i]);
+            }
+            if b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+            if i > start {
+                out.push(&s[start..i]);
+            }
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Deteksi apakah judul/detail approval mengandung aksi destruktif, berbahaya, Ops VPS mutatif,
+/// atau keluar workspace.
 pub fn is_destructive_or_external_action(title: &str, detail: &str) -> bool {
+    let cat = tool_category_from_title(title);
+    let is_file_edit = matches!(cat.as_str(), "write_file" | "edit_file" | "lsp_rename");
+
+    // Khusus tool tulis/edit berkas: evaluasi target path di `title` (jangan salah blokir
+    // isi diff kode/skrip/migrasi yang sah di dalam workspace).
+    if is_file_edit {
+        let low_title = title.to_ascii_lowercase();
+        let file_danger_paths = [
+            "../",
+            "..\\",
+            "/etc/",
+            "/root/",
+            "/var/spool/cron",
+            "c:\\windows",
+            ".env",
+            "id_rsa",
+            ".ssh/",
+            ".ssh\\",
+            "authorized_keys",
+        ];
+        return file_danger_paths.iter().any(|p| low_title.contains(p));
+    }
+
     let combined = format!("{title}\n{detail}").to_ascii_lowercase();
-    if is_forbidden_command(&combined) {
+    if is_forbidden_command(&combined) || is_ops_vps_mutating_command(&combined) {
         return true;
     }
     let danger_patterns = [
