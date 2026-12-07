@@ -135,9 +135,15 @@ async fn v0582_mid_stream_tcp_drop_recovers_full_answer_on_reattach_and_post_don
         key_configured: true,
         models: Vec::new(),
     };
-    let srv = start_web_server_with_config(cfg, store, Arc::new(SlowStreamingExec))
-        .await
-        .expect("server web lokal harus berhasil berjalan");
+    let srv = start_web_server_with_config(
+        cfg,
+        store,
+        Arc::new(SlowStreamingExec),
+        Arc::new(std::sync::Mutex::new(selencode::config::Config::empty())),
+        None,
+    )
+    .await
+    .expect("server web lokal harus berhasil berjalan");
     let addr = srv.addr;
 
     // 1. Buka POST /api/chat/stream lalu PUTUSKAN soket TCP tepat setelah `Bagian-1` diterima!
