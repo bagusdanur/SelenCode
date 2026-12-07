@@ -97,7 +97,14 @@ async fn bg_manager_stop_kills_child_process_tree_without_orphans() {
     // `orphan_marker`. Jika `bg_stop` hanya membunuh shell induk (tanpa process tree), anak tetap
     // hidup dan akan membuat `orphan_marker`.
     #[cfg(windows)]
-    let cmd = r#"cmd /C "echo READY && ping -n 3 127.0.0.1 > NUL && echo alive > orphan_marker""#;
+    let cmd = {
+        std::fs::write(
+            cwd.join("child.cmd"),
+            "@echo off\r\necho READY\r\nping -n 4 127.0.0.1 > NUL\r\necho alive > orphan_marker\r\n",
+        )
+        .unwrap();
+        "cmd /C child.cmd"
+    };
     #[cfg(not(windows))]
     let cmd = "sh -c '(sleep 1 && touch orphan_marker) & echo READY; wait'";
 
@@ -122,9 +129,9 @@ async fn bg_manager_stop_kills_child_process_tree_without_orphans() {
     assert_eq!(stopped.state, JobState::Stopped);
     assert_eq!(mgr.running_count(), 0);
 
-    // Tunggu melewati durasi tidur proses anak (`ping -n 3` ~2 dtk di Windows, `sleep 1` di Unix).
+    // Tunggu melewati durasi tidur proses anak (`ping -n 4` ~3 dtk di Windows, `sleep 1` di Unix).
     #[cfg(windows)]
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    tokio::time::sleep(Duration::from_millis(3400)).await;
     #[cfg(not(windows))]
     tokio::time::sleep(Duration::from_millis(1400)).await;
 
