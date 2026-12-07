@@ -1904,11 +1904,21 @@ async fn run_turn_inner(
         // permukaan (CLI/TUI, Telegram, Web — sesi baru maupun resume), di luar `cap_dynamic_injection`
         // agar tidak pernah terpotong oleh `folder_map`/`memory` dan tetap 100% byte-identik demi KV cache.
         if !eligible_skills.is_empty() {
-            let skills_sec = crate::skills::format_skills_prompt_section(
-                &eligible_skills,
-                &skill_filter_ctx,
-                skill_idx_budget,
-            );
+            let full_index_mode = !is_resume_call
+                || cur_active.contains("skills_view")
+                || cur_active.contains("skills_mem");
+            let skills_sec = if full_index_mode {
+                crate::skills::format_skills_prompt_section(
+                    &eligible_skills,
+                    &skill_filter_ctx,
+                    skill_idx_budget,
+                )
+            } else {
+                crate::skills::format_skills_prompt_section_compact_names(
+                    &eligible_skills,
+                    &skill_filter_ctx,
+                )
+            };
             if !skills_sec.is_empty() {
                 sys.push('\n');
                 sys.push_str(&skills_sec);

@@ -1173,6 +1173,33 @@ pub fn format_skills_prompt_section(
     render_skills_prompt_body(&kept, 48, true)
 }
 
+/// Varian ringkas `[nama saja]` untuk `lean_resume` saat `skills_view` belum aktif (parity
+/// `compact_categories` Hermes `agent/prompt_builder.py` L1311-1330, `v0.5.74`):
+/// tidak pernah menyembunyikan nama skill, tetap membawa perintah pindai singkat, namun sangat hemat
+/// (~350–450 char untuk 14 skill) agar giliran resume kueri ringan tetap super-ramping.
+pub fn format_skills_prompt_section_compact_names(
+    skills: &[SkillInfo],
+    fctx: &SkillFilterContext<'_>,
+) -> String {
+    let filtered = filter_skills_for_index(skills, fctx);
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let mut by_cat: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for s in &filtered {
+        by_cat.entry(s.category.as_str()).or_default().push(s.name.as_str());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (cat, mut names) in by_cat {
+        names.sort();
+        lines.push(format!("  {cat}: {}", names.join(", ")));
+    }
+    format!(
+        "## Skills\nPindai `<available_skills>`; bila ada yang cocok/relevan sebagian, muat lewat `skill_view(name)` dan nyatakan alasannya.\n<available_skills>\n{}\n</available_skills>",
+        lines.join("\n")
+    )
+}
+
 /// Format indeks skill dengan pengaman pagu token (Bagian 5 #6 v0.5.6):
 /// bila indeks gabungan melebihi `max_tokens`, urutan pemangkasan prioritas adalah
 /// **bawaan (builtin) duluan -> user kustom -> proyek (dipertahankan paling akhir)**.
