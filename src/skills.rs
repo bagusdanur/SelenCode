@@ -978,9 +978,11 @@ pub fn skill_matches_filter(skill: &SkillInfo, fctx: &SkillFilterContext<'_>) ->
     let cond = &skill.conditions;
     // 1. Platform OS (`platforms`: kosong = semua OS; `android`/`termux` juga cocok `linux` bila diminta).
     if !cond.platforms.is_empty() {
-        let cur = normalize_platform_alias(&fctx.os_platform.to_ascii_lowercase()).to_string();
+        let cur_low = fctx.os_platform.to_ascii_lowercase();
+        let cur = normalize_platform_alias(&cur_low);
         let ok = cond.platforms.iter().any(|p| {
-            let want = normalize_platform_alias(&p.to_ascii_lowercase());
+            let p_low = p.to_ascii_lowercase();
+            let want = normalize_platform_alias(&p_low);
             want == cur || (cur == "android" && want == "linux")
         });
         if !ok {
