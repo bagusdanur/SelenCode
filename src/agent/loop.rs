@@ -10,12 +10,12 @@ use super::context::{
     analyze_token_breakdown, annotate_stale_reads_in_snapshot, auto_outline, build_folder_map,
     build_resume_snapshot_with_read_status, build_resume_system_prompt, build_system_prompt,
     cache_aware_proactive_min_reclaim, cap_dynamic_injection, compact_messages_structured,
-    compaction_threshold_tokens_for_model, estimate_tokens, expand_at_mentions, head_tail_truncate,
+    compaction_threshold_tokens_for_model, estimate_tokens, expand_at_mentions,
     proactive_prune_context_with_archive, proactive_prune_context_with_archive_protecting_turn,
-    proactive_prune_pressure_threshold, prune_old_tool_results_with_archive_protecting_turn,
-    prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
-    session_archive_dir, should_use_lean_resume, spillover_if_needed, spillover_with_preview,
-    strip_old_images_cache_stable, DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+    proactive_prune_pressure_threshold, prune_oversized_pending_tool_batch_with_archive,
+    reanchor_current_turn_user_idx, session_archive_dir, should_use_lean_resume,
+    spillover_if_needed, spillover_with_preview, strip_old_images_cache_stable,
+    DEFAULT_COMPACTION_THRESHOLD_PERCENT,
 };
 use crate::tool_display::{
     build_template_closing_summary_with_status, format_tool_event_from_preview,
@@ -1859,9 +1859,12 @@ async fn run_turn_inner(
     let eligible_skills =
         crate::skills::filter_skills_for_index(&installed_skills, &skill_filter_ctx);
     let provider_max_output_tokens = provider.configured_max_output_tokens() as usize;
-    // v0.5.76 (ekonomi konteks berbasis tekanan ala Hermes): `lean_resume` menilai tekanan terhadap
-    // jendela konteks model aktif (`>= 25%` jendela efektif), bukan aktif tanpa syarat pada konteks longgar!
-    let lean_resume = ctx.is_resumed_session
+    // v0.5.76 (ekonomi konteks berbasis tekanan ala Hermes):
+    // - `is_resumed` mempertahankan pemilihan toolset lazy saat sesi dilanjutkan (`select_resume_initial_toolsets`).
+    // - `lean_resume` (pemadatan riwayat pra-resume & pengetatan indeks/refresh) HANYA aktif bila tekanan
+    //   konteks melampaui >= 25% jendela efektif model aktif, bukan aktif tanpa syarat pada konteks longgar!
+    let is_resumed = ctx.is_resumed_session && !messages.is_empty();
+    let lean_resume = is_resumed
         && should_use_lean_resume(messages, ctx.context_limit_tokens, provider_max_output_tokens);
     // Perbaikan 2 (v0.5.11) + Perbaikan 1 (v0.5.13) + v0.5.74: jaring pengaman sempit gerbang skill
     // hanya untuk 2 disiplin inti (`systematic-debugging` & `test-driven-development`) dari daftar
@@ -1882,7 +1885,7 @@ async fn run_turn_inner(
     } else {
         raw_required_skill
     };
-    let mut active_toolsets = if lean_resume {
+    let mut active_toolsets = if is_resumed {
         let mut s = crate::tools::toolsets::select_resume_initial_toolsets(
             user_prompt,
             &ctx.cwd,
@@ -1925,7 +1928,7 @@ async fn run_turn_inner(
         &active_toolsets,
         &loaded_mcp_tools,
         mode,
-        lean_resume,
+        is_resumed,
     );
 
     // Helper lokal untuk menyusun System Prompt + Konteks Sesi (Snapshot Awal).
@@ -4090,7 +4093,7 @@ async fn run_turn_inner(
                         &active_toolsets,
                         &loaded_mcp_tools,
                         mode,
-                        lean_resume,
+                        is_resumed,
                     );
                     let active_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
                     (
@@ -4125,7 +4128,7 @@ async fn run_turn_inner(
                         &active_toolsets,
                         &loaded_mcp_tools,
                         mode,
-                        lean_resume,
+                        is_resumed,
                     );
                     (
                         format!(
@@ -4844,7 +4847,7 @@ async fn run_turn_inner(
                         &active_toolsets,
                         &loaded_mcp_tools,
                         mode,
-                        lean_resume,
+                        is_resumed,
                     );
                 }
                 if let Some(Block::ToolResult { content, .. }) = results.last_mut() {
