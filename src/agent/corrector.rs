@@ -2421,9 +2421,11 @@ impl VerificationTracker {
                     if used_blind_click_op && !self.ui_reachability_verified {
                         self.ui_blind_js_click_only = true;
                     }
-                    // Pada giliran yang mengedit UI web, aksi browser_exec tanpa bukti jangkauan nyata
-                    // (mis. klik JS buta / eval / sekadar buka halaman) TIDAK boleh menyalakan cap LULUS!
-                    if !self.edited_ui_file {
+                    // `browser_exec` non-error tanpa klik JS buta (mis. `goto` halaman live) tetap
+                    // menyalip kegagalan koneksi `curl` lama pada aspek `RuntimeWeb` agar tidak
+                    // salah dicap GAGAL; namun TIDAK menyalakan `ui_reachability_verified` sehingga
+                    // klaim alur UI tanpa `verify_flow`/`tap` tetap tertahan di `BELUM TERVERIFIKASI`.
+                    if !used_blind_click_op || !self.edited_ui_file {
                         self.upsert_aspect_record(AspectVerifyRecord {
                             aspect: VerifyAspect::RuntimeWeb,
                             cmd: "browser_exec".to_string(),
