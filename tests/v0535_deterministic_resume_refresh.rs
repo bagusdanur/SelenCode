@@ -133,7 +133,9 @@ async fn v0535_resume_auto_injects_fresh_content_annotates_stale_and_updates_tra
     let snap2 = snaps2.lock().unwrap()[0].clone();
     let snap2_sys = snap2
         .iter()
-        .filter(|m| m.role == Role::System)
+        .filter(|m| {
+            m.role == Role::System || m.plain_text().contains("[RUNTIME_CONTEXT")
+        })
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
@@ -184,7 +186,9 @@ async fn v0535_resume_auto_injects_fresh_content_annotates_stale_and_updates_tra
 
     let snap3_sys = snaps3.lock().unwrap()[0]
         .iter()
-        .filter(|m| m.role == Role::System)
+        .filter(|m| {
+            m.role == Role::System || m.plain_text().contains("[RUNTIME_CONTEXT")
+        })
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
@@ -340,7 +344,9 @@ async fn v0535_deleted_file_is_annotated_stale_without_content_injection() {
     let snap = snaps.lock().unwrap()[0].clone();
     let sys_txt = snap
         .iter()
-        .filter(|m| m.role == Role::System)
+        .filter(|m| {
+            m.role == Role::System || m.plain_text().contains("[RUNTIME_CONTEXT")
+        })
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
@@ -524,7 +530,9 @@ async fn v0535_mid_session_non_resume_annotates_tool_result_and_injects_fresh_co
         .join("\n");
     let sys_txt = snap
         .iter()
-        .filter(|m| m.role == Role::System)
+        .filter(|m| {
+            m.role == Role::System || m.plain_text().contains("[RUNTIME_CONTEXT")
+        })
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");

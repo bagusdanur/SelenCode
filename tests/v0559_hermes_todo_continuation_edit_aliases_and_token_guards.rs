@@ -467,7 +467,7 @@ async fn v0559_changed_files_section_is_skipped_on_delivery_and_tightly_capped_o
     .unwrap();
     let sys_del: String = snaps_del.lock().unwrap()[0]
         .iter()
-        .filter(|m| m.role == Role::System)
+        .filter(|m| m.role == Role::System || msg_text(m).contains("[RUNTIME_CONTEXT"))
         .map(msg_text)
         .collect::<Vec<_>>()
         .join("\n");

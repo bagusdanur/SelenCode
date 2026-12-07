@@ -109,7 +109,10 @@ async fn m1_dynamic_snapshot_signals_modified_and_deleted_but_not_unchanged() {
             let n = self.step.fetch_add(1, Ordering::SeqCst);
             let sys_text = msgs
                 .iter()
-                .filter(|m| m.role == Role::System)
+                .filter(|m| {
+                    m.role == Role::System
+                        || m.plain_text().contains("[RUNTIME_CONTEXT")
+                })
                 .map(|m| m.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
