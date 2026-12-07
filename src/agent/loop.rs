@@ -13,7 +13,6 @@ use super::context::{
     compaction_threshold_tokens, estimate_tokens, expand_at_mentions, head_tail_truncate,
     needs_compaction, proactive_prune_context_with_archive,
     proactive_prune_context_with_archive_protecting_turn,
-    prune_old_skill_results_with_archive_protecting_turn,
     prune_old_tool_results_with_archive_protecting_turn,
     prune_oversized_pending_tool_batch_with_archive, reanchor_current_turn_user_idx,
     session_archive_dir, spillover_if_needed, spillover_with_preview,
@@ -1408,12 +1407,46 @@ pub fn extract_skill_md_name_from_path(path: &str) -> Option<String> {
     Some(skill_name.to_ascii_lowercase())
 }
 
-/// Pastikan isi skill `<skill_name_lower>` masih hadir secara utuh (belum dipangkas oleh prune/kompresi)
-/// pada pesan giliran aktif saat ini (`messages[turn_start..]`).
+/// Kunci dedup `skill_view` pada giliran aktif (`v0.5.75`, adaptasi Hermes `skills_tool_dedup.py`):
+/// membedakan nama skill, file referensi (`path`), dan nomor halaman (`part`) sehingga paginasi
+/// (`part=2`) maupun file referensi berbeda tidak pernah terblokir salah.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LoadedSkillKey {
+    skill_lower: String,
+    ref_path: Option<String>,
+    part: usize,
+}
+
+/// Catatan isi skill yang sudah tersaji utuh pada giliran aktif beserta sidik jari byte-identik.
+#[derive(Debug, Clone)]
+struct LoadedSkillEntry {
+    fingerprint: String,
+    file_chars: usize,
+    paginated: bool,
+    total_parts: usize,
+}
+
+fn normalize_skill_ref_path(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().replace('\\', "/"))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_skill_part_arg(args: &serde_json::Value) -> usize {
+    args.get("part")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Pastikan isi skill `<skill_name_lower>` (beserta `ref_path` & `part` yang cocok) masih hadir
+/// secara utuh (belum dipangkas/terkompresi) pada pesan giliran aktif saat ini (`messages[turn_start..]`).
 fn has_active_unpruned_skill_in_turn(
     messages: &[Message],
     turn_start: Option<usize>,
     skill_name_lower: &str,
+    ref_path: Option<&str>,
+    part: usize,
 ) -> bool {
     let start = turn_start.unwrap_or(0).min(messages.len());
     let mut matching_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1422,18 +1455,18 @@ fn has_active_unpruned_skill_in_turn(
             for b in &m.content {
                 if let Block::ToolUse { id, name, args } = b {
                     let is_match = if name == "skill_view" {
-                        let no_ref = args
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().is_empty())
-                            .unwrap_or(true);
-                        no_ref
+                        let call_ref = normalize_skill_ref_path(
+                            args.get("path").and_then(|v| v.as_str()),
+                        );
+                        let call_part = extract_skill_part_arg(args);
+                        call_ref.as_deref() == ref_path
+                            && call_part == part
                             && args
                                 .get("name")
                                 .and_then(|v| v.as_str())
                                 .map(|n| n.trim().eq_ignore_ascii_case(skill_name_lower))
                                 .unwrap_or(false)
-                    } else if name == "read_file" {
+                    } else if name == "read_file" && ref_path.is_none() && part == 1 {
                         args.get("path")
                             .and_then(|v| v.as_str())
                             .and_then(extract_skill_md_name_from_path)
@@ -1463,10 +1496,13 @@ fn has_active_unpruned_skill_in_turn(
                 {
                     if !is_error
                         && matching_ids.contains(id.as_str())
-                        && content.len() >= 80
-                        && !content.starts_with("[Hasil tool diringkas")
+                        && content.len() >= 40
+                        && !content.starts_with("[Hasil ")
                         && !content.starts_with("[Konteks lama diringkas")
                         && !content.starts_with("[skill_view diringkas")
+                        && !content.contains("diringkas — arsip:")
+                        && !content.contains("isi penuh terarsip:")
+                        && !content.contains(super::context::SKILL_PRUNED_MARKER_PREFIX)
                         && !content.contains("sudah dimuat")
                     {
                         return true;
@@ -1478,59 +1514,89 @@ fn has_active_unpruned_skill_in_turn(
     false
 }
 
-/// Cegah pemuatan ulang `skill_view(name)` atau `read_file(".../skills/<name>/SKILL.md")` yang
-/// masih hadir utuh pada giliran aktif saat ini (menghemat puluhan ribu karakter konteks, v0.5.54).
+/// Cegah pemuatan ulang `skill_view(name, path?, part?)` atau `read_file(".../skills/<name>/SKILL.md")`
+/// ketika isinya masih hadir utuh di transkrip giliran aktif DAN byte-identik dengan berkas di disk
+/// (`v0.5.75`, adaptasi Hermes `_skill_view_with_bump` + `dedup_skill_view`).
+/// Catatan: fork background review (`src/agent/review.rs`) TIDAK melewati fungsi ini sehingga
+/// selalu membaca berkas segar dari disk.
 fn check_active_turn_skill_dedup(
     call_name: &str,
     call_args: &serde_json::Value,
+    cwd: &std::path::Path,
     messages: &[Message],
     turn_start: Option<usize>,
-    loaded_skills: &std::collections::HashSet<String>,
-    loaded_skills_full: &std::collections::HashSet<String>,
+    loaded_skills: &std::collections::HashMap<LoadedSkillKey, LoadedSkillEntry>,
 ) -> Option<String> {
     if call_name == "skill_view" {
-        let has_ref_path = call_args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if has_ref_path {
-            return None;
-        }
         let sk = call_args
             .get("name")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())?;
-        let want_full = call_args
-            .get("full")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if loaded_skills_full.contains(&sk)
-            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
-        {
-            return Some(format!(
-                "[Skill `{sk}` sudah dimuat penuh pada giliran aktif ini — langsung ikuti instruksi skill di atas tanpa memuat ulang.]"
-            ));
+        let ref_path = normalize_skill_ref_path(call_args.get("path").and_then(|v| v.as_str()));
+        let part = extract_skill_part_arg(call_args);
+        let key = LoadedSkillKey {
+            skill_lower: sk.clone(),
+            ref_path: ref_path.clone(),
+            part,
+        };
+        let prev = loaded_skills.get(&key)?;
+        if !has_active_unpruned_skill_in_turn(messages, turn_start, &sk, ref_path.as_deref(), part) {
+            return None;
         }
-        if !want_full
-            && loaded_skills.contains(&sk)
-            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
-        {
-            return Some(format!(
-                "[Skill `{sk}` sudah dimuat pada giliran aktif ini — langsung ikuti instruksi skill di atas (tambahkan `full=true` hanya bila benar-benar butuh teks penuh).]"
-            ));
+        // Verifikasi byte-identik terhadap disk (bila berkas diubah di disk, muat ulang utuh!).
+        let unchanged = crate::tools::skill::render_skill_view_with_meta(
+            cwd,
+            &sk,
+            ref_path.as_deref(),
+            part,
+        )
+        .map(|r| r.fingerprint == prev.fingerprint)
+        .unwrap_or(false);
+        if !unchanged {
+            return None;
         }
-        return None;
+        return Some(match (&ref_path, part) {
+            (Some(rp), 1) => format!(
+                "[Referensi `{rp}` skill `{sk}` sudah dimuat pada giliran aktif ini (isi tidak berubah) — langsung ikuti isi di atas tanpa memuat ulang.]"
+            ),
+            (Some(rp), p) => format!(
+                "[Referensi `{rp}` skill `{sk}` bagian {p} sudah dimuat pada giliran aktif ini (isi tidak berubah) — langsung ikuti isi di atas tanpa memuat ulang.]"
+            ),
+            (None, 1) => format!(
+                "[Skill `{sk}` sudah dimuat penuh pada giliran aktif ini (isi tidak berubah) — langsung ikuti instruksi skill di atas tanpa memuat ulang.]"
+            ),
+            (None, p) => format!(
+                "[Skill `{sk}` bagian {p} sudah dimuat pada giliran aktif ini (isi tidak berubah) — langsung ikuti instruksi skill di atas tanpa memuat ulang.]"
+            ),
+        });
     }
     if call_name == "read_file" {
+        let is_full_range =
+            call_args.get("start_line").is_none() && call_args.get("end_line").is_none();
+        if !is_full_range {
+            return None;
+        }
         let path = call_args.get("path").and_then(|v| v.as_str())?;
         let sk = extract_skill_md_name_from_path(path)?;
-        if loaded_skills_full.contains(&sk)
-            && has_active_unpruned_skill_in_turn(messages, turn_start, &sk)
-        {
+        let key = LoadedSkillKey {
+            skill_lower: sk.clone(),
+            ref_path: None,
+            part: 1,
+        };
+        let prev = loaded_skills.get(&key)?;
+        if prev.paginated {
+            return None;
+        }
+        if !has_active_unpruned_skill_in_turn(messages, turn_start, &sk, None, 1) {
+            return None;
+        }
+        let unchanged = crate::tools::skill::render_skill_view_with_meta(cwd, &sk, None, 1)
+            .map(|r| r.fingerprint == prev.fingerprint)
+            .unwrap_or(false);
+        if unchanged {
             return Some(format!(
-                "[Skill `{sk}` (`SKILL.md`) sudah dimuat penuh pada giliran aktif ini — langsung ikuti instruksi skill di atas tanpa membaca ulang berkas `SKILL.md`.]"
+                "[Skill `{sk}` (`SKILL.md`) sudah dimuat penuh pada giliran aktif ini (isi tidak berubah) — langsung ikuti instruksi skill di atas tanpa membaca ulang berkas `SKILL.md`.]"
             ));
         }
     }
@@ -1963,14 +2029,20 @@ async fn run_turn_inner(
                 continue;
             }
             if let Ok((info, content)) = crate::skills::load_skill(&ctx.cwd, trimmed) {
+                let chars = content.chars().count();
                 if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
-                    let _ = store.record_skill_load(
+                    let _ = store.record_skill_load_detailed(
                         sid,
                         &info.name,
                         "auto_load",
                         surface_name,
                         None,
                         false,
+                        chars,
+                        chars,
+                        false,
+                        1,
+                        1,
                     );
                 }
                 auto_loaded_skill_msgs.push(Message::text(
@@ -2178,10 +2250,8 @@ async fn run_turn_inner(
     let mut forced_stop_reason: Option<String> = None;
     let mut is_time_budget_checkpoint = false;
     let mut large_plan_reminded = false;
-    let mut loaded_skills_in_turn: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut loaded_skills_full_in_turn: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut loaded_skills_in_turn: std::collections::HashMap<LoadedSkillKey, LoadedSkillEntry> =
+        std::collections::HashMap::new();
     let mut skill_gate_fired = false;
     // v0.5.17 Masalah 1 (SelenCode `agent/chat_completion_helpers.py`): pelacak rentetan stream macet
     // lintas langkah — direset ke 0 setiap kali panggilan model berhasil.
@@ -2276,26 +2346,11 @@ async fn run_turn_inner(
                 }
             }
         }
-        // v0.5.48 (pola retensi skill Antigravity): hitung batas giliran aktif dulu agar
-        // skill custom/domain pengguna & proyek yang dimuat di giliran ini (mis. `ppt-master-builder`)
-        // TIDAK dihapus di tengah pengerjaan (menjaga spesifikasi warna/font/layout & prompt cache utuh!),
-        // sementara skill metodologi panjang bawaan & skill dari giliran lama tetap diarsipkan dini.
+        // v0.5.75: hasil `skill_view` DIKECUALIKAN total dari pemangkasan dini maupun proaktif —
+        // isi skill adalah instruksi kerja yang harus tetap utuh sepanjang giliran aktif dan menjaga
+        // prefiks KV cache tetap byte-identik.
         let current_turn_start_idx = reanchor_current_turn_user_idx(messages);
-        let pruned_skills = prune_old_skill_results_with_archive_protecting_turn(
-            messages,
-            &prune_dir,
-            2,
-            current_turn_start_idx,
-        );
-        // v0.5.62 (Hermes pure append-only prefix immutability — hapus sliding prune per-langkah!):
-        // Pemangkasan per-langkah (`pruned_resume_readonly`) berbasis daftar kata manual DIHAPUS TOTAL
-        // karena selalu jebol saat pengguna memakai frasa baru (mis. "redesign" -> 18× prun=1..2,
-        // baca ulang berkas 6×, cache hit anjlok ke 38%!).
-        // Riwayat pra-resume sudah diringkas deterministik 1× di `build_resume_snapshot_with_read_status`,
-        // sementara pemangkasan giliran aktif ditangani sepenuhnya oleh 1 mesin terpadu Hermes
-        // (prune proaktif episodik berbasis ambang token + landasan histeresis `proactive_prune_rearm_tokens`)
-        // sehingga prefiks 100% byte-identik untuk SEMUA jenis prompt tanpa ketergantungan keyword!
-        let mut pruned_now = pruned_skills;
+        let mut pruned_now: usize = 0;
         // v0.5.17 Masalah 2 + v0.5.19 Masalah 2 + v0.5.38–v0.5.39 (port Hermes `reanchor_current_turn_user_idx`
         // + `_LEAN_TAIL_KEEP_TOOL_ROUNDS = 6` + `_LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500`):
         // Pemangkasan proaktif 3-pass berdasarkan tekanan token riil, hanya menyala saat melewati
@@ -2438,6 +2493,9 @@ async fn run_turn_inner(
             last_est_tokens_at_call = 0;
             last_raw_messages_est_at_call = 0;
             dedup.clear_file_reads();
+            // v0.5.75 (adaptasi Hermes `reset_skill_view_dedup`): compaction bisa menggusur
+            // hasil `skill_view` lama — kosongkan cache dedup skill agar muat ulang berjalan bersih!
+            loaded_skills_in_turn.clear();
             if let Ok(mut tracker) = ctx.read_tracker.lock() {
                 tracker.reset_generation();
             }
@@ -3105,6 +3163,7 @@ async fn run_turn_inner(
                             pruned_now += em.pruned_count;
                             if em.pruned_count == 0 {
                                 *messages = compact_messages_structured(messages);
+                                loaded_skills_in_turn.clear();
                                 proactive_prune_rearm_tokens = 0;
                                 active_turn_image_strip_offset = 0;
                                 if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
@@ -3493,7 +3552,9 @@ async fn run_turn_inner(
             });
             if attempts_mutation
                 && !loads_req_in_batch
-                && !loaded_skills_in_turn.contains(req_sk)
+                && !loaded_skills_in_turn
+                    .keys()
+                    .any(|k| k.skill_lower == req_sk && k.ref_path.is_none())
                 && !skill_gate_fired
             {
                 if let Some(sv_tool) = registry.get("skill_view") {
@@ -3519,24 +3580,62 @@ async fn run_turn_inner(
                             format_tool_event_from_preview("skill_view", &preview_arg)
                         ),
                     }
+                    let gate_meta = crate::tools::skill::render_skill_view_with_meta(
+                        &ctx.cwd, req_sk, None, 1,
+                    );
                     let (mut sv_out, sv_err) = match sv_tool.run(gate_args.clone(), ctx).await {
                         Ok(out) => (redact_secrets(&out), false),
                         Err(e) => (redact_secrets(&format!("ERROR: {e}")), true),
                     };
                     if !sv_err {
                         let req_low = req_sk.trim().to_ascii_lowercase();
-                        loaded_skills_in_turn.insert(req_low.clone());
-                        if !sv_out.contains("(Salinan kerja ringkas dari ") {
-                            loaded_skills_full_in_turn.insert(req_low);
-                        }
+                        let (fc, dc, pag, pt, tp, fp) = match &gate_meta {
+                            Ok(m) => (
+                                m.file_chars,
+                                m.delivered_chars,
+                                m.paginated,
+                                m.part,
+                                m.total_parts,
+                                m.fingerprint.clone(),
+                            ),
+                            Err(_) => {
+                                let c = sv_out.chars().count();
+                                (
+                                    c,
+                                    c,
+                                    false,
+                                    1,
+                                    1,
+                                    crate::tools::skill::skill_content_fingerprint(&sv_out),
+                                )
+                            }
+                        };
+                        loaded_skills_in_turn.insert(
+                            LoadedSkillKey {
+                                skill_lower: req_low,
+                                ref_path: None,
+                                part: pt,
+                            },
+                            LoadedSkillEntry {
+                                fingerprint: fp,
+                                file_chars: fc,
+                                paginated: pag,
+                                total_parts: tp,
+                            },
+                        );
                         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
-                            let _ = store.record_skill_load(
+                            let _ = store.record_skill_load_detailed(
                                 sid,
                                 req_sk,
                                 "gate",
                                 surface_name,
                                 None,
                                 false,
+                                fc,
+                                dc,
+                                pag,
+                                pt,
+                                tp,
                             );
                         }
                         sv_out.push_str(
@@ -3817,24 +3916,17 @@ async fn run_turn_inner(
                     if let Some(skill_stub) = check_active_turn_skill_dedup(
                         &call.name,
                         &call.args,
+                        &ctx.cwd,
                         messages,
                         current_turn_start_idx,
                         &loaded_skills_in_turn,
-                        &loaded_skills_full_in_turn,
                     ) {
                         last_step_deduped += 1;
                         precomputed_parallel[idx] = Some((skill_stub, false, true));
                         continue;
                     }
-                    // Cegah duplikat `skill_view(name)` tanpa `path` pada batch paralel yang sama.
-                    if call.name == "skill_view"
-                        && call
-                            .args
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().is_empty())
-                            .unwrap_or(true)
-                    {
+                    // Cegah duplikat `skill_view(name, path?, part?)` identik pada batch paralel yang sama.
+                    if call.name == "skill_view" {
                         if let Some(sk) = call
                             .args
                             .get("name")
@@ -3842,7 +3934,15 @@ async fn run_turn_inner(
                             .map(|s| s.trim().to_ascii_lowercase())
                             .filter(|s| !s.is_empty())
                         {
-                            if !batch_seen_skills.insert(sk.clone()) {
+                            let ref_p = normalize_skill_ref_path(
+                                call.args.get("path").and_then(|v| v.as_str()),
+                            );
+                            let pt = extract_skill_part_arg(&call.args);
+                            let batch_key = format!(
+                                "{sk}|{}|{pt}",
+                                ref_p.as_deref().unwrap_or("")
+                            );
+                            if !batch_seen_skills.insert(batch_key) {
                                 last_step_deduped += 1;
                                 precomputed_parallel[idx] = Some((
                                     format!(
@@ -4115,10 +4215,10 @@ async fn run_turn_inner(
                     if let Some(skill_stub) = check_active_turn_skill_dedup(
                         &call.name,
                         &call.args,
+                        &ctx.cwd,
                         messages,
                         current_turn_start_idx,
                         &loaded_skills_in_turn,
-                        &loaded_skills_full_in_turn,
                     ) {
                         last_step_deduped += 1;
                         (skill_stub, false)
@@ -4504,31 +4604,84 @@ async fn run_turn_inner(
             tool_calls_executed += 1;
             if call.name == "skill_view" && !is_error {
                 let is_dedup_hit = content.contains("sudah dimuat");
-                let ref_path = call
-                    .args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let ref_path = normalize_skill_ref_path(
+                    call.args.get("path").and_then(|v| v.as_str()),
+                );
+                let req_part = extract_skill_part_arg(&call.args);
                 if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
                     let sk_clean = sk.trim();
                     if !sk_clean.is_empty() {
+                        let sk_low = sk_clean.to_ascii_lowercase();
+                        let key = LoadedSkillKey {
+                            skill_lower: sk_low.clone(),
+                            ref_path: ref_path.clone(),
+                            part: req_part,
+                        };
+                        let (fc, dc, pag, pt, tp) = if is_dedup_hit {
+                            let prev_fc = loaded_skills_in_turn
+                                .get(&key)
+                                .map(|e| e.file_chars)
+                                .unwrap_or(0);
+                            let prev_pag = loaded_skills_in_turn
+                                .get(&key)
+                                .map(|e| e.paginated)
+                                .unwrap_or(false);
+                            let prev_tp = loaded_skills_in_turn
+                                .get(&key)
+                                .map(|e| e.total_parts)
+                                .unwrap_or(1);
+                            (prev_fc, content.chars().count(), prev_pag, req_part, prev_tp)
+                        } else if let Ok(meta) = crate::tools::skill::render_skill_view_with_meta(
+                            &ctx.cwd,
+                            sk_clean,
+                            ref_path.as_deref(),
+                            req_part,
+                        ) {
+                            loaded_skills_in_turn.insert(
+                                key,
+                                LoadedSkillEntry {
+                                    fingerprint: meta.fingerprint,
+                                    file_chars: meta.file_chars,
+                                    paginated: meta.paginated,
+                                    total_parts: meta.total_parts,
+                                },
+                            );
+                            (
+                                meta.file_chars,
+                                meta.delivered_chars,
+                                meta.paginated,
+                                meta.part,
+                                meta.total_parts,
+                            )
+                        } else {
+                            let c = content.chars().count();
+                            loaded_skills_in_turn.insert(
+                                key,
+                                LoadedSkillEntry {
+                                    fingerprint: crate::tools::skill::skill_content_fingerprint(
+                                        &content,
+                                    ),
+                                    file_chars: c,
+                                    paginated: false,
+                                    total_parts: 1,
+                                },
+                            );
+                            (c, c, false, req_part, 1)
+                        };
                         if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
-                            let _ = store.record_skill_load(
+                            let _ = store.record_skill_load_detailed(
                                 sid,
                                 sk_clean,
                                 "skill_view",
                                 surface_name,
-                                ref_path,
+                                ref_path.as_deref(),
                                 is_dedup_hit,
+                                fc,
+                                dc,
+                                pag,
+                                pt,
+                                tp,
                             );
-                        }
-                        if !is_dedup_hit && ref_path.is_none() {
-                            let sk_low = sk_clean.to_ascii_lowercase();
-                            loaded_skills_in_turn.insert(sk_low.clone());
-                            if !content.contains("(Salinan kerja ringkas dari ") {
-                                loaded_skills_full_in_turn.insert(sk_low);
-                            }
                         }
                     }
                 }
@@ -4543,8 +4696,23 @@ async fn run_turn_inner(
                         .and_then(|v| v.as_str())
                         .and_then(extract_skill_md_name_from_path)
                     {
-                        loaded_skills_in_turn.insert(sk_low.clone());
-                        loaded_skills_full_in_turn.insert(sk_low);
+                        if let Ok(meta) = crate::tools::skill::render_skill_view_with_meta(
+                            &ctx.cwd, &sk_low, None, 1,
+                        ) {
+                            loaded_skills_in_turn.insert(
+                                LoadedSkillKey {
+                                    skill_lower: sk_low,
+                                    ref_path: None,
+                                    part: 1,
+                                },
+                                LoadedSkillEntry {
+                                    fingerprint: meta.fingerprint,
+                                    file_chars: meta.file_chars,
+                                    paginated: meta.paginated,
+                                    total_parts: meta.total_parts,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -4558,8 +4726,7 @@ async fn run_turn_inner(
                     .and_then(|v| v.as_str())
                     .and_then(extract_skill_md_name_from_path)
                 {
-                    loaded_skills_in_turn.remove(&sk_low);
-                    loaded_skills_full_in_turn.remove(&sk_low);
+                    loaded_skills_in_turn.retain(|k, _| k.skill_lower != sk_low);
                 }
             }
             if matches!(call.name.as_str(), "skill_create" | "skill_edit")
@@ -4568,8 +4735,7 @@ async fn run_turn_inner(
             {
                 if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
                     let sk_low = sk.trim().to_ascii_lowercase();
-                    loaded_skills_in_turn.remove(&sk_low);
-                    loaded_skills_full_in_turn.remove(&sk_low);
+                    loaded_skills_in_turn.retain(|k, _| k.skill_lower != sk_low);
                 }
                 skill_touched_in_turn = true;
             }
@@ -4582,8 +4748,7 @@ async fn run_turn_inner(
                 if matches!(act, "create" | "patch") {
                     if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
                         let sk_low = sk.trim().to_ascii_lowercase();
-                        loaded_skills_in_turn.remove(&sk_low);
-                        loaded_skills_full_in_turn.remove(&sk_low);
+                        loaded_skills_in_turn.retain(|k, _| k.skill_lower != sk_low);
                     }
                     skill_touched_in_turn = true;
                     let short = content
@@ -4948,7 +5113,10 @@ async fn run_turn_inner(
         // langkah 1 dikirim ke LLM (0 panggilan LLM terbuang, 100% tercatat sebelum edit pertama!).
         if step == 0 && !skill_gate_fired {
             if let Some(req_sk) = required_skill.as_deref() {
-                if !loaded_skills_in_turn.contains(req_sk) {
+                if !loaded_skills_in_turn
+                    .keys()
+                    .any(|k| k.skill_lower == req_sk && k.ref_path.is_none())
+                {
                     if let Some(sv_tool) = registry.get("skill_view") {
                         skill_gate_fired = true;
                         let gate_call_id = "gate_skill_step0".to_string();
@@ -4972,24 +5140,62 @@ async fn run_turn_inner(
                                 format_tool_event_from_preview("skill_view", &preview_arg)
                             ),
                         }
+                        let gate_meta = crate::tools::skill::render_skill_view_with_meta(
+                            &ctx.cwd, req_sk, None, 1,
+                        );
                         let (mut sv_out, sv_err) = match sv_tool.run(gate_args.clone(), ctx).await {
                             Ok(out) => (redact_secrets(&out), false),
                             Err(e) => (redact_secrets(&format!("ERROR: {e}")), true),
                         };
                         if !sv_err {
                             let req_low = req_sk.trim().to_ascii_lowercase();
-                            loaded_skills_in_turn.insert(req_low.clone());
-                            if !sv_out.contains("(Salinan kerja ringkas dari ") {
-                                loaded_skills_full_in_turn.insert(req_low);
-                            }
+                            let (fc, dc, pag, pt, tp, fp) = match &gate_meta {
+                                Ok(m) => (
+                                    m.file_chars,
+                                    m.delivered_chars,
+                                    m.paginated,
+                                    m.part,
+                                    m.total_parts,
+                                    m.fingerprint.clone(),
+                                ),
+                                Err(_) => {
+                                    let c = sv_out.chars().count();
+                                    (
+                                        c,
+                                        c,
+                                        false,
+                                        1,
+                                        1,
+                                        crate::tools::skill::skill_content_fingerprint(&sv_out),
+                                    )
+                                }
+                            };
+                            loaded_skills_in_turn.insert(
+                                LoadedSkillKey {
+                                    skill_lower: req_low,
+                                    ref_path: None,
+                                    part: pt,
+                                },
+                                LoadedSkillEntry {
+                                    fingerprint: fp,
+                                    file_chars: fc,
+                                    paginated: pag,
+                                    total_parts: tp,
+                                },
+                            );
                             if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
-                                let _ = store.record_skill_load(
+                                let _ = store.record_skill_load_detailed(
                                     sid,
                                     req_sk,
                                     "gate",
                                     surface_name,
                                     None,
                                     false,
+                                    fc,
+                                    dc,
+                                    pag,
+                                    pt,
+                                    tp,
                                 );
                             }
                             sv_out.push_str(
@@ -5329,6 +5535,13 @@ fn shape_tool_output(
     turn_budget: usize,
 ) -> String {
     let char_len = redacted.chars().count();
+    // v0.5.75: hasil `skill_view` DIKECUALIKAN total dari spillover, turn_budget, dan truncate 16KB!
+    // `SkillView` sendiri sudah menerapkan paginasi eksplisit (`SKILL_VIEW_PAGE_MAX_CHARS = 24.000`)
+    // untuk berkas raksasa sehingga tidak akan pernah meledakkan konteks maupun meringkas diam-diam.
+    if tool_name == "skill_view" {
+        *turn_tool_chars_used += char_len;
+        return redacted;
+    }
     if matches!(tool_name, "run_shell" | "shell_session_exec") {
         let cap = budget.shell_cap_chars.max(1_000);
         if char_len > budget.spillover_chars && budget.spillover_chars > 0 {

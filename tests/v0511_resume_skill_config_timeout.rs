@@ -460,8 +460,7 @@ async fn p2_loop_skill_gate_enforces_bug_and_tdd_and_consistent_reload() {
         .unwrap()
         .contains("35000 * 0.9"));
 
-    // 3. Cacat B: muat-ulang `skill_view(name)` tanpa `full=true` HARUS tetap mengembalikan
-    //    salinan kerja ringkas (±1.500–2.200 char, BUKAN 14.600 char!), sedangkan `full=true` penuh.
+    // 3. v0.5.75: `skill_view(name)` selalu konsisten mengembalikan teks penuh verbatim tanpa ringkasan diam-diam.
     let sv_first = SkillView
         .run(json!({"name": "systematic-debugging"}), &ctx)
         .await
@@ -475,14 +474,11 @@ async fn p2_loop_skill_gate_enforces_bug_and_tdd_and_consistent_reload() {
         .await
         .unwrap();
     assert_eq!(sv_first, sv_reload, "muat-ulang default wajib konsisten dengan muatan pertama");
+    assert_eq!(sv_first, sv_full, "v0.5.75: default dan full=true keduanya verbatim penuh");
     assert!(
-        sv_reload.chars().count() <= 2_500,
-        "muat-ulang default harus tetap salinan kerja ringkas (<=2500 char), dapat {}",
+        sv_reload.chars().count() > 10_000,
+        "v0.5.75: systematic-debugging wajib utuh verbatim (>10.000 char), dapat {}",
         sv_reload.chars().count()
-    );
-    assert!(
-        sv_full.chars().count() > 10_000,
-        "permintaan eksplisit full=true harus mengembalikan teks penuh"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

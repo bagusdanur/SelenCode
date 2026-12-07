@@ -1227,18 +1227,51 @@ pub fn format_skills_index_budgeted(skills: &[SkillInfo], max_tokens: usize) -> 
     format_skills_index(&kept)
 }
 
-/// Daftar file referensi opsional (`references/`, `templates/`, `scripts/`) di dalam folder skill.
-pub fn list_skill_references(skill_dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for sub in ["references", "templates", "scripts"] {
-        let sub_dir = skill_dir.join(sub);
-        collect_rel_files(skill_dir, &sub_dir, 0, &mut out);
+/// Entri file pendamping di dalam folder skill (`references/`, `templates/`, `assets/`, `scripts/`)
+/// beserta ukurannya dalam byte (`v0.5.75`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillReferenceEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+}
+
+/// Format ukuran file referensi secara ringkas & mudah dibaca (`B` / `KB` / `MB`).
+pub fn format_skill_ref_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
-    out.sort();
+}
+
+/// Daftar file referensi opsional (`references/`, `templates/`, `assets/`, `scripts/`) beserta
+/// ukurannya dalam byte (`v0.5.75`, menyelaraskan `_LINKED_FILE_SPECS` Hermes).
+pub fn list_skill_references_with_sizes(skill_dir: &Path) -> Vec<SkillReferenceEntry> {
+    let mut out = Vec::new();
+    for sub in ["references", "templates", "assets", "scripts"] {
+        let sub_dir = skill_dir.join(sub);
+        collect_rel_files_with_sizes(skill_dir, &sub_dir, 0, &mut out);
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out
 }
 
-fn collect_rel_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+/// Daftar file referensi opsional (`references/`, `templates/`, `assets/`, `scripts/`) di dalam folder skill.
+pub fn list_skill_references(skill_dir: &Path) -> Vec<String> {
+    list_skill_references_with_sizes(skill_dir)
+        .into_iter()
+        .map(|e| e.rel_path)
+        .collect()
+}
+
+fn collect_rel_files_with_sizes(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<SkillReferenceEntry>,
+) {
     if depth > 3 || !dir.is_dir() {
         return;
     }
@@ -1249,17 +1282,24 @@ fn collect_rel_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String
     paths.sort();
     for p in paths {
         if p.is_dir() {
-            collect_rel_files(base, &p, depth + 1, out);
+            collect_rel_files_with_sizes(base, &p, depth + 1, out);
         } else if p.is_file() && !crate::security::is_secret_file(&p) {
             if let Ok(rel) = p.strip_prefix(base) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                out.push(SkillReferenceEntry {
+                    rel_path: rel.to_string_lossy().replace('\\', "/"),
+                    size_bytes,
+                });
             }
         }
     }
 }
 
-/// Tingkat 2: Muat isi penuh `SKILL.md` + daftar nama file referensi (belum dibaca isinya).
-pub fn load_skill_with_refs(cwd: &Path, name: &str) -> Result<(SkillInfo, String, Vec<String>)> {
+/// Tingkat 2: Muat isi penuh `SKILL.md` + daftar file referensi beserta ukurannya (belum dibaca isinya).
+pub fn load_skill_with_ref_entries(
+    cwd: &Path,
+    name: &str,
+) -> Result<(SkillInfo, String, Vec<SkillReferenceEntry>)> {
     let clean = sanitize_skill_name(name)?;
     let all = scan_skills_with_warnings(cwd).skills;
     let info = all
@@ -1269,11 +1309,17 @@ pub fn load_skill_with_refs(cwd: &Path, name: &str) -> Result<(SkillInfo, String
     let content = std::fs::read_to_string(&info.path)
         .with_context(|| format!("gagal membaca skill {}", info.path.display()))?;
     let refs = if info.path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
-        list_skill_references(&info.dir)
+        list_skill_references_with_sizes(&info.dir)
     } else {
         Vec::new()
     };
     Ok((info, crate::security::redact_secrets(&content), refs))
+}
+
+/// Tingkat 2: Muat isi penuh `SKILL.md` + daftar nama file referensi (belum dibaca isinya).
+pub fn load_skill_with_refs(cwd: &Path, name: &str) -> Result<(SkillInfo, String, Vec<String>)> {
+    let (info, content, refs) = load_skill_with_ref_entries(cwd, name)?;
+    Ok((info, content, refs.into_iter().map(|e| e.rel_path).collect()))
 }
 
 /// Muat isi file skill berdasarkan nama (kompatibilitas pemanggil lama).

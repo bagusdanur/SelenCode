@@ -2150,36 +2150,76 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("sebutkan nama skill. Contoh: /skill tinjau-rust"))?;
         let mut parts = raw.split_whitespace();
         let name = parts.next().unwrap_or(raw);
-        let want_full = parts.any(|p| p == "--full" || p.eq_ignore_ascii_case("full"));
-        let (info, content, refs) = selencode::skills::load_skill_with_refs(&self.ctx.cwd, name)?;
-        let body = if want_full {
-            content
+        let req_part = parts
+            .find_map(|p| {
+                p.strip_prefix("--part=")
+                    .or_else(|| p.strip_prefix("part="))
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .unwrap_or(1);
+        let (info, content, refs) =
+            selencode::skills::load_skill_with_ref_entries(&self.ctx.cwd, name)?;
+        let file_chars = content.chars().count();
+        let pages = selencode::tools::skill::paginate_skill_text(
+            &content,
+            selencode::tools::skill::SKILL_VIEW_PAGE_MAX_CHARS,
+        );
+        let total_parts = pages.len();
+        let part = req_part.clamp(1, total_parts);
+        let paginated = total_parts > 1;
+        let body = &pages[part - 1];
+        let delivered_chars = body.chars().count();
+        let mut msg_body = if paginated {
+            format!(
+                "[Skill dimuat manual via /skill: {} | Bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char)]\n{body}",
+                info.name
+            )
         } else {
-            selencode::tools::skill::build_skill_working_copy(&info.name, &content)
+            format!("[Skill dimuat manual via /skill: {}]\n{body}", info.name)
         };
-        let mut msg_body = format!("[Skill dimuat manual via /skill: {}]\n{body}", info.name);
-        if !refs.is_empty() {
-            msg_body.push_str("\n---\nReferensi tersedia (muat dengan `skill_view(name, path)`):\n");
-            for r in &refs {
-                msg_body.push_str(&format!("- {r}\n"));
-            }
+        if paginated && part < total_parts {
+            msg_body.push_str(&format!(
+                "\n\n[Paginasi eksplisit: bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char) — panggil `skill_view(name=\"{}\", part={})` atau `/skill {} --part={}` untuk lanjutan.]",
+                info.name,
+                part + 1,
+                info.name,
+                part + 1
+            ));
         }
+        msg_body.push_str(&selencode::tools::skill::format_skill_references_footer(
+            &info.name, &refs,
+        ));
         // Sisipkan sebagai pesan User (BUKAN System) agar prefix System Prompt statis tetap beku!
         let msg = Message::text(Role::User, msg_body);
         let _ = self.store.save_message(&self.session_id, &msg);
-        let _ = self.store.record_skill_load(
+        let _ = self.store.record_skill_load_detailed(
             &self.session_id,
             &info.name,
             "slash_command",
             self.ctx.surface_name(),
             None,
             false,
+            file_chars,
+            delivered_chars,
+            paginated,
+            part,
+            total_parts,
         );
         self.messages.push(msg);
         let refs_note = if refs.is_empty() {
             String::new()
         } else {
-            format!("\n! Referensi: {}", refs.join(", "))
+            let list: Vec<String> = refs
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} ({})",
+                        r.rel_path,
+                        selencode::skills::format_skill_ref_size(r.size_bytes)
+                    )
+                })
+                .collect();
+            format!("\n! Referensi: {}", list.join(", "))
         };
         Ok(format!(
             "# Skill Diaktifkan\n* {} | {} · {} | {}{refs_note}",

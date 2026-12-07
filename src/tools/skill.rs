@@ -8,10 +8,11 @@
 use super::{schema, str_arg, Ctx, Tool};
 use crate::providers::ToolSpec;
 use crate::skills::{
-    format_skills_index, is_valid_kebab_case, list_skills, load_skill, load_skill_reference,
-    load_skill_with_refs, parse_skill_frontmatter, patch_resolved_skill, render_skill_markdown,
-    render_skill_markdown_with_origin, sanitize_skill_name, scan_skills_with_warnings,
-    skill_file_path_for, upsert_skill,
+    format_skill_ref_size, format_skills_index, is_valid_kebab_case, list_skills, load_skill,
+    load_skill_reference, load_skill_with_ref_entries, parse_skill_frontmatter,
+    patch_resolved_skill, render_skill_markdown, render_skill_markdown_with_origin,
+    sanitize_skill_name, scan_skills_with_warnings, skill_file_path_for, upsert_skill,
+    SkillReferenceEntry,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -243,8 +244,230 @@ pub fn build_skill_working_copy(skill_name: &str, raw_content: &str) -> String {
     out
 }
 
-/// Tingkat 2 & 3: muat isi `SKILL.md` (`path` kosong; salinan kerja ringkas untuk skill > 4.500 char baik pada
-/// muatan pertama maupun muat-ulang kecuali `full=true`) ATAU 1 file referensi di dalam folder skill (`path` diisi).
+/// Pagu keras per halaman untuk `skill_view` (`v0.5.75`):
+/// - Seluruh skill wajar hingga 24.000 karakter (termasuk `frontend-design` ~4.080 char,
+///   `systematic-debugging` ~13.946 char, dan skill besar >= 16.000 char) dikirim 100% VERBATIM UTUH
+///   dalam 1 panggilan tunggal tanpa ringkasan diam-diam.
+/// - Hanya bila ada berkas skill raksasa melampaui 24.000 karakter, `skill_view` memakai paginasi
+///   eksplisit (`part=1..N`) yang menyatakan dengan jelas "bagian 1 dari N" dan cara memuat lanjutan.
+pub const SKILL_VIEW_PAGE_MAX_CHARS: usize = 24_000;
+
+/// Sidik jari deterministik 128-bit + panjang byte (tanpa dependensi kripto eksternal) untuk
+/// memeriksa kesamaan byte-identik isi skill pada dedup `skill_view` (adaptasi Hermes `skills_tool_dedup.py`).
+pub fn skill_content_fingerprint(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add(0x9e);
+    }
+    format!("{:016x}{:016x}:{}", h1, h2, bytes.len())
+}
+
+/// Pecah teks skill raksasa menjadi halaman-halaman lossless (`pages.concat() == content`) pada batas
+/// baris bila melampaui `max_page_chars`. Bila `<= max_page_chars`, kembalikan 1 halaman utuh verbatim.
+pub fn paginate_skill_text(content: &str, max_page_chars: usize) -> Vec<String> {
+    let limit = max_page_chars.max(1);
+    if content.chars().count() <= limit {
+        return vec![content.to_string()];
+    }
+    let mut pages: Vec<String> = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        if rest.chars().count() <= limit {
+            pages.push(rest.to_string());
+            break;
+        }
+        // Temukan batas byte untuk `limit` karakter pertama.
+        let hard_byte = rest
+            .char_indices()
+            .nth(limit)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let window = &rest[..hard_byte];
+        // Utamakan jeda paragraf (`\n\n`) di 25% akhir halaman, lalu jeda baris (`\n`), lalu batas char keras.
+        let min_soft = hard_byte * 3 / 4;
+        let split_at = window[min_soft..]
+            .rfind("\n\n")
+            .map(|rel| min_soft + rel + 2)
+            .or_else(|| {
+                window
+                    .rfind('\n')
+                    .filter(|&pos| pos >= hard_byte / 2)
+                    .map(|pos| pos + 1)
+            })
+            .unwrap_or(hard_byte);
+        let (head, tail) = rest.split_at(split_at);
+        pages.push(head.to_string());
+        rest = tail;
+    }
+    pages
+}
+
+/// Format blok daftar file referensi (`references/`, `templates/`, `assets/`, `scripts/`) lengkap
+/// dengan ukuran berkas agar terlihat langsung di akhir hasil `skill_view` (`v0.5.75`).
+pub fn format_skill_references_footer(skill_name: &str, refs: &[SkillReferenceEntry]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "\n---\nFile referensi tersedia (muat satu per satu via `skill_view(name=\"{skill_name}\", path=\"...\")` bila perlu):\n"
+    );
+    for r in refs {
+        out.push_str(&format!(
+            "- {} ({})\n",
+            r.rel_path,
+            format_skill_ref_size(r.size_bytes)
+        ));
+    }
+    out
+}
+
+/// Hasil lengkap pemuatan `skill_view` beserta metrik karakter & paginasi untuk telemetri SQLite (`v0.5.75`).
+#[derive(Debug, Clone)]
+pub struct SkillViewRendered {
+    pub skill_name: String,
+    pub output: String,
+    pub file_chars: usize,
+    pub delivered_chars: usize,
+    pub paginated: bool,
+    pub part: usize,
+    pub total_parts: usize,
+    pub fingerprint: String,
+}
+
+/// Render hasil `skill_view` secara verbatim utuh (atau paginasi eksplisit bila > `SKILL_VIEW_PAGE_MAX_CHARS`)
+/// beserta metrik `file_chars`/`delivered_chars` dan `fingerprint` isi asli pada disk.
+pub fn render_skill_view_with_meta(
+    cwd: &std::path::Path,
+    name: &str,
+    rel_path: Option<&str>,
+    requested_part: usize,
+) -> Result<SkillViewRendered> {
+    let part = requested_part.max(1);
+    if let Some(rel) = rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let (info, content) = load_skill_reference(cwd, name, rel)?;
+        let file_chars = content.chars().count();
+        let fingerprint = skill_content_fingerprint(&content);
+        let pages = paginate_skill_text(&content, SKILL_VIEW_PAGE_MAX_CHARS);
+        let total_parts = pages.len();
+        if part > total_parts {
+            return Err(anyhow!(
+                "bagian {part} di luar rentang: referensi `{rel}` pada skill `{}` hanya memiliki {total_parts} bagian",
+                info.name
+            ));
+        }
+        let body = &pages[part - 1];
+        let delivered_chars = body.chars().count();
+        let paginated = total_parts > 1;
+        let mut out = if paginated {
+            format!(
+                "[Skill `{}` ({}) — referensi `{rel}` | Bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char)]\n\
+                 (Catatan: file skrip tidak dieksekusi otomatis; jalankan lewat `run_shell` bila perlu.)\n\n\
+                 {body}",
+                info.name, info.scope
+            )
+        } else {
+            format!(
+                "[Skill `{}` ({}) — referensi `{rel}`]\n\
+                 (Catatan: file skrip tidak dieksekusi otomatis; jalankan lewat `run_shell` bila perlu.)\n\n\
+                 {body}",
+                info.name, info.scope
+            )
+        };
+        if paginated {
+            if part < total_parts {
+                out.push_str(&format!(
+                    "\n\n[Paginasi eksplisit: bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char) — panggil `skill_view(name=\"{}\", path=\"{rel}\", part={})` untuk lanjutan.]",
+                    info.name,
+                    part + 1
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n\n[Paginasi eksplisit: bagian {part} dari {total_parts} (bagian terakhir, {delivered_chars}/{file_chars} char). Seluruh isi referensi telah lengkap.]"
+                ));
+            }
+        }
+        return Ok(SkillViewRendered {
+            skill_name: info.name,
+            output: out,
+            file_chars,
+            delivered_chars,
+            paginated,
+            part,
+            total_parts,
+            fingerprint,
+        });
+    }
+
+    let (info, content, refs) = load_skill_with_ref_entries(cwd, name)?;
+    let file_chars = content.chars().count();
+    let fingerprint = skill_content_fingerprint(&content);
+    let pages = paginate_skill_text(&content, SKILL_VIEW_PAGE_MAX_CHARS);
+    let total_parts = pages.len();
+    if part > total_parts {
+        return Err(anyhow!(
+            "bagian {part} di luar rentang: skill `{}` hanya memiliki {total_parts} bagian",
+            info.name
+        ));
+    }
+    let body = &pages[part - 1];
+    let delivered_chars = body.chars().count();
+    let paginated = total_parts > 1;
+    let scope_label = if info.shadows_user_store() {
+        format!("{}; menimpa user", info.scope)
+    } else {
+        info.scope.to_string()
+    };
+    let mut out = if paginated {
+        format!(
+            "[Skill `{}` ({scope_label}, kategori: {}) — {} | Bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char)]\n\n{body}",
+            info.name,
+            info.category,
+            info.path.display()
+        )
+    } else {
+        format!(
+            "[Skill `{}` ({scope_label}, kategori: {}) — {}]\n\n{body}",
+            info.name,
+            info.category,
+            info.path.display()
+        )
+    };
+    if paginated {
+        if part < total_parts {
+            out.push_str(&format!(
+                "\n\n[Paginasi eksplisit: bagian {part} dari {total_parts} ({delivered_chars}/{file_chars} char) — panggil `skill_view(name=\"{}\", part={})` untuk lanjutan.]",
+                info.name,
+                part + 1
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n\n[Paginasi eksplisit: bagian {part} dari {total_parts} (bagian terakhir, {delivered_chars}/{file_chars} char). Seluruh isi skill telah lengkap.]"
+            ));
+        }
+    }
+    if part == 1 || !paginated {
+        out.push_str(&format_skill_references_footer(&info.name, &refs));
+    }
+    Ok(SkillViewRendered {
+        skill_name: info.name,
+        output: out,
+        file_chars,
+        delivered_chars,
+        paginated,
+        part,
+        total_parts,
+        fingerprint,
+    })
+}
+
+/// Tingkat 2 & 3 (`v0.5.75`): muat isi `SKILL.md` secara VERBATIM UTUH (paginasi eksplisit lewat `part`
+/// hanya untuk berkas raksasa > `SKILL_VIEW_PAGE_MAX_CHARS`, tanpa ringkasan diam-diam) ATAU 1 file
+/// referensi di dalam folder skill (`path` diisi).
 pub struct SkillView;
 
 #[async_trait]
@@ -252,11 +475,12 @@ impl Tool for SkillView {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill_view".into(),
-            description: "Muat salinan kerja ringkas SKILL.md (termasuk saat muat ulang); set `full=true` hanya jika benar-benar butuh teks penuh, atau `path` untuk 1 file referensi.".into(),
+            description: "Muat isi penuh SKILL.md secara utuh beserta daftar referensi (pakai `part` hanya bila hasil terpaginasi, atau `path` untuk memuat 1 file referensi).".into(),
             parameters: schema(
                 json!({
                     "name": { "type": "string" },
                     "path": { "type": "string" },
+                    "part": { "type": "integer", "minimum": 1 },
                     "full": { "type": "boolean" }
                 }),
                 &["name"],
@@ -269,44 +493,16 @@ impl Tool for SkillView {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("argumen 'name' wajib diisi"))?;
-
-        if let Some(rel) = str_arg(&args, "path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            let (info, content) = load_skill_reference(&ctx.cwd, name, rel)?;
-            return Ok(format!(
-                "[Skill `{}` ({}) — referensi `{rel}`]\n\
-                 (Catatan: file skrip tidak dieksekusi otomatis; jalankan lewat `run_shell` bila perlu.)\n\n\
-                 {content}",
-                info.name, info.scope
-            ));
-        }
-
-        let want_full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-        let (info, content, refs) = load_skill_with_refs(&ctx.cwd, name)?;
-        let keep_full_custom = !is_compact_methodology_skill(&info.name)
-            && content.chars().count() <= CUSTOM_SKILL_FULL_MAX_CHARS;
-        let body = if want_full || keep_full_custom {
-            content
-        } else {
-            build_skill_working_copy(&info.name, &content)
-        };
-        let scope_label = if info.shadows_user_store() {
-            format!("{}; menimpa user", info.scope)
-        } else {
-            info.scope.to_string()
-        };
-        let mut out = format!(
-            "[Skill `{}` ({scope_label}, kategori: {}) — {}]\n\n{body}",
-            info.name,
-            info.category,
-            info.path.display()
-        );
-        if !refs.is_empty() {
-            out.push_str("\n---\nFile referensi tersedia (muat satu per satu via `skill_view(name, path)` bila perlu):\n");
-            for r in refs {
-                out.push_str(&format!("- {r}\n"));
-            }
-        }
-        Ok(out)
+        let rel_path = str_arg(&args, "path")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let part = args
+            .get("part")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(1);
+        let rendered = render_skill_view_with_meta(&ctx.cwd, name, rel_path, part)?;
+        Ok(rendered.output)
     }
 }
 

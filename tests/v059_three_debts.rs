@@ -71,34 +71,33 @@ async fn p1_large_skill_view_returns_compact_working_copy_and_full_reload() {
     assert!(wc.contains("Phase 4: Implementation"));
     assert!(wc.contains("full=true"));
 
-    // Uji langsung lewat tool `skill_view` (proyek skill besar)
+    // Uji langsung lewat tool `skill_view` (proyek skill besar) — v0.5.75: `skill_view` SELALU
+    // mengembalikan isi SKILL.md secara verbatim utuh tanpa ringkasan diam-diam!
     let skill_dir = dir.join(".selencode").join("skills").join("dev").join("systematic-debugging");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), raw_dbg).unwrap();
 
     let ctx = Ctx::new(dir.clone(), true);
-    let compact_out = SkillView
+    let default_out = SkillView
         .run(json!({"name": "systematic-debugging"}), &ctx)
         .await
         .unwrap();
     assert!(
-        compact_out.chars().count() < 3_200,
-        "output default skill_view harus ringkas (<3200 char), dapat {}",
-        compact_out.chars().count()
+        default_out.chars().count() >= raw_dbg.chars().count(),
+        "v0.5.75: output default skill_view wajib verbatim utuh (>= {} char), dapat {}",
+        raw_dbg.chars().count(),
+        default_out.chars().count()
     );
-    assert!(compact_out.contains("Phase 1: Root Cause Investigation"));
+    assert!(default_out.contains("Phase 1: Root Cause Investigation"));
+    assert!(default_out.contains("Common Rationalizations"));
+    assert!(!default_out.contains("Salinan kerja ringkas"));
 
-    // Muat ulang penuh dengan `full: true` mengembalikan seluruh isi (> 10.000 char)
+    // Kompatibilitas argumen `full: true`: mengembalikan isi penuh yang identik.
     let full_out = SkillView
         .run(json!({"name": "systematic-debugging", "full": true}), &ctx)
         .await
         .unwrap();
-    assert!(
-        full_out.chars().count() > 10_000,
-        "skill_view(full=true) wajib mengembalikan isi penuh, dapat {}",
-        full_out.chars().count()
-    );
-    assert!(full_out.contains("Common Rationalizations"));
+    assert_eq!(default_out, full_out);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -257,25 +256,27 @@ async fn p1_long_session_prunes_skill_result_to_stub_archives_byte_exact_and_all
     assert!(ans.contains("Debug selesai"));
 
     let history = seen.lock().unwrap();
-    // Call 2 (indeks 1): sv1 baru masuk -> salinan kerja ringkas (< 3200 char, belum stub)
+    // v0.5.75: hasil `skill_view` DIKECUALIKAN dari prune dan disampaikan verbatim utuh sejak awal!
+    // Call 2 (indeks 1): sv1 baru masuk -> teks penuh verbatim (> 10.000 char, belum & tidak akan jadi stub)
     assert_eq!(history[1].len(), 1);
     assert!(history[1][0].contains("Phase 1: Root Cause Investigation"));
+    assert!(history[1][0].chars().count() > 10_000);
     assert!(!history[1][0].contains("isi penuh terarsip:"));
-    // Call 4 (indeks 3): sesudah 2 langkah tool (r1, r2), sv1 WAJIB sudah jadi stub arsip ringkas!
+    // Call 4 (indeks 3): sesudah 2 langkah tool (r1, r2), sv1 TETAP utuh verbatim (tidak dipangkas)!
     assert_eq!(history[3].len(), 1);
     assert!(
-        history[3][0].contains("isi penuh terarsip:"),
-        "sv1 pada call 4 wajib sudah berupa stub arsip, dapat: {}",
-        history[3][0]
+        !history[3][0].contains("isi penuh terarsip:") && history[3][0].chars().count() > 10_000,
+        "v0.5.75: sv1 pada call 4 wajib tetap utuh verbatim, dapat {} char",
+        history[3][0].chars().count()
     );
-    assert!(history[3][0].chars().count() < 550);
-    // Call 6 (indeks 5): sesudah reload `skill_view(full=true)`, sv2 masuk penuh (> 10.000 char)!
+    // Call 6 (indeks 5): muat ulang identik `sv2` di giliran yang sama -> stub dedup singkat (hemat token,
+    // karena teks penuh sv1 masih utuh di transkrip!).
     assert_eq!(history[5].len(), 2);
-    assert!(history[5][0].contains("isi penuh terarsip:"));
+    assert!(history[5][0].chars().count() > 10_000);
     assert!(
-        history[5][1].chars().count() > 10_000,
-        "reload skill_view(full=true) harus mengembalikan isi penuh, dapat {}",
-        history[5][1].chars().count()
+        history[5][1].contains("sudah dimuat penuh") && history[5][1].chars().count() < 220,
+        "v0.5.75: muat ulang identik saat isi penuh masih utuh wajib mengembalikan stub dedup, dapat: {}",
+        history[5][1]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

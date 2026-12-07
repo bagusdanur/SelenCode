@@ -596,12 +596,17 @@ CREATE TABLE IF NOT EXISTS skill_usage_events (
                     surface TEXT NOT NULL DEFAULT 'cli',
                     ref_path TEXT,
                     deduped INTEGER NOT NULL DEFAULT 0,
+                    file_chars INTEGER NOT NULL DEFAULT 0,
+                    delivered_chars INTEGER NOT NULL DEFAULT 0,
+                    paginated INTEGER NOT NULL DEFAULT 0,
+                    part INTEGER NOT NULL DEFAULT 1,
+                    total_parts INTEGER NOT NULL DEFAULT 1,
                     ts TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_session ON skill_usage_events(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_name ON skill_usage_events(skill_name, ts);
 ";
 
-/// Satu rekaman telemetri pemuatan skill terstruktur per sesi (`v0.5.74`, setara ringan
+/// Satu rekaman telemetri pemuatan skill terstruktur per sesi (`v0.5.74`–`v0.5.75`, setara ringan
 /// `tools/skill_usage.py` Hermes untuk bahan curator & pengukuran penerimaan).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillUsageEvent {
@@ -614,6 +619,16 @@ pub struct SkillUsageEvent {
     pub surface: String,
     pub ref_path: Option<String>,
     pub deduped: bool,
+    /// Panjang isi berkas skill (atau referensi) asli pada disk dalam karakter (`v0.5.75`).
+    pub file_chars: usize,
+    /// Panjang isi skill yang benar-benar disalurkan ke model pada pemuatan ini dalam karakter (`v0.5.75`).
+    pub delivered_chars: usize,
+    /// True hanya bila berkas melampaui pagu keras per-panggilan sehingga dipecah lewat paginasi eksplisit.
+    pub paginated: bool,
+    /// Nomor bagian 1-based saat terpaginasi (default 1).
+    pub part: usize,
+    /// Jumlah total bagian saat terpaginasi (default 1).
+    pub total_parts: usize,
     pub ts: String,
 }
 
@@ -739,6 +754,7 @@ impl Store {
         migrate_memories_schema(&conn)?;
         migrate_usage_schema(&conn)?;
         migrate_review_schema(&conn)?;
+        migrate_skill_usage_schema(&conn)?;
         init_fts_schema(&conn);
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1657,7 +1673,8 @@ impl Store {
         Ok(changed)
     }
 
-    /// Catat satu peristiwa pemuatan skill per sesi secara ringan & terstruktur (`v0.5.74`).
+    /// Catat satu peristiwa pemuatan skill per sesi secara ringan & terstruktur (`v0.5.74`,
+    /// kompatibilitas mundur — mendelegasikan ke `record_skill_load_detailed`).
     pub fn record_skill_load(
         &self,
         session_id: &str,
@@ -1667,14 +1684,47 @@ impl Store {
         ref_path: Option<&str>,
         deduped: bool,
     ) -> Result<()> {
+        self.record_skill_load_detailed(
+            session_id,
+            skill_name,
+            source,
+            surface,
+            ref_path,
+            deduped,
+            0,
+            0,
+            false,
+            1,
+            1,
+        )
+    }
+
+    /// Catat peristiwa pemuatan skill lengkap dengan `file_chars`, `delivered_chars`, dan metadata
+    /// paginasi eksplisit (`v0.5.75`) agar keterutuhan isi skill terverifikasi langsung dari SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_skill_load_detailed(
+        &self,
+        session_id: &str,
+        skill_name: &str,
+        source: &str,
+        surface: &str,
+        ref_path: Option<&str>,
+        deduped: bool,
+        file_chars: usize,
+        delivered_chars: usize,
+        paginated: bool,
+        part: usize,
+        total_parts: usize,
+    ) -> Result<()> {
         let sk = skill_name.trim();
         if sk.is_empty() {
             return Ok(());
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO skill_usage_events (session_id, skill_name, source, surface, ref_path, deduped, ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO skill_usage_events \
+             (session_id, skill_name, source, surface, ref_path, deduped, file_chars, delivered_chars, paginated, part, total_parts, ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 session_id,
                 sk,
@@ -1682,17 +1732,23 @@ impl Store {
                 surface,
                 ref_path.filter(|p| !p.trim().is_empty()),
                 if deduped { 1i64 } else { 0i64 },
+                file_chars as i64,
+                delivered_chars as i64,
+                if paginated { 1i64 } else { 0i64 },
+                part.max(1) as i64,
+                total_parts.max(1) as i64,
                 now()
             ],
         )?;
         Ok(())
     }
 
-    /// Daftar peristiwa pemuatan skill pada satu sesi secara kronologis (`v0.5.74`).
+    /// Daftar peristiwa pemuatan skill pada satu sesi secara kronologis (`v0.5.74`–`v0.5.75`).
     pub fn list_session_skill_loads(&self, session_id: &str) -> Result<Vec<SkillUsageEvent>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, skill_name, source, surface, ref_path, deduped, ts \
+            "SELECT id, session_id, skill_name, source, surface, ref_path, deduped, \
+                    file_chars, delivered_chars, paginated, part, total_parts, ts \
              FROM skill_usage_events WHERE session_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt
@@ -1705,7 +1761,12 @@ impl Store {
                     surface: r.get(4)?,
                     ref_path: r.get(5)?,
                     deduped: r.get::<_, i64>(6)? != 0,
-                    ts: r.get(7)?,
+                    file_chars: r.get::<_, i64>(7)?.max(0) as usize,
+                    delivered_chars: r.get::<_, i64>(8)?.max(0) as usize,
+                    paginated: r.get::<_, i64>(9)? != 0,
+                    part: r.get::<_, i64>(10)?.max(1) as usize,
+                    total_parts: r.get::<_, i64>(11)?.max(1) as usize,
+                    ts: r.get(12)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -4561,6 +4622,44 @@ fn migrate_review_schema(conn: &Connection) -> Result<()> {
             [],
         )
         .context("gagal migrasi kolom file_existed_before pada tabel review_backups")?;
+    }
+    Ok(())
+}
+
+/// Migrasi idempoten kolom metrik karakter & paginasi pada tabel `skill_usage_events` (`v0.5.75`)
+/// agar DB produksi lama (`v0.5.74`) ter-upgrade mulus tanpa kehilangan data.
+fn migrate_skill_usage_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(skill_usage_events)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    for (col, ddl) in [
+        (
+            "file_chars",
+            "ALTER TABLE skill_usage_events ADD COLUMN file_chars INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "delivered_chars",
+            "ALTER TABLE skill_usage_events ADD COLUMN delivered_chars INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "paginated",
+            "ALTER TABLE skill_usage_events ADD COLUMN paginated INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "part",
+            "ALTER TABLE skill_usage_events ADD COLUMN part INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "total_parts",
+            "ALTER TABLE skill_usage_events ADD COLUMN total_parts INTEGER NOT NULL DEFAULT 1",
+        ),
+    ] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute(ddl, [])
+                .with_context(|| format!("gagal migrasi kolom {col} pada tabel skill_usage_events"))?;
+        }
     }
     Ok(())
 }

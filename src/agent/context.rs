@@ -336,6 +336,28 @@ pub fn build_resume_snapshot_with_read_status(
             continue;
         }
         if idx < compact_cutoff {
+            if m.role == Role::Assistant {
+                for b in &m.content {
+                    if let Block::ToolUse { name, args, .. } = b {
+                        if name == "skill_view"
+                            && args
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(true)
+                        {
+                            if let Some(sk) = args.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                                let marker = format!(
+                                    "- {SKILL_PRUNED_MARKER_PREFIX} isi skill '{sk}' dari giliran lama tidak dibawa di resume — panggil skill_view(name=\"{sk}\") bila masih relevan]"
+                                );
+                                if !old_summary_lines.contains(&marker) && old_summary_lines.len() < 8 {
+                                    old_summary_lines.push(marker);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let first_line: String = m
                 .plain_text()
                 .lines()
@@ -395,6 +417,27 @@ pub fn build_resume_snapshot_with_read_status(
                 for b in &m.content {
                     if let Block::ToolUse { id, name, args } = b {
                         tool_names.push(name.as_str());
+                        if name == "skill_view"
+                            && args
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(true)
+                        {
+                            if let Some(sk) = args
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let note = format!(
+                                    "{SKILL_PRUNED_MARKER_PREFIX} isi skill '{sk}' dari giliran sebelumnya tidak dibawa di snapshot resume — panggil skill_view(name=\"{sk}\") bila masih relevan]"
+                                );
+                                if !read_notes.contains(&note) {
+                                    read_notes.push(note);
+                                }
+                            }
+                        }
                         if name == "read_file" && !status_by_rel.is_empty() {
                             if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
                                 let key = norm_rel(rel);
@@ -1879,6 +1922,72 @@ fn protected_active_tool_round_indices(
     protected
 }
 
+/// Penanda eksplisit bergaya Hermes (`SKILL_PRUNED_MARKER_PREFIX`) ketika isi `skill_view`
+/// terkompresi keluar dari konteks saat compaction atau diringkas pada batas giliran resume (`v0.5.75`).
+pub const SKILL_PRUNED_MARKER_PREFIX: &str = "[SKILL_PRUNED:";
+
+/// True bila hasil tool berasal dari `skill_view` yang WAJIB dikecualikan dari seluruh lapisan
+/// pangkas/ringkas tool-result (`v0.5.75` — skill adalah instruksi kerja, bukan data mentah).
+#[inline]
+fn is_protected_skill_tool(tool_name: &str) -> bool {
+    tool_name == "skill_view"
+}
+
+/// Kumpulkan nama skill unik (maks 8, urutan kemunculan pertama) yang pernah dimuat via
+/// `skill_view(name)` di dalam potongan pesan yang dikompresi keluar.
+fn collect_evicted_skill_names(evicted: &[Message]) -> Vec<String> {
+    const MAX_PRUNED_SKILL_MARKERS: usize = 8;
+    let mut names: Vec<String> = Vec::new();
+    for m in evicted {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        for b in &m.content {
+            if let Block::ToolUse { name, args, .. } = b {
+                if name == "skill_view"
+                    && args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                {
+                    if let Some(sk) = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !names.iter().any(|x| x.eq_ignore_ascii_case(sk)) {
+                            names.push(sk.to_string());
+                            if names.len() >= MAX_PRUNED_SKILL_MARKERS {
+                                return names;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Bangun baris pemberitahuan `[SKILL_PRUNED: ...]` ala Hermes agar model tidak bekerja dari
+/// ingatan encer setelah compaction membuang blok `skill_view` lama.
+fn format_pruned_skills_notice(evicted: &[Message]) -> String {
+    let names = collect_evicted_skill_names(evicted);
+    if names.is_empty() {
+        return String::new();
+    }
+    let calls = names
+        .iter()
+        .map(|n| format!("skill_view(name=\"{n}\")"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "\n{SKILL_PRUNED_MARKER_PREFIX} isi skill terkompresi dan tidak lagi ada di konteks — muat ulang dulu sebelum melanjutkan tugas yang bergantung padanya: {calls}]"
+    )
+}
+
 /// Varian `prune_old_tool_results_with_archive` yang mengikuti mekanisme Hermes asli
 /// (`agent/context_compressor_prune.py::_keep_running_turn` +
 /// `agent/context_compressor_tail.py::demote_stale_tail_tools`, v0.5.38–v0.5.39):
@@ -1929,7 +2038,9 @@ pub fn prune_old_tool_results_with_archive_protecting_turn(
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(messages, i, id);
-                    targets.push((i, bi, id.clone(), tname));
+                    if !is_protected_skill_tool(&tname) {
+                        targets.push((i, bi, id.clone(), tname));
+                    }
                 }
             }
         }
@@ -2143,7 +2254,9 @@ pub fn proactive_prune_context_with_archive_protecting_turn(
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(&cand, i, id);
-                    res_targets.push((i, bi, id.clone(), tname));
+                    if !is_protected_skill_tool(&tname) {
+                        res_targets.push((i, bi, id.clone(), tname));
+                    }
                 }
             }
         }
@@ -2307,7 +2420,11 @@ pub fn prune_oversized_pending_tool_batch_with_archive(
                     && !content.contains("isi penuh terarsip:")
                 {
                     let tname = resolve_tool_name_for_id(messages, last_idx, id);
-                    Some((bi, id.clone(), tname))
+                    if is_protected_skill_tool(&tname) {
+                        None
+                    } else {
+                        Some((bi, id.clone(), tname))
+                    }
                 } else {
                     None
                 }
@@ -2388,20 +2505,30 @@ pub fn prune_old_tool_results(messages: &mut [Message], keep_recent_tool_msgs: u
         return 0;
     }
     let cutoff = tool_indices.len() - keep_recent_tool_msgs;
-    let mut pruned = 0usize;
+    let mut targets: Vec<(usize, usize)> = Vec::new();
     for &idx in &tool_indices[..cutoff] {
-        for b in &mut messages[idx].content {
-            if let Block::ToolResult { content, .. } = b {
+        for (bi, b) in messages[idx].content.iter().enumerate() {
+            if let Block::ToolResult { id, content, .. } = b {
                 let char_len = content.chars().count();
                 if char_len > MAX_OLD_TOOL_CHARS
                     && !content.ends_with("[hasil tool lama dipadatkan]")
                     && !content.contains("diringkas — arsip:")
                 {
-                    let head: String = content.chars().take(KEEP_HEAD_CHARS).collect();
-                    *content = format!("{head}\n… ({char_len} char) [hasil tool lama dipadatkan]");
-                    pruned += 1;
+                    let tname = resolve_tool_name_for_id(messages, idx, id);
+                    if !is_protected_skill_tool(&tname) {
+                        targets.push((idx, bi));
+                    }
                 }
             }
+        }
+    }
+    let mut pruned = 0usize;
+    for (idx, bi) in targets {
+        if let Some(Block::ToolResult { content, .. }) = messages[idx].content.get_mut(bi) {
+            let char_len = content.chars().count();
+            let head: String = content.chars().take(KEEP_HEAD_CHARS).collect();
+            *content = format!("{head}\n… ({char_len} char) [hasil tool lama dipadatkan]");
+            pruned += 1;
         }
     }
     pruned
@@ -2504,6 +2631,8 @@ pub fn format_structured_summary_deterministic(
         })
         .unwrap_or_default();
 
+    let pruned_skills_note = format_pruned_skills_notice(evicted);
+
     format!(
         "{STRUCTURED_SUMMARY_MARKER}\n\
          ## Goal\n{}\n\
@@ -2512,7 +2641,7 @@ pub fn format_structured_summary_deterministic(
          ## Key Decisions\n{}\n\
          ## Relevant Files\n{}\n\
          ## Next Steps\n- Lanjutkan tugas terakhir user tanpa mengulang langkah yang sudah selesai.\n\
-         ## Critical Context\n{}{}",
+         ## Critical Context\n{}{}{}",
         if goals.is_empty() {
             "- (lihat pesan awal sesi)".to_string()
         } else {
@@ -2548,6 +2677,7 @@ pub fn format_structured_summary_deterministic(
                 .join("\n")
         },
         "Pasangan tool call/result di luar jendela 20 pesan terakhir diringkas aman.",
+        pruned_skills_note,
         prev_note
     )
 }
@@ -2734,9 +2864,10 @@ pub async fn compact_messages_with_llm(
     if let Ok(Ok(reply)) = llm_res {
         let body = reply.text.trim();
         if body.chars().count() >= 40 {
+            let pruned_skills_note = format_pruned_skills_notice(middle);
             let summary_text = format!(
                 "{STRUCTURED_SUMMARY_MARKER} (LLM)\n\
-                 ({} pesan lama diringkas cerdas)\n\n{body}",
+                 ({} pesan lama diringkas cerdas)\n\n{body}{pruned_skills_note}",
                 middle.len()
             );
             let extra_active = usize::from(preserved_active_user.is_some());
@@ -2890,6 +3021,7 @@ pub fn compact_messages(messages: &[Message]) -> Vec<Message> {
         summary.push_str("\nHasil tool lama (dipotong):\n");
         summary.push_str(&result_lines.join("\n"));
     }
+    summary.push_str(&format_pruned_skills_notice(middle));
 
     let mut out = head;
     out.push(Message::text(Role::System, summary));

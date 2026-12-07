@@ -631,49 +631,25 @@ async fn p3_skill_view_full_true_prune_contract_exact_1_call_then_stub_and_byte_
         "pada panggilan ke-1 sesudahnya, hasil skill_view(full=true) BELUM boleh di-prune"
     );
 
-    // Verifikasi (b): mulai panggilan ke-2 sesudahnya sudah berubah menjadi stub + penunjuk arsip
-    let stub_on_call2 = seen2
+    // Verifikasi (b) — diperbarui di v0.5.75: hasil `skill_view` DIKECUALIKAN dari pemangkasan
+    // sepanjang giliran aktif sehingga pada panggilan ke-2 sesudahnya tetap 100% verbatim identik
+    // (tanpa stub `isi penuh terarsip:` dan tanpa arsip `pruned/` untuk hasil skill).
+    let intact_on_call2 = seen2
         .lock()
         .unwrap()
         .clone()
-        .expect("entri skill_view harus tetap ada sebagai stub pada panggilan ke-2 sesudahnya");
-    assert!(
-        stub_on_call2.contains("[Skill `systematic-debugging` aktif — isi penuh terarsip: "),
-        "pada panggilan ke-2 sesudahnya harus berupa stub + penunjuk arsip: {stub_on_call2}"
-    );
-    assert!(
-        stub_on_call2.chars().count() < 1_000,
-        "stub harus jauh lebih ringkas daripada teks penuh (dapat {} char)",
-        stub_on_call2.chars().count()
-    );
-
-    // Verifikasi (c): arsipnya ada di disk, BYTE-EXACT dengan hasil penuh call #1, & bisa dibaca ulang utuh
-    let marker = "isi penuh terarsip: ";
-    let after_marker = stub_on_call2
-        .split_once(marker)
-        .map(|(_, rest)| rest)
-        .expect("stub harus memuat penunjuk arsip");
-    let archive_path_str = after_marker
-        .split_once(']')
-        .map(|(p, _)| p.trim())
-        .expect("penunjuk arsip harus ditutup `]`");
-    let archive_path = PathBuf::from(archive_path_str);
-    assert!(
-        archive_path.is_file(),
-        "berkas arsip harus benar-benar ada di disk: {}",
-        archive_path.display()
-    );
-    let archived_bytes = std::fs::read(&archive_path).unwrap();
+        .expect("entri skill_view harus tetap utuh pada panggilan ke-2 sesudahnya");
     assert_eq!(
-        archived_bytes,
-        full_on_call1.as_bytes(),
-        "arsip hasil skill_view(full=true) wajib BYTE-EXACT dengan hasil penuh yang diterima panggilan #1!"
+        intact_on_call2, full_on_call1,
+        "v0.5.75: hasil skill_view wajib tetap byte-identik lintas langkah di giliran aktif!"
     );
-    // Pastikan arsip dapat diambil ulang sebagai string utuh
-    let reloaded = std::fs::read_to_string(&archive_path).unwrap();
-    assert_eq!(reloaded.len(), full_on_call1.len());
+    assert!(
+        !intact_on_call2.contains("isi penuh terarsip:") && !intact_on_call2.contains("diringkas"),
+        "v0.5.75: hasil skill_view tidak boleh diringkas/diarsipkan selama giliran aktif"
+    );
 
     // Bonus: pastikan snapshot resume setelah giliran ini tetap ramping (tidak membawa 14k char mentah)
+    // dan menyertakan penanda `[SKILL_PRUNED:` agar model tahu skill giliran lama dapat dimuat ulang.
     let mut resume_input = msgs.clone();
     resume_input.push(Message::text(Role::User, "Lanjutkan ringkas."));
     let resume_snap = build_resume_snapshot(&resume_input, Some("sys resume"));
