@@ -596,15 +596,19 @@ pub fn is_ops_vps_mutating_command(command: &str) -> bool {
     }
 
     // 2. Analisis per segmen perintah berantai (`&&`, `||`, `;`, `|`, newline).
-    for segment in split_shell_segments(&lower) {
-        let raw_tokens: Vec<String> = segment
+    for raw_segment in split_shell_segments(command) {
+        let orig_tokens: Vec<String> = raw_segment
             .split_whitespace()
             .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | '`' | '(' | ')')).to_string())
             .filter(|t| !t.is_empty())
             .collect();
-        if raw_tokens.is_empty() {
+        if orig_tokens.is_empty() {
             continue;
         }
+        let raw_tokens: Vec<String> = orig_tokens
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
 
         // Lewati prefix wrapper (`VAR=VAL`, `env`, `command`, `exec`, `nohup`, `timeout <dur>`, `run_shell:`).
         let mut idx = 0usize;
@@ -638,6 +642,7 @@ pub fn is_ops_vps_mutating_command(command: &str) -> bool {
         let cmd_clean = raw_tokens[idx].replace('\\', "");
         let bin = cmd_clean.rsplit('/').next().unwrap_or(&cmd_clean);
         let args: Vec<&str> = raw_tokens[idx + 1..].iter().map(String::as_str).collect();
+        let orig_args: Vec<&str> = orig_tokens[idx + 1..].iter().map(String::as_str).collect();
         let first_sub = args
             .iter()
             .copied()
@@ -861,25 +866,24 @@ pub fn is_ops_vps_mutating_command(command: &str) -> bool {
             return true;
         }
         if matches!(bin, "iptables" | "ip6tables")
-            && args.iter().any(|a| {
+            && (orig_args.iter().any(|a| {
+                // Flag pendek iptables bersifat case-sensitive: `-N` (new-chain) & `-P` (policy)
+                // bersifat mutatif, sedangkan `-n` (numeric pada `iptables -L -n`) bersifat baca-saja.
+                matches!(*a, "-A" | "-D" | "-I" | "-R" | "-F" | "-X" | "-P" | "-N" | "-Z")
+            }) || args.iter().any(|a| {
                 matches!(
                     *a,
-                    "-a" | "-d"
-                        | "-i"
-                        | "-r"
-                        | "-f"
-                        | "-x"
-                        | "-p"
-                        | "-n"
-                        | "-z"
-                        | "--append"
+                    "--append"
                         | "--delete"
                         | "--insert"
                         | "--replace"
                         | "--flush"
                         | "--policy"
+                        | "--new-chain"
+                        | "--delete-chain"
+                        | "--zero"
                 )
-            })
+            }))
         {
             return true;
         }
@@ -1027,8 +1031,9 @@ pub fn is_destructive_or_external_action(title: &str, detail: &str) -> bool {
         return file_danger_paths.iter().any(|p| low_title.contains(p));
     }
 
-    let combined = format!("{title}\n{detail}").to_ascii_lowercase();
-    if is_forbidden_command(&combined) || is_ops_vps_mutating_command(&combined) {
+    let combined_raw = format!("{title}\n{detail}");
+    let combined = combined_raw.to_ascii_lowercase();
+    if is_forbidden_command(&combined) || is_ops_vps_mutating_command(&combined_raw) {
         return true;
     }
     let danger_patterns = [
