@@ -1965,14 +1965,13 @@ async fn run_turn_inner(
             sys.push_str(&capped);
             sys.push('\n');
         }
-        // v0.5.74 (Pemicu Skill ala Hermes — `agent/prompt_builder.py`):
-        // Indeks skill + perintah pindai berdiri ditanam langsung di prefiks sistem beku untuk SEMUA
-        // permukaan (CLI/TUI, Telegram, Web — sesi baru maupun resume), di luar `cap_dynamic_injection`
-        // agar tidak pernah terpotong oleh `folder_map`/`memory` dan tetap 100% byte-identik demi KV cache.
+        // v0.5.74–v0.5.75 (Pemicu Skill ala Hermes — `agent/prompt_builder.py`):
+        // - Sesi segar (`!is_resume_call`): indeks `<available_skills>` WAJIB berdeskripsi terpotong
+        //   (60 char batas kata, parity Hermes `SKILL_PROMPT_DESC_LIMIT = 60`) di prefiks sistem beku.
+        // - Sesi `lean_resume` (`is_resume_call` tanpa `skills_mem`): varian ringkas nama-saja untuk
+        //   menjaga ekonomi resume (Resume E <= 7.500 token).
         if !eligible_skills.is_empty() {
-            let full_index_mode = !is_resume_call
-                || cur_active.contains("skills_view")
-                || cur_active.contains("skills_mem");
+            let full_index_mode = !is_resume_call || cur_active.contains("skills_mem");
             let skills_sec = if full_index_mode {
                 crate::skills::format_skills_prompt_section(
                     &eligible_skills,

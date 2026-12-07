@@ -23,10 +23,14 @@ use std::path::{Component, Path, PathBuf};
 
 /// Panjang maksimum deskripsi skill di indeks ringkas `format_skills_index` / `skills_list`.
 pub const SKILL_INDEX_DESC_MAX_CHARS: usize = 60;
-/// Panjang maksimum deskripsi skill pada indeks prompt sistem ala Hermes (pemotongan di batas kata, `v0.5.74`).
-pub const SKILL_PROMPT_DESC_MAX_CHARS: usize = 96;
-/// Anggaran token bawaan khusus indeks skill di prefiks sistem beku (`v0.5.74`).
-pub const SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS: usize = 900;
+/// Panjang maksimum deskripsi skill pada indeks prompt sistem sesi segar (port eksak
+/// `SKILL_PROMPT_DESC_LIMIT = 60` Hermes `agent/skill_utils.py:846`, potong di batas kata, `v0.5.75`).
+pub const SKILL_PROMPT_DESC_MAX_CHARS: usize = 60;
+/// Anggaran token bawaan khusus indeks skill sesi segar di prefiks sistem beku (`v0.5.75`):
+/// ditingkatkan dari 900 -> 3.200 token (~12.800 char) agar katalog besar (100+ skill, ~8.500 char
+/// pada pagu deskripsi 60 char) TIDAK jatuh diam-diam ke mode `[nama saja]`, sementara biaya awalan
+/// tercache 91–97% di prompt KV cache dan total Call #1 tetap <= 5.000 token.
+pub const SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS: usize = 3_200;
 /// Perintah pindai berdiri di system prompt beku (adaptasi Hermes `agent/prompt_builder.py` L1348-1357, `v0.5.74`).
 pub const SKILLS_SCAN_DIRECTIVE: &str = "\
 ## Skills\n\
@@ -895,7 +899,10 @@ pub fn clip_skill_description_words(desc: &str, max_chars: usize) -> String {
     let trimmed: String = chars[..cut]
         .iter()
         .collect::<String>()
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
+        .trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '.' | ',' | ';' | ':' | '-' | '\u{2013}' | '\u{2014}' | '(' | '/')
+        })
         .to_string();
     format!("{trimmed}…")
 }
@@ -1145,21 +1152,22 @@ pub fn format_skills_prompt_section(
     if max_tokens == 0 || est(&full) <= max_tokens {
         return full;
     }
-    // Tahap 1 pagu: perketat pemotongan deskripsi (batas kata, 48 char) tanpa menghilangkan skill.
-    let tighter = render_skills_prompt_body(&filtered, 48, false);
+    // Tahap 1 pagu: perketat pemotongan deskripsi (batas kata, 40 char) sambil TETAP menyertakan
+    // deskripsi untuk seluruh skill.
+    let tighter = render_skills_prompt_body(&filtered, 40, false);
     if est(&tighter) <= max_tokens {
         return tighter;
     }
-    // Tahap 2 pagu (ala Hermes `compact_categories`): demote kategori non-proyek ke `[nama saja]`
+    // Tahap 2 pagu (katalog sangat raksasa / pagu kustom sangat kecil): demote kategori non-proyek ke `[nama saja]`
     // agar seluruh nama skill tetap terlihat oleh model.
-    let demoted = render_skills_prompt_body(&filtered, 48, true);
+    let demoted = render_skills_prompt_body(&filtered, 40, true);
     if est(&demoted) <= max_tokens {
         return demoted;
     }
     // Tahap 3 pagu (katalog raksasa): pangkas bawaan -> user -> proyek terakhir.
     let mut kept = filtered;
     let trim_pass = |list: &mut Vec<SkillInfo>, pred: &dyn Fn(&SkillInfo) -> bool| {
-        while est(&render_skills_prompt_body(list, 48, true)) > max_tokens {
+        while est(&render_skills_prompt_body(list, 40, true)) > max_tokens {
             if let Some(pos) = list.iter().rposition(pred) {
                 list.remove(pos);
             } else {
@@ -1170,7 +1178,7 @@ pub fn format_skills_prompt_section(
     trim_pass(&mut kept, &|s| s.scope != "project" && is_builtin_skill_name(&s.name));
     trim_pass(&mut kept, &|s| s.scope != "project" && !is_builtin_skill_name(&s.name));
     trim_pass(&mut kept, &|s| s.scope == "project");
-    render_skills_prompt_body(&kept, 48, true)
+    render_skills_prompt_body(&kept, 40, true)
 }
 
 /// Varian ringkas `[nama saja]` untuk `lean_resume` saat `skills_view` belum aktif (parity

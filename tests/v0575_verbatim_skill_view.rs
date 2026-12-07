@@ -27,7 +27,11 @@ use selencode::config::Config;
 use selencode::providers::{
     AssistantReply, Block, Message, Provider, Role, StreamEvent, ToolCall, ToolSpec, Usage,
 };
-use selencode::skills::{list_skill_references_with_sizes, SKILLS_SCAN_DIRECTIVE};
+use selencode::skills::{
+    format_skills_prompt_section, list_skill_references_with_sizes, scan_skills_in_dirs,
+    SkillFilterContext, SKILLS_SCAN_DIRECTIVE, SKILL_PROMPT_DESC_MAX_CHARS,
+    SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS,
+};
 use selencode::store::Store;
 use selencode::tools::skill::{
     paginate_skill_text, SkillView, SKILL_VIEW_PAGE_MAX_CHARS,
@@ -186,7 +190,9 @@ async fn skill_view_verbatim_above_16k_survives_proactive_prune_while_other_tool
             usage: Some(Usage { input_tokens: 2_500, output_tokens: 30, ..Default::default() }),
         },
     ];
-    // Langkah 1..=8: baca 8 berkas besar (melewati 6 ronde terlindungi -> memicu proactive prune!)
+    // Langkah 1..=8: baca 8 berkas besar (melewati 6 ronde terlindungi -> memicu proactive prune!).
+    // Catatan: gunakan input_tokens < 20.000 agar `cache_aware_proactive_min_reclaim` memakai base=100
+    // sehingga proactive prune benar-benar menyala dan memangkas `read_file` lama sementara `skill_view` utuh!
     for i in 1..=8 {
         replies.push(AssistantReply {
             text: String::new(),
@@ -197,7 +203,7 @@ async fn skill_view_verbatim_above_16k_survives_proactive_prune_while_other_tool
             }],
             finish_reason: Some("tool_calls".into()),
             usage: Some(Usage {
-                input_tokens: 14_000 + (i as u64) * 1_000,
+                input_tokens: 10_000 + (i as u64) * 500,
                 output_tokens: 20,
                 ..Default::default()
             }),
@@ -514,9 +520,13 @@ async fn dedup_returns_stub_reloads_on_disk_change_emits_skill_pruned_and_review
     let v1 = "---\nname: ui-kit\ndescription: Panduan UI Kit\n---\n# UI Kit v1\nAturan versi 1 yang cukup panjang untuk lulus ambang minimum isi skill.\n";
     std::fs::write(sk_dir.join("SKILL.md"), v1).unwrap();
 
-    // 1. Verifikasi compaction & resume memancarkan penanda `[SKILL_PRUNED:` ala Hermes
+    // 1. Verifikasi compaction & resume memancarkan penanda `[SKILL_PRUNED:` ala Hermes.
+    // Letakkan `sv_old` sesudah 1 giliran awal (indeks >= 4) agar berada di potongan `middle` yang
+    // benar-benar digusur oleh `compact_messages_structured` (KEEP_HEAD = 3).
     let mut long_hist = vec![
         Message::text(Role::System, format!("sys\n{SKILLS_SCAN_DIRECTIVE}")),
+        Message::text(Role::User, "halo awal sesi"),
+        Message::text(Role::Assistant, "siap membantu"),
         Message::text(Role::User, "mulai desain"),
         Message {
             role: Role::Assistant,
@@ -806,6 +816,240 @@ fn sqlite_migrates_v0574_skill_usage_events_schema_idempotently() {
     assert!(!new_rows[0].paginated);
     assert_eq!(new_rows[0].part, 1);
     assert_eq!(new_rows[0].total_parts, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn addendum_fresh_103_skill_index_has_60_char_descriptions_while_lean_resume_is_names_only() {
+    let dir = temp_dir("addendum-103-skills-desc");
+    let user_root = dir.join("user_skills");
+    let proj_root = dir.join(".selencode").join("skills");
+    std::fs::create_dir_all(&proj_root).unwrap();
+
+    // Buat katalog besar 103 skill di folder user (mensimulasikan box produksi) termasuk `frontend-design`
+    // dan `systematic-debugging`!
+    std::fs::create_dir_all(user_root.join("design").join("frontend-design")).unwrap();
+    std::fs::write(
+        user_root.join("design").join("frontend-design").join("SKILL.md"),
+        "---\nname: frontend-design\ndescription: Desain frontend/UI production-grade dengan identitas visual khas dan anti-slop generik\n---\n# Frontend Design\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(user_root.join("dev").join("systematic-debugging")).unwrap();
+    std::fs::write(
+        user_root.join("dev").join("systematic-debugging").join("SKILL.md"),
+        "---\nname: systematic-debugging\ndescription: WAJIB untuk bug/error/job gagal/ulang: debug 4 fase terstruktur sebelum menyentuh kode\n---\n# Debug\n",
+    )
+    .unwrap();
+    for i in 1..=101 {
+        let cat = match i % 5 {
+            0 => "dev",
+            1 => "ops",
+            2 => "data",
+            3 => "docs",
+            _ => "creative",
+        };
+        let p = user_root.join(cat).join(format!("prod-skill-{i:03}"));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("SKILL.md"),
+            format!(
+                "---\nname: prod-skill-{i:03}\ndescription: Prosedur standar industri nomor {i:03} untuk otomatisasi alur kerja operasional harian\n---\n# Skill {i:03}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let scan = scan_skills_in_dirs(&proj_root, Some(&user_root));
+    assert_eq!(scan.skills.len(), 103);
+    assert_eq!(SKILL_PROMPT_DESC_MAX_CHARS, 60);
+
+    let empty_dis = std::collections::HashSet::new();
+    let fctx = SkillFilterContext {
+        os_platform: "linux",
+        surface: "cli",
+        cwd: Some(&dir),
+        available_tools: None,
+        available_toolsets: None,
+        disabled: &empty_dis,
+    };
+
+    // 1. Sesi segar: SEMUA 103 skill WAJIB membawa deskripsi terpotong 60 char (0 `[nama saja]`!)
+    let fresh_idx = format_skills_prompt_section(
+        &scan.skills,
+        &fctx,
+        SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS,
+    );
+    assert!(fresh_idx.contains(SKILLS_SCAN_DIRECTIVE));
+    assert!(fresh_idx.contains("<available_skills>"));
+    assert!(
+        !fresh_idx.contains("[nama saja]"),
+        "indeks sesi segar untuk 103 skill TIDAK boleh jatuh ke [nama saja]!"
+    );
+    assert!(
+        fresh_idx.contains("- frontend-design: Desain frontend/UI production-grade"),
+        "frontend-design wajib membawa deskripsi frontmatter terpotong: {fresh_idx}"
+    );
+    assert!(
+        fresh_idx.contains("- systematic-debugging: WAJIB untuk bug/error/job gagal/ulang"),
+        "systematic-debugging wajib membawa deskripsi frontmatter terpotong"
+    );
+    // Pastikan setiap baris deskripsi <= 60 char (tidak melampaui pagu Hermes)
+    let est_tokens = fresh_idx.chars().count().div_ceil(4);
+    assert!(
+        est_tokens <= SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS,
+        "estimasi token indeks 103 skill ({est_tokens}) harus muat dalam pagu {}",
+        SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS
+    );
+
+    // 2. Uji loop nyata sesi segar vs `lean_resume`:
+    //    - Sesi segar: prefiks sistem memuat deskripsi `- frontend-design: ...`
+    //    - Sesi `lean_resume` (riwayat > 0): prefiks sistem memakai varian ringkas nama-saja!
+    let proj_fd = proj_root.join("design").join("frontend-design");
+    std::fs::create_dir_all(&proj_fd).unwrap();
+    std::fs::write(
+        proj_fd.join("SKILL.md"),
+        "---\nname: frontend-design\ndescription: Desain frontend/UI production-grade dengan identitas visual khas\n---\n# Frontend\n",
+    )
+    .unwrap();
+
+    let ctx = Ctx::new(dir.clone(), true);
+    let reg = default_registry();
+
+    // Sesi segar
+    let prov_fresh = Arc::new(ScriptedProvider::new(vec![AssistantReply {
+        text: "Siap.".into(),
+        tool_calls: vec![],
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }]));
+    let mut fresh_msgs = Vec::new();
+    let _ = run_turn_mode(
+        prov_fresh.clone(),
+        &reg,
+        &ctx,
+        &mut fresh_msgs,
+        "Buatkan landing page kafe Kopi Senja.",
+        4,
+        TurnMode::Execute,
+    )
+    .await
+    .unwrap();
+    let fresh_sys = prov_fresh.seen_msgs.lock().unwrap()[0][0].plain_text();
+    assert!(
+        fresh_sys.contains("Desain frontend/UI production-grade"),
+        "sesi segar wajib memuat deskripsi frontmatter di indeks: {fresh_sys}"
+    );
+
+    // Sesi lean_resume (memiliki giliran sebelumnya)
+    let prov_resume = Arc::new(ScriptedProvider::new(vec![AssistantReply {
+        text: "Lanjut.".into(),
+        tool_calls: vec![],
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }]));
+    let mut resume_msgs = vec![
+        Message::text(Role::System, "sys lama"),
+        Message::text(Role::User, "halo sebelumnya"),
+        Message::text(Role::Assistant, "siap sebelumnya"),
+    ];
+    let _ = run_turn_mode(
+        prov_resume.clone(),
+        &reg,
+        &ctx,
+        &mut resume_msgs,
+        "Cek status singkat.",
+        4,
+        TurnMode::Execute,
+    )
+    .await
+    .unwrap();
+    let resume_sys = prov_resume.seen_msgs.lock().unwrap()[0][0].plain_text();
+    assert!(
+        resume_sys.contains("<available_skills>") && resume_sys.contains("frontend-design"),
+        "lean_resume tetap mencantumkan nama skill: {resume_sys}"
+    );
+    assert!(
+        !resume_sys.contains("Desain frontend/UI production-grade"),
+        "lean_resume wajib memakai varian nama-saja ringkas (bukan deskripsi penuh): {resume_sys}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn addendum_gate_path_delivers_verbatim_systematic_debugging_13946_chars() {
+    let dir = temp_dir("addendum-gate-verbatim");
+    let raw_dbg = include_str!("../assets/builtin_skills/dev/systematic-debugging/SKILL.md");
+    let expected_chars = raw_dbg.chars().count();
+    assert!(expected_chars > 13_000, "systematic-debugging bawaan > 13k char: {expected_chars}");
+
+    let dbg_dir = dir
+        .join(".selencode")
+        .join("skills")
+        .join("dev")
+        .join("systematic-debugging");
+    std::fs::create_dir_all(&dbg_dir).unwrap();
+    std::fs::write(dbg_dir.join("SKILL.md"), raw_dbg).unwrap();
+    std::fs::write(dir.join("app.js"), "function add(a, b) { return a - b; }\n").unwrap();
+
+    let store = Arc::new(Store::open_at(&dir.join("selen.db")).unwrap());
+    let sid = store
+        .create_session(&dir.display().to_string(), "mock", "mock-v0575", "cli")
+        .unwrap();
+    let ctx = Ctx::new(dir.clone(), true).with_store(store.clone(), sid.clone());
+
+    // Model langsung mencoba `edit_file` pada tugas bug tanpa memanggil `skill_view` -> memicu jalur `gate`!
+    let prov = Arc::new(ScriptedProvider::new(vec![
+        AssistantReply {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "ed1".into(),
+                name: "edit_file".into(),
+                args: json!({"path": "app.js", "old": "a - b", "new": "a + b"}),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        },
+        AssistantReply {
+            text: "Investigasi selesai mengikuti 4 fase systematic-debugging.".into(),
+            tool_calls: vec![],
+            finish_reason: Some("stop".into()),
+            usage: None,
+        },
+    ]));
+    let reg = default_registry();
+    let mut msgs = Vec::new();
+    let _ = run_turn_mode(
+        prov.clone(),
+        &reg,
+        &ctx,
+        &mut msgs,
+        "Perbaiki bug error fungsi add di app.js yang hasilnya salah.",
+        6,
+        TurnMode::Execute,
+    )
+    .await
+    .unwrap();
+
+    // Pastikan hasil `gate_skill_1` di transkrip memuat SELURUH isi SKILL.md (bukan 2.041 char working copy!)
+    let gate_res = find_tool_result(&msgs, "gate_skill_1").expect("gate_skill_1 wajib terpicu");
+    assert!(
+        gate_res.chars().count() >= expected_chars,
+        "jalur gate wajib menyajikan isi SKILL.md utuh (>= {expected_chars} char), dapat {}",
+        gate_res.chars().count()
+    );
+    assert!(gate_res.contains("Common Rationalizations"));
+    assert!(!gate_res.contains("Salinan kerja ringkas"));
+
+    // Pastikan telemetri SQLite jalur `gate` mencatat `delivered_chars == file_chars`!
+    let evs = store.list_session_skill_loads(&sid).unwrap();
+    assert_eq!(evs.len(), 1, "evs={evs:?}");
+    assert_eq!(evs[0].source, "gate");
+    assert_eq!(evs[0].skill_name, "systematic-debugging");
+    assert_eq!(evs[0].file_chars, expected_chars);
+    assert_eq!(evs[0].delivered_chars, expected_chars);
+    assert!(!evs[0].paginated);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
