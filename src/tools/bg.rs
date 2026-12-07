@@ -191,6 +191,11 @@ impl BgManager {
             owner_allowlist,
         )?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
@@ -250,6 +255,9 @@ impl BgManager {
                     }
                 }
                 _ = stop_rx => {
+                    if let Some(p) = pid {
+                        terminate_process_tree(p);
+                    }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     if let Some(h) = out_handle {
@@ -348,37 +356,59 @@ impl BgManager {
         Ok(out)
     }
 
-    /// Hentikan 1 proses milik SelenCode secara aman.
+    /// Hentikan 1 proses milik SelenCode secara aman beserta seluruh process tree anaknya.
     pub fn stop(&self, job_id: &str) -> Result<JobSnapshot> {
-        let mut jobs = self.jobs.lock().expect("bg jobs poisoned");
-        let job = jobs
-            .get_mut(job_id)
-            .ok_or_else(|| anyhow!("job '{job_id}' tidak ditemukan di proses milik SelenCode"))?;
-        if let Some(tx) = job.stop_tx.take() {
-            let _ = tx.send(());
-            if let Ok(mut st) = job.state.lock() {
-                if st.is_running() {
-                    *st = JobState::Stopped;
-                }
-            }
-        }
-        Ok(job.snapshot())
-    }
-
-    /// Hentikan semua proses aktif milik SelenCode (mengembalikan jumlah yang dihentikan).
-    pub fn stop_all(&self) -> usize {
-        let mut jobs = self.jobs.lock().expect("bg jobs poisoned");
-        let mut stopped = 0usize;
-        for job in jobs.values_mut() {
+        let (pid, tx, snap) = {
+            let mut jobs = self.jobs.lock().expect("bg jobs poisoned");
+            let job = jobs
+                .get_mut(job_id)
+                .ok_or_else(|| anyhow!("job '{job_id}' tidak ditemukan di proses milik SelenCode"))?;
             let was_running = job.state.lock().map(|s| s.is_running()).unwrap_or(false);
+            let tx = job.stop_tx.take();
+            let pid = if was_running { job.pid } else { None };
             if was_running {
-                if let Some(tx) = job.stop_tx.take() {
-                    let _ = tx.send(());
-                }
                 if let Ok(mut st) = job.state.lock() {
                     *st = JobState::Stopped;
                 }
-                stopped += 1;
+            }
+            (pid, tx, job.snapshot())
+        };
+        // Bunuh process tree SEBELUM mengirim `stop_tx` (`child.kill()`) agar di Windows
+        // `taskkill /F /T /PID` masih menemukan shell induk (`cmd.exe`) beserta seluruh anak
+        // turunannya (mis. `python -m http.server`, `node`, `vite`).
+        if let Some(p) = pid {
+            terminate_process_tree(p);
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        Ok(snap)
+    }
+
+    /// Hentikan semua proses aktif milik SelenCode beserta process tree anaknya (mengembalikan jumlah yang dihentikan).
+    pub fn stop_all(&self) -> usize {
+        let mut to_stop: Vec<(Option<u32>, Option<oneshot::Sender<()>>)> = Vec::new();
+        {
+            let mut jobs = self.jobs.lock().expect("bg jobs poisoned");
+            for job in jobs.values_mut() {
+                let was_running = job.state.lock().map(|s| s.is_running()).unwrap_or(false);
+                if was_running {
+                    let tx = job.stop_tx.take();
+                    let pid = job.pid;
+                    if let Ok(mut st) = job.state.lock() {
+                        *st = JobState::Stopped;
+                    }
+                    to_stop.push((pid, tx));
+                }
+            }
+        }
+        let stopped = to_stop.len();
+        for (pid, tx) in to_stop {
+            if let Some(p) = pid {
+                terminate_process_tree(p);
+            }
+            if let Some(tx) = tx {
+                let _ = tx.send(());
             }
         }
         stopped
@@ -423,6 +453,41 @@ impl BgManager {
         out
     }
 }
+
+/// Hentikan seluruh process tree milik satu background job agar tidak ada proses anak
+/// orphan (mis. `python -m http.server` di bawah `cmd.exe`) yang tetap menahan port atau pipe.
+#[cfg(windows)]
+fn terminate_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(pid: u32) {
+    let pgid = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(windows, unix)))]
+fn terminate_process_tree(_pid: u32) {}
 
 fn append_rolling(buf: &Arc<Mutex<String>>, text: &str) {
     if let Ok(mut guard) = buf.lock() {

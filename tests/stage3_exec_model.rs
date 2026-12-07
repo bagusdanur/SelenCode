@@ -88,6 +88,70 @@ async fn bg_manager_can_stop_long_running_process_and_blocks_forbidden() {
 }
 
 #[tokio::test]
+async fn bg_manager_stop_kills_child_process_tree_without_orphans() {
+    let cwd = temp_dir("bg-tree");
+    let mgr = BgManager::new();
+    let marker = cwd.join("orphan_marker");
+
+    #[cfg(windows)]
+    let cmd = r#"powershell -NoProfile -Command "Write-Output ('CHILD_PID=' + $PID); Start-Sleep -Milliseconds 1200; Set-Content -Path 'orphan_marker' -Value 'alive'""#;
+    #[cfg(not(windows))]
+    let cmd = "sh -c '(sleep 1 && touch orphan_marker) & echo READY; wait'";
+
+    let snap = mgr.start(cmd, &cwd).unwrap();
+    #[cfg(windows)]
+    let mut child_pid: Option<u32> = None;
+    let mut ready = false;
+    for _ in 0..80 {
+        let (_, out) = mgr.output(&snap.id, 20, 4096).unwrap();
+        #[cfg(windows)]
+        if let Some(found) = out.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("CHILD_PID=")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        }) {
+            child_pid = Some(found);
+            ready = true;
+            break;
+        }
+        #[cfg(not(windows))]
+        if out.contains("READY") {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "proses anak harus siap sebelum dihentikan");
+
+    let stopped = mgr.stop(&snap.id).unwrap();
+    assert_eq!(stopped.state, JobState::Stopped);
+    assert_eq!(mgr.running_count(), 0);
+
+    // Pastikan proses anak (bukan hanya shell induk) benar-benar mati — tidak menjadi orphan.
+    #[cfg(windows)]
+    {
+        let child_pid = child_pid.expect("CHILD_PID harus terbaca di Windows");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {child_pid}"), "/NH"])
+            .output()
+            .expect("tasklist harus tersedia di Windows");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains(&child_pid.to_string()),
+            "proses anak PID {child_pid} tidak boleh masih hidup sebagai orphan; tasklist={text}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(
+        !marker.exists(),
+        "proses anak tidak boleh tetap hidup membuat orphan_marker setelah bg_stop"
+    );
+
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[tokio::test]
 async fn bg_tools_registered_only_in_execute_registry_and_need_approval_for_start() {
     let reg = default_registry();
     let ro = read_only_registry();

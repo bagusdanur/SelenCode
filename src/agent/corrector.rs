@@ -1890,8 +1890,9 @@ fn line_has_shell_prefix(low_line: &str) -> bool {
 
 /// Klasifikasikan kegagalan perintah verifikasi (v0.5.70):
 /// - `LaunchOrShellError` bila shell gagal memparse/meluncurkan perintah sebelum pemeriksa jalan
-///   (exit 126/127, quoting/backquote/EOF shell syntax error, command not found, atau helper inline
-///   `-c`/`-e` gagal parse `<string>`/`[eval]`).
+///   (exit 126/127 POSIX atau 9009 Windows, quoting/backquote/EOF shell syntax error, command not
+///   found / Windows App Execution Alias stub, atau helper inline `-c`/`-e` gagal parse
+///   `<string>`/`[eval]`).
 /// - `ExecutionFailure` untuk seluruh kegagalan nyata di mana alat pemeriksa berjalan terhadap hasil kerja.
 pub fn classify_verify_failure(
     cmd: &str,
@@ -1902,7 +1903,7 @@ pub fn classify_verify_failure(
     if is_local_http_failed {
         return VerifyFailureClass::ExecutionFailure;
     }
-    if exit_code == 127 || exit_code == 126 {
+    if exit_code == 127 || exit_code == 126 || exit_code == 9009 {
         return VerifyFailureClass::LaunchOrShellError;
     }
     let low = clean_output.to_ascii_lowercase();
@@ -1922,6 +1923,9 @@ pub fn classify_verify_failure(
         "command not found",
         "is not recognized as an internal or external command",
         "not recognized as the name of a cmdlet",
+        "python was not found; run without arguments to install",
+        "was unexpected at this time.",
+        "the syntax of the command is incorrect.",
         "cannot execute binary file",
         "exec format error",
         "the string is missing the terminator",

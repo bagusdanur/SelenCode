@@ -121,6 +121,44 @@ fn v0570_classify_verify_failure_distinguishes_shell_launch_vs_execution_failure
         ),
         VerifyFailureClass::ExecutionFailure
     );
+
+    // Kelas 1 (Windows): exit code 9009 / Microsoft Store Python alias / cmd.exe syntax error
+    assert_eq!(
+        classify_verify_failure(
+            "python3 rekap.py",
+            9009,
+            "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Manage App Execution Aliases.",
+            false
+        ),
+        VerifyFailureClass::LaunchOrShellError
+    );
+    assert_eq!(
+        classify_verify_failure("pytest", 9009, "", false),
+        VerifyFailureClass::LaunchOrShellError
+    );
+    assert_eq!(
+        classify_verify_failure(
+            "python3 rekap.py",
+            1,
+            "Python was not found; run without arguments to install from the Microsoft Store.",
+            false
+        ),
+        VerifyFailureClass::LaunchOrShellError
+    );
+    assert_eq!(
+        classify_verify_failure("for %i in (", 1, "( was unexpected at this time.", false),
+        VerifyFailureClass::LaunchOrShellError
+    );
+    // Kontrol: kegagalan runtime Python nyata tetap ExecutionFailure!
+    assert_eq!(
+        classify_verify_failure(
+            "python rekap.py",
+            1,
+            "Traceback (most recent call last):\n  File \"rekap.py\", line 4\nZeroDivisionError: division by zero",
+            false
+        ),
+        VerifyFailureClass::ExecutionFailure
+    );
     assert_eq!(
         classify_verify_failure(
             "python3 -c \"assert 1 + 1 == 3\"",
