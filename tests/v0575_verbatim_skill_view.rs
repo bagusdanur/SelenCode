@@ -214,7 +214,7 @@ async fn skill_view_verbatim_above_16k_survives_proactive_prune_while_other_tool
     let prov = Arc::new(ScriptedProvider::new(replies));
     let reg = default_registry();
     let mut msgs = Vec::new();
-    let (ans, _) = run_turn_mode(
+    let ans = run_turn_mode(
         prov.clone(),
         &reg,
         &ctx,
@@ -254,7 +254,7 @@ async fn skill_view_verbatim_above_16k_survives_proactive_prune_while_other_tool
     );
 
     // 3. Folder arsip `pruned/` TIDAK boleh memuat arsip untuk `skill_view`!
-    let prune_dir = session_archive_dir(&sid);
+    let prune_dir = session_archive_dir("pruned", &sid);
     if prune_dir.is_dir() {
         for entry in std::fs::read_dir(&prune_dir).unwrap().flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
