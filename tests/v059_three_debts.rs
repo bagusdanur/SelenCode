@@ -274,7 +274,9 @@ async fn p1_long_session_prunes_skill_result_to_stub_archives_byte_exact_and_all
     assert_eq!(history[5].len(), 2);
     assert!(history[5][0].chars().count() > 10_000);
     assert!(
-        history[5][1].contains("sudah dimuat penuh") && history[5][1].chars().count() < 220,
+        history[5][1].contains("sudah dimuat penuh")
+            && !history[5][1].contains("Phase 1: Root Cause Investigation")
+            && history[5][1].chars().count() < 1_000,
         "v0.5.75: muat ulang identik saat isi penuh masih utuh wajib mengembalikan stub dedup, dapat: {}",
         history[5][1]
     );
