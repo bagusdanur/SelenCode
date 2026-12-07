@@ -155,9 +155,18 @@ async fn skill_view_verbatim_above_16k_survives_proactive_prune_while_other_tool
     std::fs::create_dir_all(&dbg_dir).unwrap();
     std::fs::write(dbg_dir.join("SKILL.md"), raw_dbg).unwrap();
 
-    // 3. Buat 8 berkas data besar (> 2.200 char tiap berkas) agar memicu `proactive_prune` > 6 ronde!
+    // 3. Buat 2 berkas data besar (~11.000 char tiap berkas) di ronde awal + 6 berkas kecil di ronde
+    //    akhir agar setelah >6 ronde, reclaim `rf_1 + rf_2` (~7.000 token) pasti melampaui ambang
+    //    `cache_aware_proactive_min_reclaim` (20%) dan memicu `proactive_prune` sungguhan!
     for i in 1..=8 {
-        let big_file = format!("// berkas_data_{i}\n{}", "let data_baris_panjang = 1234567890;\n".repeat(80));
+        let big_file = if i <= 2 {
+            format!(
+                "// berkas_data_{i}\n{}",
+                "let data_baris_panjang_untuk_uji_proactive_prune = 1234567890;\n".repeat(180)
+            )
+        } else {
+            format!("// berkas_kecil_{i}\nlet ok = {i};\n")
+        };
         std::fs::write(dir.join(format!("data_{i}.txt")), big_file).unwrap();
     }
 
@@ -941,7 +950,9 @@ async fn addendum_fresh_103_skill_index_has_60_char_descriptions_while_lean_resu
         "sesi segar wajib memuat deskripsi frontmatter di indeks: {fresh_sys}"
     );
 
-    // Sesi lean_resume (memiliki giliran sebelumnya)
+    // Sesi lean_resume (`is_resumed_session = true` + memiliki giliran sebelumnya)
+    let mut ctx_resume = Ctx::new(dir.clone(), true);
+    ctx_resume.is_resumed_session = true;
     let prov_resume = Arc::new(ScriptedProvider::new(vec![AssistantReply {
         text: "Lanjut.".into(),
         tool_calls: vec![],
@@ -956,9 +967,9 @@ async fn addendum_fresh_103_skill_index_has_60_char_descriptions_while_lean_resu
     let _ = run_turn_mode(
         prov_resume.clone(),
         &reg,
-        &ctx,
+        &ctx_resume,
         &mut resume_msgs,
-        "Cek status singkat.",
+        "Lanjutkan cek berkas proyek secara ringkas.",
         4,
         TurnMode::Execute,
     )
