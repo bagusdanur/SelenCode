@@ -3208,7 +3208,11 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
 /// `GET /api/sessions/:id/changes` — daftar seluruh run perubahan berkas pada satu sesi (`v0.5.77`).
 fn handle_session_run_changes(session_id: &str, state: &SharedState) -> HttpResponse {
     if session_id.trim().is_empty() {
-        return HttpResponse::bad_request("sessionId wajib diisi");
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "sessionId wajib diisi" }),
+        );
     }
     match state.store.list_session_run_changes(session_id) {
         Ok(runs) => HttpResponse::ok_json(&json!({ "ok": true, "runs": runs })),
@@ -3219,7 +3223,11 @@ fn handle_session_run_changes(session_id: &str, state: &SharedState) -> HttpResp
 /// `GET /api/runs/:runId/changes` — ringkasan perubahan berkas (+N -M & daftar berkas) untuk 1 run (`v0.5.77`).
 fn handle_run_changes(run_id: &str, state: &SharedState) -> HttpResponse {
     if run_id.trim().is_empty() {
-        return HttpResponse::bad_request("runId wajib diisi");
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "runId wajib diisi" }),
+        );
     }
     match state.store.get_run_change_summary(run_id) {
         Ok(Some(changes)) => HttpResponse::ok_json(&json!({ "ok": true, "changes": changes })),
@@ -3235,7 +3243,11 @@ fn handle_run_changes(run_id: &str, state: &SharedState) -> HttpResponse {
 /// `GET /api/runs/:runId/diff?path=<relPath>` — unified diff satu berkas dalam run (`v0.5.77`).
 fn handle_run_file_diff(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpResponse {
     if run_id.trim().is_empty() {
-        return HttpResponse::bad_request("runId wajib diisi");
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "runId wajib diisi" }),
+        );
     }
     let Some(rel_path) = req
         .query
@@ -3243,7 +3255,11 @@ fn handle_run_file_diff(req: &HttpRequest, run_id: &str, state: &SharedState) ->
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
-        return HttpResponse::bad_request("parameter query 'path' wajib diisi");
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "parameter query 'path' wajib diisi" }),
+        );
     };
     if rel_path.contains("..") {
         return HttpResponse::json_status(
@@ -3266,7 +3282,11 @@ fn handle_run_file_diff(req: &HttpRequest, run_id: &str, state: &SharedState) ->
 /// `POST /api/runs/:runId/restore` — pulihkan seluruh berkas pada run ke snapshot sebelum run (`v0.5.77`).
 fn handle_run_restore(run_id: &str, state: &SharedState) -> HttpResponse {
     if run_id.trim().is_empty() {
-        return HttpResponse::bad_request("runId wajib diisi");
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "runId wajib diisi" }),
+        );
     }
     let summary = match state.store.get_run_change_summary(run_id) {
         Ok(Some(s)) => s,

@@ -249,6 +249,8 @@ fn child_ctx_for_role(parent_ctx: &Ctx) -> Ctx {
         turn_wrapup_window_secs: parent_ctx.turn_wrapup_window_secs,
         ui_tx: None,
         steer_rx: None,
+        active_run_id: None,
+        last_run_changes: Arc::new(Mutex::new(None)),
     }
 }
 
