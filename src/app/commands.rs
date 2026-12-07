@@ -609,6 +609,118 @@ impl Session {
         out
     }
 
+    pub(crate) fn handle_diff(&self, arg: Option<&str>) -> Result<String> {
+        let Some(run) = self.store.latest_session_run_changes(&self.session_id)? else {
+            return Ok(
+                "# Perubahan Berkas\n! Belum ada perubahan berkas tercatat di sesi ini.".to_string(),
+            );
+        };
+        let target = arg.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(q) = target {
+            let norm_q = q
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string();
+            let matched = run
+                .files
+                .iter()
+                .find(|f| f.rel_path == norm_q)
+                .or_else(|| {
+                    run.files
+                        .iter()
+                        .find(|f| f.rel_path.ends_with(&format!("/{norm_q}")) || f.rel_path == norm_q)
+                })
+                .or_else(|| {
+                    let ql = norm_q.to_ascii_lowercase();
+                    run.files
+                        .iter()
+                        .find(|f| f.rel_path.to_ascii_lowercase().contains(&ql))
+                });
+            let Some(f) = matched else {
+                let avail: Vec<String> = run.files.iter().take(10).map(|x| x.rel_path.clone()).collect();
+                return Ok(format!(
+                    "# Diff Berkas\n! Berkas '{q}' tidak ditemukan di run terakhir.\n* berkas tersedia | {} |",
+                    avail.join(", ")
+                ));
+            };
+            let Some(diff) = self.store.get_run_file_diff(&run.run_id, &f.rel_path)? else {
+                return Ok(format!(
+                    "# Diff Berkas\n! Snapshot diff untuk '{}' tidak tersedia.",
+                    f.rel_path
+                ));
+            };
+            if diff.is_binary {
+                let sz = match diff.status {
+                    selencode::run_changes::FileChangeStatus::Deleted => {
+                        selencode::run_changes::format_human_bytes(diff.before_size)
+                    }
+                    _ => selencode::run_changes::format_human_bytes(diff.after_size),
+                };
+                return Ok(format!(
+                    "# Diff: {} ({})\n! Berkas biner ({sz}) — tidak ada diff teks.",
+                    diff.rel_path,
+                    diff.status.label_id()
+                ));
+            }
+            let body = diff.diff.unwrap_or_default();
+            return Ok(format!(
+                "# Diff: {} ({} · +{} −{})\n```diff\n{}\n```",
+                diff.rel_path,
+                diff.status.label_id(),
+                diff.added_lines,
+                diff.removed_lines,
+                body.trim_end()
+            ));
+        }
+
+        // Tanpa argumen: tampilkan daftar ringkas + petunjuk `/diff <berkas>`.
+        let mut out = format!(
+            "# Perubahan Berkas Run Terakhir ({} berkas · +{} −{})\n",
+            run.file_count, run.added_lines, run.removed_lines
+        );
+        if run.restored_at.is_some() {
+            out.push_str("! Status: run ini sudah dipulihkan.\n");
+        }
+        for f in run
+            .files
+            .iter()
+            .take(selencode::run_changes::DEFAULT_SUMMARY_MAX_FILES)
+        {
+            if f.is_binary {
+                let sz = match f.status {
+                    selencode::run_changes::FileChangeStatus::Deleted => {
+                        selencode::run_changes::format_human_bytes(f.before_size)
+                    }
+                    _ => selencode::run_changes::format_human_bytes(f.after_size),
+                };
+                out.push_str(&format!(
+                    "* {} {} | {} · biner {sz} |\n",
+                    f.status.symbol(),
+                    f.rel_path,
+                    f.status.label_id()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "* {} {} | {} · +{} −{} |\n",
+                    f.status.symbol(),
+                    f.rel_path,
+                    f.status.label_id(),
+                    f.added_lines,
+                    f.removed_lines
+                ));
+            }
+        }
+        if run.files.len() > selencode::run_changes::DEFAULT_SUMMARY_MAX_FILES {
+            out.push_str(&format!(
+                "! …dan {} berkas lain.\n",
+                run.files.len() - selencode::run_changes::DEFAULT_SUMMARY_MAX_FILES
+            ));
+        }
+        out.push_str("! Ketik `/diff <berkas>` untuk membuka diff satu berkas.");
+        Ok(out)
+    }
+
     pub(crate) fn handle_undo(&self) -> Result<String> {
         self.ctx.sandbox.check_write_allowed("undo", "workspace")?;
         let mut stack = self.ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());

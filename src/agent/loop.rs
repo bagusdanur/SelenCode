@@ -2175,6 +2175,14 @@ async fn run_turn_inner(
     } else {
         None
     };
+    // v0.5.77: snapshot bayangan pra-run untuk melacak perubahan berkas (+N -M, baru/diubah/dihapus)
+    // beserta isi-sebelum untuk diff & pemulihan atomik tanpa menyentuh `.git` pengguna.
+    if let Ok(mut slot) = ctx.last_run_changes.lock() {
+        *slot = None;
+    }
+    let undo_start_mark = ctx.undo_stack.lock().map(|st| st.undo_len()).unwrap_or(0);
+    let pre_run_snapshot = (mode == TurnMode::Execute)
+        .then(|| crate::run_changes::PreRunSnapshot::capture(&ctx.cwd));
     let mut loop_guard = if ctx.guard.enabled {
         LoopGuard::with_default_guards()
     } else {
@@ -3871,6 +3879,7 @@ async fn run_turn_inner(
                 }
             }
             let _ = (tool_calls_executed, skill_touched_in_turn);
+            finalize_turn_run_changes(ctx, pre_run_snapshot.as_ref(), undo_start_mark, &ui).await;
             if turn_llm_calls > 0 && have_usage {
                 let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
                 match &ui {
@@ -5526,6 +5535,7 @@ async fn run_turn_inner(
             }
         }
     }
+    finalize_turn_run_changes(ctx, pre_run_snapshot.as_ref(), undo_start_mark, &ui).await;
     if turn_llm_calls > 0 && have_usage {
         let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
         match &ui {
@@ -5555,6 +5565,58 @@ fn calc_context_pct(tokens: usize, limit: usize) -> u8 {
 }
 
 /// Ringkasan 1 baris: ambil baris pertama non-kosong, potong di batas char.
+async fn finalize_turn_run_changes(
+    ctx: &Ctx,
+    pre_run_snapshot: Option<&crate::run_changes::PreRunSnapshot>,
+    undo_start_mark: usize,
+    ui: &Option<mpsc::Sender<UiEvent>>,
+) {
+    let Some(snap) = pre_run_snapshot else {
+        return;
+    };
+    let extra_snaps = ctx
+        .undo_stack
+        .lock()
+        .map(|st| st.first_before_snapshots_since(undo_start_mark))
+        .unwrap_or_default();
+    let run_id = ctx
+        .active_run_id
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4().simple()));
+    let sid = ctx.session_id.as_deref().unwrap_or("");
+    let turn_id = if let (Some(store), Some(s)) = (&ctx.store, ctx.session_id.as_deref()) {
+        store.latest_user_message_id(s).unwrap_or(0)
+    } else {
+        0
+    };
+    let record = snap.diff_against_disk(&run_id, sid, turn_id, &extra_snaps);
+    if record.file_count == 0 {
+        return;
+    }
+    if let Some(store) = &ctx.store {
+        let _ = store.save_run_changes(&record);
+    }
+    let summary = record.to_summary();
+    if let Ok(mut slot) = ctx.last_run_changes.lock() {
+        *slot = Some(summary.clone());
+    }
+    // Pada permukaan Terminal (CLI / TUI / Plain), cetak blok ringkasan ringkas di akhir giliran
+    // (maks 10 berkas + petunjuk `/diff <berkas>`). Web & Telegram menyajikan pada permukaannya sendiri.
+    if ctx.surface_name() == "cli" {
+        if let Some(block) = crate::run_changes::format_cli_changes_block(
+            &summary,
+            crate::run_changes::DEFAULT_SUMMARY_MAX_FILES,
+        ) {
+            match ui {
+                Some(tx) => {
+                    let _ = tx.send(UiEvent::Info(block)).await;
+                }
+                None => eprintln!("{block}"),
+            }
+        }
+    }
+}
+
 fn summarize(s: &str, max: usize) -> String {
     let first = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let mut out: String = first.chars().take(max).collect();

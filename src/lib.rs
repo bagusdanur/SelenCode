@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod outline;
 pub mod providers;
 pub mod repl;
+pub mod run_changes;
 pub mod sandbox;
 pub mod security;
 pub mod skill_installer;

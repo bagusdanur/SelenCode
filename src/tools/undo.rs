@@ -142,6 +142,19 @@ impl UndoStack {
             .collect()
     }
 
+    /// Daftar `(path, before_bytes_opt)` unik (sentuhan pertama per path) sejak checkpoint `id`,
+    /// dipakai oleh pelacak perubahan per run (`v0.5.77`) untuk melengkapi snapshot bayangan workspace.
+    pub fn first_before_snapshots_since(&self, start_mark: usize) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for snap in self.undo.iter().skip(start_mark) {
+            if seen.insert(snap.path.clone()) {
+                out.push((snap.path.clone(), snap.before.clone()));
+            }
+        }
+        out
+    }
+
     /// Daftar path relatif unik yang berubah sejak checkpoint `id`.
     pub fn files_changed_since(&self, id: usize) -> Vec<String> {
         let Some(cp) = self.checkpoints.iter().find(|c| c.id == id) else {

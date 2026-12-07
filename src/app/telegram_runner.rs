@@ -1944,6 +1944,11 @@ async fn handle_telegram_chat_message(
             tg.send_menu_markup(chat_id, &reply).await?;
             return Ok(());
         }
+        SlashCommand::Diff(arg) => {
+            let reply = s.handle_diff(arg.as_deref())?;
+            tg.send_menu_markup(chat_id, &reply).await?;
+            return Ok(());
+        }
         SlashCommand::Todo => {
             let reply = s.handle_todo();
             tg.send_menu_markup(chat_id, &reply).await?;
@@ -2681,6 +2686,22 @@ async fn handle_telegram_chat_message(
             );
             let fallback_md = format!("```{}\n{}\n```", blk.lang, blk.content);
             let _ = tg.send_long_markdown(chat_id, &fallback_md).await;
+        }
+    }
+
+    // v0.5.77 (Butir 9): ringkasan teks polos perubahan berkas sesudah run yang mengubah berkas
+    // (jumlah berkas + total +/− + daftar maks 10 berkas, tanpa lampiran diff).
+    if let Some(changes) = turn_ctx
+        .last_run_changes
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        if let Some(plain_summary) = selencode::run_changes::format_telegram_changes_summary(
+            &changes,
+            selencode::run_changes::DEFAULT_SUMMARY_MAX_FILES,
+        ) {
+            let _ = tg.send_message(chat_id, &plain_summary).await;
         }
     }
 

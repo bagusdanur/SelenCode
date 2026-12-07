@@ -735,9 +735,37 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .trim();
             handle_rewind_session(req, id, state)
         }
+        ("GET", p) if p.starts_with("/api/sessions/") && p.ends_with("/changes") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/changes")
+                .trim();
+            handle_session_run_changes(id, state)
+        }
         ("GET", p) if p.starts_with("/api/sessions/") => {
             let id = p.trim_start_matches("/api/sessions/").trim();
             handle_session_detail(id, state)
+        }
+        ("GET", p) if p.starts_with("/api/runs/") && p.ends_with("/changes") => {
+            let run_id = p
+                .trim_start_matches("/api/runs/")
+                .trim_end_matches("/changes")
+                .trim();
+            handle_run_changes(run_id, state)
+        }
+        ("GET", p) if p.starts_with("/api/runs/") && p.ends_with("/diff") => {
+            let run_id = p
+                .trim_start_matches("/api/runs/")
+                .trim_end_matches("/diff")
+                .trim();
+            handle_run_file_diff(req, run_id, state)
+        }
+        ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/restore") => {
+            let run_id = p
+                .trim_start_matches("/api/runs/")
+                .trim_end_matches("/restore")
+                .trim();
+            handle_run_restore(run_id, state)
         }
         ("POST", p) if p.starts_with("/api/runs/") && p.ends_with("/approve") => {
             let run_id = p
@@ -3150,6 +3178,10 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
             }
         }
     }
+    let run_changes_list = state
+        .store
+        .list_session_run_changes(&info.id)
+        .unwrap_or_default();
     let in_allowed = resolve_allowed_workspace(&info.cwd, &state.allowed_workspaces).is_ok();
     HttpResponse::ok_json(&json!({
         "session": {
@@ -3167,9 +3199,117 @@ fn handle_session_detail(session_id: &str, state: &SharedState) -> HttpResponse 
             "messages": messages,
             "plan": plan_steps,
             "toolEvents": all_tool_events,
-            "improvements": []
+            "improvements": [],
+            "runChanges": run_changes_list
         }
     }))
+}
+
+/// `GET /api/sessions/:id/changes` — daftar seluruh run perubahan berkas pada satu sesi (`v0.5.77`).
+fn handle_session_run_changes(session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.trim().is_empty() {
+        return HttpResponse::bad_request("sessionId wajib diisi");
+    }
+    match state.store.list_session_run_changes(session_id) {
+        Ok(runs) => HttpResponse::ok_json(&json!({ "ok": true, "runs": runs })),
+        Err(e) => HttpResponse::json_status(500, "Internal Server Error", &json!({ "error": e.to_string() })),
+    }
+}
+
+/// `GET /api/runs/:runId/changes` — ringkasan perubahan berkas (+N -M & daftar berkas) untuk 1 run (`v0.5.77`).
+fn handle_run_changes(run_id: &str, state: &SharedState) -> HttpResponse {
+    if run_id.trim().is_empty() {
+        return HttpResponse::bad_request("runId wajib diisi");
+    }
+    match state.store.get_run_change_summary(run_id) {
+        Ok(Some(changes)) => HttpResponse::ok_json(&json!({ "ok": true, "changes": changes })),
+        Ok(None) => HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({ "error": "Catatan perubahan berkas untuk run ini tidak ditemukan" }),
+        ),
+        Err(e) => HttpResponse::json_status(500, "Internal Server Error", &json!({ "error": e.to_string() })),
+    }
+}
+
+/// `GET /api/runs/:runId/diff?path=<relPath>` — unified diff satu berkas dalam run (`v0.5.77`).
+fn handle_run_file_diff(req: &HttpRequest, run_id: &str, state: &SharedState) -> HttpResponse {
+    if run_id.trim().is_empty() {
+        return HttpResponse::bad_request("runId wajib diisi");
+    }
+    let Some(rel_path) = req
+        .query
+        .get("path")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::bad_request("parameter query 'path' wajib diisi");
+    };
+    if rel_path.contains("..") {
+        return HttpResponse::json_status(
+            403,
+            "Forbidden",
+            &json!({ "error": "path traversal ditolak" }),
+        );
+    }
+    match state.store.get_run_file_diff(run_id, rel_path) {
+        Ok(Some(diff)) => HttpResponse::ok_json(&json!({ "ok": true, "diff": diff })),
+        Ok(None) => HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({ "error": format!("Diff untuk berkas '{rel_path}' pada run ini tidak ditemukan") }),
+        ),
+        Err(e) => HttpResponse::json_status(500, "Internal Server Error", &json!({ "error": e.to_string() })),
+    }
+}
+
+/// `POST /api/runs/:runId/restore` — pulihkan seluruh berkas pada run ke snapshot sebelum run (`v0.5.77`).
+fn handle_run_restore(run_id: &str, state: &SharedState) -> HttpResponse {
+    if run_id.trim().is_empty() {
+        return HttpResponse::bad_request("runId wajib diisi");
+    }
+    let summary = match state.store.get_run_change_summary(run_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return HttpResponse::json_status(
+                404,
+                "Not Found",
+                &json!({ "error": "Catatan perubahan untuk run ini tidak ditemukan" }),
+            );
+        }
+        Err(e) => {
+            return HttpResponse::json_status(
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            );
+        }
+    };
+    let allowed_root = match resolve_allowed_workspace(&summary.cwd, &state.allowed_workspaces) {
+        Ok(p) => p,
+        Err(msg) => {
+            return HttpResponse::json_status(
+                403,
+                "Forbidden",
+                &json!({ "error": msg, "code": "WORKSPACE_NOT_ALLOWED" }),
+            );
+        }
+    };
+    match state.store.restore_run_changes(run_id, Some(&allowed_root)) {
+        Ok(report) => {
+            let updated = state.store.get_run_change_summary(run_id).ok().flatten();
+            HttpResponse::ok_json(&json!({
+                "ok": true,
+                "report": report,
+                "changes": updated
+            }))
+        }
+        Err(e) => HttpResponse::json_status(
+            409,
+            "Conflict",
+            &json!({ "error": e.to_string() }),
+        ),
+    }
 }
 
 fn summarize_tool_args_brief(args: &Value) -> String {
@@ -4120,6 +4260,11 @@ async fn handle_chat_stream(
                             for cf in closed_frames {
                                 let _ = coord_run.tx.send(cf);
                             }
+                            let run_changes_opt = state
+                                .store
+                                .get_run_change_summary(&coord_run.run_id)
+                                .ok()
+                                .flatten();
                             let asst_msg = json!({
                                 "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
                                 "role": "assistant",
@@ -4133,7 +4278,8 @@ async fn handle_chat_stream(
                                 "exitCode": 0,
                                 "toolEvents": tool_events_acc,
                                 "improvements": improvements_acc,
-                                "files": files_acc
+                                "files": files_acc,
+                                "runChanges": run_changes_opt
                             });
                             let payload = json!({
                                 "type": "done",
@@ -4142,6 +4288,7 @@ async fn handle_chat_stream(
                                 "dbSessionId": session_id,
                                 "text": final_text,
                                 "assistantMessage": asst_msg,
+                                "runChanges": run_changes_opt,
                                 "exitCode": 0,
                                 "durationMs": dur,
                                 "cacheTtlSecs": crate::agent::context::PROMPT_CACHE_TTL_SECS,

@@ -154,6 +154,7 @@ impl WebChatExecutor for NativeWebExecutor {
                 .unwrap_or_else(|| infer_model_context_limit(&pcfg.model));
         ctx.store = Some(Arc::clone(&self.store));
         ctx.session_id = Some(session_id.clone());
+        ctx.active_run_id = Some(req.run_id.clone());
         ctx.guard = cfg_snap.guard.clone();
         ctx.tool_budget = cfg_snap.tool_budget.clone();
         ctx.skills = cfg_snap.skills.clone();

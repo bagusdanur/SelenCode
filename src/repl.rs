@@ -21,6 +21,8 @@ pub enum SlashCommand {
     Telegram(Option<String>),
     /// /undo — batalkan edit/tulis file terakhir oleh agent.
     Undo,
+    /// /diff [berkas] — tampilkan ringkasan & diff perubahan berkas dari run terakhir (v0.5.77).
+    Diff(Option<String>),
     /// /redo — terapkan ulang edit/tulis file yang baru di-undo.
     Redo,
     /// /checkpoint [label] — buat atau lihat daftar checkpoint transaksional.
@@ -163,6 +165,12 @@ pub const COMMANDS: &[CommandDef] = &[
         args: "",
         desc: "batalkan perubahan file terakhir oleh agent",
         takes_args: false,
+    },
+    CommandDef {
+        cmd: "/diff",
+        args: "[berkas]",
+        desc: "lihat daftar perubahan & diff berkas dari run terakhir",
+        takes_args: true,
     },
     CommandDef {
         cmd: "/redo",
@@ -434,6 +442,7 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
         "/setup" | "/onboard" => SlashCommand::Setup,
         "/telegram" | "/tg" => SlashCommand::Telegram(rest),
         "/undo" => SlashCommand::Undo,
+        "/diff" => SlashCommand::Diff(rest),
         "/todo" => SlashCommand::Todo,
         "/redo" => SlashCommand::Redo,
         "/checkpoint" | "/cp" => SlashCommand::Checkpoint(rest),

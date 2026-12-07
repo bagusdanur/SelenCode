@@ -604,6 +604,33 @@ CREATE TABLE IF NOT EXISTS skill_usage_events (
                     ts TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_session ON skill_usage_events(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_name ON skill_usage_events(skill_name, ts);
+CREATE TABLE IF NOT EXISTS run_changes (
+                    run_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    turn_id INTEGER NOT NULL DEFAULT 0,
+                    cwd TEXT NOT NULL,
+                    file_count INTEGER NOT NULL DEFAULT 0,
+                    added_lines INTEGER NOT NULL DEFAULT 0,
+                    removed_lines INTEGER NOT NULL DEFAULT 0,
+                    restored_at TEXT,
+                    created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_run_changes_session ON run_changes(session_id, created_at);
+CREATE TABLE IF NOT EXISTS run_change_files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    abs_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    is_binary INTEGER NOT NULL DEFAULT 0,
+                    added_lines INTEGER NOT NULL DEFAULT 0,
+                    removed_lines INTEGER NOT NULL DEFAULT 0,
+                    before_size INTEGER NOT NULL DEFAULT 0,
+                    after_size INTEGER NOT NULL DEFAULT 0,
+                    before_existed INTEGER NOT NULL DEFAULT 0,
+                    before_content BLOB,
+                    after_content BLOB,
+                    UNIQUE(run_id, rel_path));
+CREATE INDEX IF NOT EXISTS idx_run_change_files_run ON run_change_files(run_id, id);
 ";
 
 /// Satu rekaman telemetri pemuatan skill terstruktur per sesi (`v0.5.74`–`v0.5.75`, setara ringan
@@ -860,6 +887,18 @@ impl Store {
         );
         let _ = tx.execute(
             "DELETE FROM assistant_attempts WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM run_change_files WHERE run_id IN (SELECT run_id FROM run_changes WHERE session_id = ?1)",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM run_changes WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM file_checkpoints WHERE session_id = ?1",
             rusqlite::params![session_id],
         );
         let n = tx.execute(
@@ -2052,6 +2091,19 @@ impl Store {
         Ok(())
     }
 
+    /// Ambil ID baris pesan `user` terbaru untuk sebuah sesi (dipakai penanda `turn_id`).
+    pub fn latest_user_message_id(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let id: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1 AND role = 'user'",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(id)
+    }
+
     /// Jumlah giliran checkpoint berkas disk yang masih dapat di-`/undo` untuk satu sesi.
     pub fn file_checkpoint_count(&self, session_id: &str) -> Result<usize> {
         let conn = self.conn.lock().expect("mutex store poisoned");
@@ -2147,6 +2199,420 @@ impl Store {
             removed,
             remaining_turns,
         }))
+    }
+
+    // ---------- Perubahan Berkas Per Run, Diff & Pemulihan Atomik (v0.5.77) ----------
+
+    /// Simpan catatan perubahan berkas + snapshot sebelum/sesudah untuk satu run ke SQLite.
+    /// Kebijakan retensi selaras `file_checkpoints`: maks `MAX_RUN_CHANGES_PER_SESSION` (40) run
+    /// terbaru per sesi & maks `MAX_CHANGE_SNAPSHOT_BYTES` (2 MB) konten blob per berkas.
+    pub fn save_run_changes(&self, record: &crate::run_changes::RunChangeRecord) -> Result<()> {
+        use crate::run_changes::{MAX_CHANGE_SNAPSHOT_BYTES, MAX_RUN_CHANGES_PER_SESSION};
+        if record.files.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("mutex store poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO run_changes \
+             (run_id, session_id, turn_id, cwd, file_count, added_lines, removed_lines, restored_at, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            rusqlite::params![
+                record.run_id,
+                record.session_id,
+                record.turn_id,
+                record.cwd,
+                record.file_count as i64,
+                record.added_lines as i64,
+                record.removed_lines as i64,
+                record.created_at,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM run_change_files WHERE run_id = ?1",
+            rusqlite::params![record.run_id],
+        )?;
+        for f in &record.files {
+            let before_blob = f
+                .before_content
+                .as_deref()
+                .filter(|b| b.len() <= MAX_CHANGE_SNAPSHOT_BYTES);
+            let after_blob = f
+                .after_content
+                .as_deref()
+                .filter(|b| b.len() <= MAX_CHANGE_SNAPSHOT_BYTES);
+            tx.execute(
+                "INSERT OR REPLACE INTO run_change_files \
+                 (run_id, rel_path, abs_path, status, is_binary, added_lines, removed_lines, \
+                  before_size, after_size, before_existed, before_content, after_content) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    record.run_id,
+                    f.rel_path,
+                    f.abs_path,
+                    f.status.as_str(),
+                    if f.is_binary { 1i64 } else { 0i64 },
+                    f.added_lines as i64,
+                    f.removed_lines as i64,
+                    f.before_size as i64,
+                    f.after_size as i64,
+                    if f.before_existed { 1i64 } else { 0i64 },
+                    before_blob,
+                    after_blob,
+                ],
+            )?;
+        }
+        // Kebijakan retensi: pangkas run tertua per sesi di luar 40 run terakhir.
+        let _ = tx.execute(
+            "DELETE FROM run_change_files WHERE run_id IN (\
+                SELECT run_id FROM run_changes \
+                WHERE session_id = ?1 AND run_id NOT IN (\
+                    SELECT run_id FROM run_changes WHERE session_id = ?1 \
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?2\
+                )\
+            )",
+            rusqlite::params![record.session_id, MAX_RUN_CHANGES_PER_SESSION],
+        );
+        let _ = tx.execute(
+            "DELETE FROM run_changes \
+             WHERE session_id = ?1 AND run_id NOT IN (\
+                SELECT run_id FROM run_changes WHERE session_id = ?1 \
+                ORDER BY created_at DESC, rowid DESC LIMIT ?2\
+             )",
+            rusqlite::params![record.session_id, MAX_RUN_CHANGES_PER_SESSION],
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn load_run_change_files_locked(
+        conn: &Connection,
+        run_id: &str,
+    ) -> Result<Vec<crate::run_changes::RunFileChangeSummary>> {
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, status, is_binary, added_lines, removed_lines, before_size, after_size \
+             FROM run_change_files WHERE run_id = ?1 ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![run_id], |r| {
+            Ok(crate::run_changes::RunFileChangeSummary {
+                rel_path: r.get(0)?,
+                status: crate::run_changes::FileChangeStatus::from_db(&r.get::<_, String>(1)?),
+                is_binary: r.get::<_, i64>(2)? != 0,
+                added_lines: r.get::<_, i64>(3)?.max(0) as usize,
+                removed_lines: r.get::<_, i64>(4)?.max(0) as usize,
+                before_size: r.get::<_, i64>(5)?.max(0) as u64,
+                after_size: r.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Ambil ringkasan perubahan berkas untuk satu `run_id` tertentu.
+    pub fn get_run_change_summary(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::run_changes::RunChangeSummary>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let header: Option<(String, String, i64, String, i64, i64, i64, Option<String>, String)> = conn
+            .query_row(
+                "SELECT run_id, session_id, turn_id, cwd, file_count, added_lines, removed_lines, restored_at, created_at \
+                 FROM run_changes WHERE run_id = ?1",
+                rusqlite::params![run_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((rid, sid, turn_id, cwd, fc, add, rem, restored_at, created_at)) = header else {
+            return Ok(None);
+        };
+        let files = Self::load_run_change_files_locked(&conn, &rid)?;
+        Ok(Some(crate::run_changes::RunChangeSummary {
+            run_id: rid,
+            session_id: sid,
+            turn_id,
+            cwd,
+            file_count: fc.max(0) as usize,
+            added_lines: add.max(0) as usize,
+            removed_lines: rem.max(0) as usize,
+            restored_at,
+            created_at,
+            files,
+        }))
+    }
+
+    /// Daftar seluruh run perubahan berkas dalam satu sesi (terlama -> terbaru).
+    pub fn list_session_run_changes(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::run_changes::RunChangeSummary>> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT run_id, session_id, turn_id, cwd, file_count, added_lines, removed_lines, restored_at, created_at \
+             FROM run_changes WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let headers: Vec<(String, String, i64, String, i64, i64, i64, Option<String>, String)> = stmt
+            .query_map(rusqlite::params![session_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(headers.len());
+        for (rid, sid, turn_id, cwd, fc, add, rem, restored_at, created_at) in headers {
+            let files = Self::load_run_change_files_locked(&conn, &rid)?;
+            out.push(crate::run_changes::RunChangeSummary {
+                run_id: rid,
+                session_id: sid,
+                turn_id,
+                cwd,
+                file_count: fc.max(0) as usize,
+                added_lines: add.max(0) as usize,
+                removed_lines: rem.max(0) as usize,
+                restored_at,
+                created_at,
+                files,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Ambil run perubahan berkas paling baru untuk sebuah sesi.
+    pub fn latest_session_run_changes(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::run_changes::RunChangeSummary>> {
+        let latest_id: Option<String> = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            conn.query_row(
+                "SELECT run_id FROM run_changes WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        match latest_id {
+            Some(rid) => self.get_run_change_summary(&rid),
+            None => Ok(None),
+        }
+    }
+
+    /// Hitung unified diff untuk satu berkas (`rel_path`) di dalam `run_id`.
+    pub fn get_run_file_diff(
+        &self,
+        run_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<crate::run_changes::RunFileDiff>> {
+        let norm = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        let row: Option<(String, String, i64, i64, i64, i64, i64, Option<Vec<u8>>, Option<Vec<u8>>)> = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            conn.query_row(
+                "SELECT rel_path, status, is_binary, added_lines, removed_lines, \
+                        before_size, after_size, before_content, after_content \
+                 FROM run_change_files WHERE run_id = ?1 AND rel_path = ?2",
+                rusqlite::params![run_id, norm],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((rp, st_s, is_bin_i, add, rem, bsz, asz, before_c, after_c)) = row else {
+            return Ok(None);
+        };
+        let status = crate::run_changes::FileChangeStatus::from_db(&st_s);
+        let is_binary = is_bin_i != 0;
+        let (diff, truncated) = if is_binary {
+            (None, false)
+        } else {
+            crate::run_changes::build_unified_diff_for_file(
+                before_c.as_deref(),
+                after_c.as_deref(),
+                &rp,
+                status,
+                crate::run_changes::DEFAULT_DIFF_MAX_CHARS,
+            )
+        };
+        Ok(Some(crate::run_changes::RunFileDiff {
+            run_id: run_id.to_string(),
+            rel_path: rp,
+            status,
+            is_binary,
+            added_lines: add.max(0) as usize,
+            removed_lines: rem.max(0) as usize,
+            before_size: bsz.max(0) as u64,
+            after_size: asz.max(0) as u64,
+            diff,
+            truncated,
+        }))
+    }
+
+    /// Pulihkan seluruh berkas pada `run_id` kembali byte-identik ke snapshot sebelum run berjalan:
+    /// - berkas diubah (`modified`) ditulis ulang dengan `before_content`
+    /// - berkas terhapus (`deleted`) dibuat ulang bersama direktori induknya dengan `before_content`
+    /// - berkas baru (`added`) dihapus beserta direktori kosong buatannya di dalam workspace
+    pub fn restore_run_changes(
+        &self,
+        run_id: &str,
+        allowed_root: Option<&std::path::Path>,
+    ) -> Result<crate::run_changes::RunRestoreReport> {
+        let (session_id, run_cwd, already_restored, rows) = {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            let header: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT session_id, cwd, restored_at FROM run_changes WHERE run_id = ?1",
+                    rusqlite::params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((sid, cwd, restored_at)) = header else {
+                anyhow::bail!("Catatan perubahan untuk run '{run_id}' tidak ditemukan.");
+            };
+            let mut stmt = conn.prepare(
+                "SELECT rel_path, abs_path, status, before_existed, before_content \
+                 FROM run_change_files WHERE run_id = ?1 ORDER BY rel_path ASC",
+            )?;
+            let mapped = stmt.query_map(rusqlite::params![run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for row in mapped {
+                items.push(row?);
+            }
+            (sid, cwd, restored_at, items)
+        };
+
+        if let Some(ts) = already_restored {
+            anyhow::bail!("Run '{run_id}' sudah dipulihkan sebelumnya pada {ts}.");
+        }
+
+        let effective_root = allowed_root
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from(&run_cwd));
+        let root_norm = crate::security::normalize_sandbox_path(&effective_root);
+
+        let mut restored_files = Vec::new();
+        let mut recreated_files = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut skipped_files = Vec::new();
+
+        for (rel_path, abs_path_s, status_s, before_existed, before_content) in rows {
+            // Prioritaskan resolusi aman berbasis `effective_root.join(rel_path)` agar tidak keluar sandbox.
+            let candidate = if !rel_path.is_empty() && !rel_path.contains("..") {
+                effective_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR))
+            } else {
+                std::path::PathBuf::from(&abs_path_s)
+            };
+            let norm_p = crate::security::normalize_sandbox_path(&candidate);
+            if !norm_p.starts_with(&root_norm) || crate::security::is_secret_file(&norm_p) {
+                skipped_files.push(rel_path);
+                continue;
+            }
+            let status = crate::run_changes::FileChangeStatus::from_db(&status_s);
+            if before_existed {
+                let Some(bytes) = before_content else {
+                    skipped_files.push(rel_path);
+                    continue;
+                };
+                if let Some(parent) = norm_p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&norm_p, bytes)?;
+                if status == crate::run_changes::FileChangeStatus::Deleted {
+                    recreated_files.push(rel_path);
+                } else {
+                    restored_files.push(rel_path);
+                }
+            } else {
+                if norm_p.exists() {
+                    let _ = std::fs::remove_file(&norm_p);
+                }
+                // Bersihkan direktori induk kosong yang dibuat selama run (berhenti sebelum `root_norm`).
+                let mut cur = norm_p.parent().map(|p| p.to_path_buf());
+                while let Some(dir) = cur {
+                    if dir == root_norm || !dir.starts_with(&root_norm) {
+                        break;
+                    }
+                    let is_empty = std::fs::read_dir(&dir)
+                        .ok()
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty {
+                        let _ = std::fs::remove_dir(&dir);
+                        cur = dir.parent().map(|p| p.to_path_buf());
+                    } else {
+                        break;
+                    }
+                }
+                removed_files.push(rel_path);
+            }
+        }
+
+        let restored_at = now();
+        {
+            let conn = self.conn.lock().expect("mutex store poisoned");
+            conn.execute(
+                "UPDATE run_changes SET restored_at = ?1 WHERE run_id = ?2",
+                rusqlite::params![restored_at, run_id],
+            )?;
+            // Segarkan pelacak baca sesi agar giliran lanjutan membaca ulang isi hasil pemulihan.
+            let _ = conn.execute(
+                "DELETE FROM session_read_files WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            );
+        }
+
+        Ok(crate::run_changes::RunRestoreReport {
+            run_id: run_id.to_string(),
+            restored_files,
+            recreated_files,
+            removed_files,
+            skipped_files,
+            restored_at,
+        })
     }
 
     // ---------- Memori Proyek & Global Terstruktur (/memory, Tahap 2) ----------
