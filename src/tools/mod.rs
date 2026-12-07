@@ -200,6 +200,18 @@ impl Ctx {
         self.ui_tx = tx;
         self
     }
+
+    /// Identitas permukaan sesi aktif untuk penyaringan kondisi & telemetri skill (`v0.5.74`):
+    /// `"telegram"`, `"web"`, atau `"cli"` (CLI/TUI/Plain).
+    pub fn surface_name(&self) -> &'static str {
+        if self.telegram_chat_id.is_some() || self.tg_file_sender.is_some() {
+            "telegram"
+        } else if self.web_file_tx.is_some() {
+            "web"
+        } else {
+            "cli"
+        }
+    }
     pub fn with_extra_workspaces(mut self, dirs: Vec<PathBuf>) -> Self {
         let mut clean = Vec::new();
         for d in dirs {

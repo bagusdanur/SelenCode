@@ -588,7 +588,34 @@ CREATE TABLE IF NOT EXISTS web_auth_sessions (
                     last_seen_at TEXT NOT NULL,
                     revoked INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_web_auth_sessions_gen ON web_auth_sessions(token_gen, revoked);
+CREATE TABLE IF NOT EXISTS skill_usage_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    skill_name TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    surface TEXT NOT NULL DEFAULT 'cli',
+                    ref_path TEXT,
+                    deduped INTEGER NOT NULL DEFAULT 0,
+                    ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_session ON skill_usage_events(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_name ON skill_usage_events(skill_name, ts);
 ";
+
+/// Satu rekaman telemetri pemuatan skill terstruktur per sesi (`v0.5.74`, setara ringan
+/// `tools/skill_usage.py` Hermes untuk bahan curator & pengukuran penerimaan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillUsageEvent {
+    pub id: i64,
+    pub session_id: String,
+    pub skill_name: String,
+    /// Sumber pemuatan: `"skill_view"`, `"slash_command"`, `"auto_load"`, atau `"gate"`.
+    pub source: String,
+    /// Permukaan sesi: `"cli"`, `"telegram"`, atau `"web"`.
+    pub surface: String,
+    pub ref_path: Option<String>,
+    pub deduped: bool,
+    pub ts: String,
+}
 
 fn now() -> String {
     // Presisi nanodetik tetap (UTC Z) agar pengurutan ORDER BY created_at DESC 100% deterministik.
@@ -1628,6 +1655,81 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let changed = conn.execute("UPDATE web_auth_sessions SET revoked = 1 WHERE revoked = 0", [])?;
         Ok(changed)
+    }
+
+    /// Catat satu peristiwa pemuatan skill per sesi secara ringan & terstruktur (`v0.5.74`).
+    pub fn record_skill_load(
+        &self,
+        session_id: &str,
+        skill_name: &str,
+        source: &str,
+        surface: &str,
+        ref_path: Option<&str>,
+        deduped: bool,
+    ) -> Result<()> {
+        let sk = skill_name.trim();
+        if sk.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO skill_usage_events (session_id, skill_name, source, surface, ref_path, deduped, ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                session_id,
+                sk,
+                source,
+                surface,
+                ref_path.filter(|p| !p.trim().is_empty()),
+                if deduped { 1i64 } else { 0i64 },
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Daftar peristiwa pemuatan skill pada satu sesi secara kronologis (`v0.5.74`).
+    pub fn list_session_skill_loads(&self, session_id: &str) -> Result<Vec<SkillUsageEvent>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, skill_name, source, surface, ref_path, deduped, ts \
+             FROM skill_usage_events WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([session_id], |r| {
+                Ok(SkillUsageEvent {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    skill_name: r.get(2)?,
+                    source: r.get(3)?,
+                    surface: r.get(4)?,
+                    ref_path: r.get(5)?,
+                    deduped: r.get::<_, i64>(6)? != 0,
+                    ts: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Agregat frekuensi & waktu muat terakhir tiap skill lintas sesi (bahan curator masa depan, `v0.5.74`).
+    pub fn skill_usage_counts(&self) -> Result<Vec<(String, usize, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT skill_name, COUNT(*) AS cnt, MAX(ts) AS last_ts \
+             FROM skill_usage_events WHERE deduped = 0 \
+             GROUP BY skill_name ORDER BY cnt DESC, skill_name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn record_usage(

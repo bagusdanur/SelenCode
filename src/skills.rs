@@ -21,12 +21,47 @@ use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-/// Panjang maksimum deskripsi skill di indeks prompt / `skills_list` (disiplin token Tahap 2).
+/// Panjang maksimum deskripsi skill di indeks ringkas `format_skills_index` / `skills_list`.
 pub const SKILL_INDEX_DESC_MAX_CHARS: usize = 60;
+/// Panjang maksimum deskripsi skill pada indeks prompt sistem ala Hermes (pemotongan di batas kata, `v0.5.74`).
+pub const SKILL_PROMPT_DESC_MAX_CHARS: usize = 96;
+/// Anggaran token bawaan khusus indeks skill di prefiks sistem beku (`v0.5.74`).
+pub const SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS: usize = 900;
+/// Perintah pindai berdiri di system prompt beku (adaptasi Hermes `agent/prompt_builder.py` L1348-1357, `v0.5.74`).
+pub const SKILLS_SCAN_DIRECTIVE: &str = "\
+## Skills\n\
+Sebelum mulai mengerjakan tugas, pindai daftar `<available_skills>` di bawah. \
+Jika ada skill yang cocok ATAU bahkan relevan sebagian dengan tugasmu (desain UI, debug, tes, review, alur kerja khusus, dsb.), \
+WAJIB muat lewat `skill_view(name)` dan ikuti panduannya — lebih baik memuat konteks skill daripada melewatkan standar kualitas, langkah penting, atau jebakan yang sudah teruji. \
+Setelah memuat skill, nyatakan singkat skill apa yang dimuat dan alasannya.";
 /// Penanda asal frontmatter untuk skill yang dibuat/dikelola Selena improvement (v0.5.24).
 pub const IMPROVEMENT_SKILL_ORIGIN: &str = "selena-improvement";
 /// Nama subfolder fisik di dalam direktori skill pengguna untuk skill baru karya Selena improvement.
 pub const IMPROVEMENT_SKILLS_SUBDIR: &str = "improvement";
+
+/// Syarat aktivasi kondisional dari frontmatter `SKILL.md` (`v0.5.74`, adaptasi `agent/skill_utils.py`
+/// & `agent/prompt_builder.py::_skill_should_show` Hermes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillConditions {
+    /// OS kompatibel: `linux`, `macos`/`darwin`, `windows`/`win32`, `android`/`termux` (kosong = semua OS).
+    pub platforms: Vec<String>,
+    /// Permukaan sesi: `cli`, `telegram`, `web` (kosong = semua permukaan).
+    pub session_platforms: Vec<String>,
+    /// Tag lingkungan opsional (`termux`, `git`, `cli`, `telegram`, `web`; tag tak dikenal fail-open ala Hermes).
+    pub environments: Vec<String>,
+    /// Tool wajib tersedia di sesi (`requires_tools`).
+    pub requires_tools: Vec<String>,
+    /// Toolset wajib tersedia di sesi (`requires_toolsets`).
+    pub requires_toolsets: Vec<String>,
+    /// Variabel lingkungan wajib terisi non-kosong (`requires_env`).
+    pub requires_env: Vec<String>,
+    /// Biner CLI wajib tersedia di `PATH` (`requires_bins`).
+    pub requires_bins: Vec<String>,
+    /// Sembunyikan skill bila salah satu tool utama ini tersedia (`fallback_for_tools`).
+    pub fallback_for_tools: Vec<String>,
+    /// Sembunyikan skill bila salah satu toolset utama ini tersedia (`fallback_for_toolsets`).
+    pub fallback_for_toolsets: Vec<String>,
+}
 
 /// Metadata frontmatter YAML hasil parsing `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +76,8 @@ pub struct SkillFrontmatter {
     pub source_session: Option<String>,
     /// Tanggal pembelajaran (YYYY-MM-DD, opsional).
     pub learned_at: Option<String>,
+    /// Syarat aktivasi kondisional dari frontmatter (kosong = berlaku di semua OS/permukaan/lingkungan).
+    pub conditions: SkillConditions,
 }
 
 /// Detail salinan skill di store prioritas lebih rendah yang tertimpa oleh skill bernama sama
@@ -79,6 +116,8 @@ pub struct SkillInfo {
     /// Daftar salinan di store prioritas lebih rendah yang tertimpa oleh skill aktif ini
     /// (keterlihatan bayangan v0.5.27 — tidak ada bayangan senyap lagi).
     pub shadows: Vec<ShadowedSkillInfo>,
+    /// Syarat aktivasi kondisional dari frontmatter (`v0.5.74`).
+    pub conditions: SkillConditions,
 }
 
 impl SkillInfo {
@@ -185,22 +224,43 @@ pub fn parse_skill_frontmatter(raw: &str) -> Result<SkillFrontmatter> {
     let mut origin: Option<String> = None;
     let mut source_session: Option<String> = None;
     let mut learned_at: Option<String> = None;
-    let mut in_tags_list = false;
+    let mut conditions = SkillConditions::default();
+    let mut active_list: Option<&'static str> = None;
+
+    let push_list_item = |target: &str,
+                          item: String,
+                          tags: &mut Vec<String>,
+                          cond: &mut SkillConditions| {
+        if item.is_empty() {
+            return;
+        }
+        match target {
+            "tags" => tags.push(item),
+            "platforms" => cond.platforms.push(item),
+            "session_platforms" => cond.session_platforms.push(item),
+            "environments" => cond.environments.push(item),
+            "requires_tools" => cond.requires_tools.push(item),
+            "requires_toolsets" => cond.requires_toolsets.push(item),
+            "requires_env" => cond.requires_env.push(item),
+            "requires_bins" => cond.requires_bins.push(item),
+            "fallback_for_tools" => cond.fallback_for_tools.push(item),
+            "fallback_for_toolsets" => cond.fallback_for_toolsets.push(item),
+            _ => {}
+        }
+    };
 
     for raw_line in fm_lines {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_tags_list {
+        if let Some(list_key) = active_list {
             if let Some(item) = trimmed.strip_prefix("- ") {
                 let cleaned = unquote_yaml(item.trim());
-                if !cleaned.is_empty() {
-                    tags.push(cleaned);
-                }
+                push_list_item(list_key, cleaned, &mut tags, &mut conditions);
                 continue;
             } else {
-                in_tags_list = false;
+                active_list = None;
             }
         }
         let Some((k, v)) = trimmed.split_once(':') else {
@@ -208,6 +268,33 @@ pub fn parse_skill_frontmatter(raw: &str) -> Result<SkillFrontmatter> {
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
+        let list_target: Option<&'static str> = match key.as_str() {
+            "tags" => Some("tags"),
+            "platforms" | "os" => Some("platforms"),
+            "session_platforms" | "surfaces" | "surface" => Some("session_platforms"),
+            "environments" | "env_tags" => Some("environments"),
+            "requires_tools" | "tools" => Some("requires_tools"),
+            "requires_toolsets" | "toolsets" => Some("requires_toolsets"),
+            "requires_env" | "env" => Some("requires_env"),
+            "requires_bins" | "bins" => Some("requires_bins"),
+            "fallback_for_tools" => Some("fallback_for_tools"),
+            "fallback_for_toolsets" => Some("fallback_for_toolsets"),
+            _ => None,
+        };
+        if let Some(target_key) = list_target {
+            if val.is_empty() {
+                active_list = Some(target_key);
+            } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                for part in inner.split(',') {
+                    let t = unquote_yaml(part.trim());
+                    push_list_item(target_key, t, &mut tags, &mut conditions);
+                }
+            } else {
+                let t = unquote_yaml(val);
+                push_list_item(target_key, t, &mut tags, &mut conditions);
+            }
+            continue;
+        }
         match key.as_str() {
             "name" => {
                 let n = unquote_yaml(val);
@@ -234,24 +321,6 @@ pub fn parse_skill_frontmatter(raw: &str) -> Result<SkillFrontmatter> {
                     version = Some(ver);
                 }
             }
-            "tags" => {
-                if val.is_empty() {
-                    in_tags_list = true;
-                } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                {
-                    for part in inner.split(',') {
-                        let t = unquote_yaml(part.trim());
-                        if !t.is_empty() {
-                            tags.push(t);
-                        }
-                    }
-                } else {
-                    let t = unquote_yaml(val);
-                    if !t.is_empty() {
-                        tags.push(t);
-                    }
-                }
-            }
             "origin" => {
                 let o = unquote_yaml(val);
                 if !o.is_empty() {
@@ -270,8 +339,14 @@ pub fn parse_skill_frontmatter(raw: &str) -> Result<SkillFrontmatter> {
                     learned_at = Some(d);
                 }
             }
+            "metadata" | "hermes" | "selen" | "requires" => {
+                // Blok bersarang YAML (`metadata:\n  hermes:\n    requires_tools: [...]`).
+            }
             _ => {
-                // Abaikan field tambahan opsional agar forward-compatible.
+                // Abaikan field tambahan opsional (termasuk daftar tak dikenal) agar forward-compatible.
+                if val.is_empty() {
+                    active_list = Some("ignore");
+                }
             }
         }
     }
@@ -288,6 +363,7 @@ pub fn parse_skill_frontmatter(raw: &str) -> Result<SkillFrontmatter> {
         origin,
         source_session,
         learned_at,
+        conditions,
     })
 }
 
@@ -432,6 +508,7 @@ fn scan_dir_recursive_filtered(
                                 source_session: fm.source_session,
                                 learned_at: fm.learned_at,
                                 shadows: Vec::new(),
+                                conditions: fm.conditions,
                             });
                         }
                         Err(e) => {
@@ -491,7 +568,7 @@ fn scan_dir_recursive_filtered(
             let Ok(raw) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let (name, summary, version, tags, origin, source_session, learned_at) =
+            let (name, summary, version, tags, origin, source_session, learned_at, conditions) =
                 if raw.trim_start().starts_with("---") {
                     match parse_skill_frontmatter(&raw) {
                         Ok(fm) => (
@@ -502,6 +579,7 @@ fn scan_dir_recursive_filtered(
                             fm.origin,
                             fm.source_session,
                             fm.learned_at,
+                            fm.conditions,
                         ),
                         Err(e) => {
                             warnings.push(format!(
@@ -526,6 +604,7 @@ fn scan_dir_recursive_filtered(
                         None,
                         None,
                         None,
+                        SkillConditions::default(),
                     )
                 };
             if !seen_in_scope.insert(name.clone()) {
@@ -548,6 +627,7 @@ fn scan_dir_recursive_filtered(
                 source_session,
                 learned_at,
                 shadows: Vec::new(),
+                conditions,
             });
         }
     }
@@ -789,6 +869,306 @@ pub fn format_skills_index(skills: &[SkillInfo]) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Potong deskripsi di batas kata (adaptasi `clip_skill_description` Hermes `agent/skill_utils.py`, `v0.5.74`)
+/// agar indeks tidak memotong kata di tengah.
+pub fn clip_skill_description_words(desc: &str, max_chars: usize) -> String {
+    let one_line: String = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = one_line.chars().collect();
+    if chars.len() <= max_chars {
+        return one_line;
+    }
+    if max_chars <= 1 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let limit = max_chars - 1; // ruang untuk '…'
+    // Cari spasi terakhir di dalam [0..=limit] agar tidak memotong di tengah kata.
+    let mut cut = limit;
+    if limit < chars.len() && !chars[limit].is_whitespace() {
+        if let Some(ws_pos) = chars[..limit].iter().rposition(|c| c.is_whitespace()) {
+            if ws_pos > 0 {
+                cut = ws_pos;
+            }
+        }
+    }
+    let trimmed: String = chars[..cut]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
+        .to_string();
+    format!("{trimmed}…")
+}
+
+/// Konteks penyaringan kondisi skill untuk permukaan & lingkungan sesi aktif (`v0.5.74`).
+#[derive(Debug, Clone)]
+pub struct SkillFilterContext<'a> {
+    /// OS saat ini (`"linux"`, `"macos"`, `"windows"`, `"android"`).
+    pub os_platform: &'a str,
+    /// Permukaan sesi aktif (`"cli"`, `"telegram"`, `"web"`).
+    pub surface: &'a str,
+    /// Direktori kerja aktif (untuk tag lingkungan seperti `git`).
+    pub cwd: Option<&'a Path>,
+    /// Daftar seluruh tool yang tersedia di registry (bukan hanya yang sedang aktif).
+    pub available_tools: Option<&'a HashSet<String>>,
+    /// Daftar seluruh toolset yang tersedia di sesi.
+    pub available_toolsets: Option<&'a HashSet<String>>,
+    /// Daftar skill nonaktif dari `[skills] disabled` + `platform_disabled[surface]`.
+    pub disabled: &'a HashSet<String>,
+}
+
+/// Identitas OS host saat ini (selaras `PLATFORM_MAP` Hermes).
+pub fn current_os_platform() -> &'static str {
+    if std::env::var("PREFIX")
+        .map(|p| p.contains("com.termux"))
+        .unwrap_or(false)
+    {
+        return "android";
+    }
+    match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        "android" => "android",
+        _ => "linux",
+    }
+}
+
+fn normalize_platform_alias(raw: &str) -> &str {
+    match raw.trim() {
+        "darwin" | "osx" | "macos" => "macos",
+        "win32" | "win" | "windows" => "windows",
+        "termux" | "android" => "android",
+        "linux" => "linux",
+        other => other,
+    }
+}
+
+fn bin_exists_on_path(bin: &str) -> bool {
+    let b = bin.trim();
+    if b.is_empty() {
+        return true;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(b);
+        if cand.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{b}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluasi apakah satu skill layak tampil di indeks untuk konteks host/permukaan/tool saat ini (`v0.5.74`).
+pub fn skill_matches_filter(skill: &SkillInfo, fctx: &SkillFilterContext<'_>) -> bool {
+    let name_low = skill.name.trim().to_ascii_lowercase();
+    let qual_low = format!("{}/{}", skill.category.trim().to_ascii_lowercase(), name_low);
+    if fctx.disabled.contains(&name_low) || fctx.disabled.contains(&qual_low) {
+        return false;
+    }
+    let cond = &skill.conditions;
+    // 1. Platform OS (`platforms`: kosong = semua OS; `android`/`termux` juga cocok `linux` bila diminta).
+    if !cond.platforms.is_empty() {
+        let cur = normalize_platform_alias(&fctx.os_platform.to_ascii_lowercase()).to_string();
+        let ok = cond.platforms.iter().any(|p| {
+            let want = normalize_platform_alias(&p.to_ascii_lowercase());
+            want == cur || (cur == "android" && want == "linux")
+        });
+        if !ok {
+            return false;
+        }
+    }
+    // 2. Permukaan sesi (`session_platforms` / `surfaces`: `cli`, `telegram`, `web`).
+    if !cond.session_platforms.is_empty() && !fctx.surface.trim().is_empty() {
+        let cur_surf = fctx.surface.trim().to_ascii_lowercase();
+        let ok = cond.session_platforms.iter().any(|sp| {
+            let want = sp.trim().to_ascii_lowercase();
+            want == cur_surf || (cur_surf == "cli" && matches!(want.as_str(), "tui" | "plain"))
+        });
+        if !ok {
+            return false;
+        }
+    }
+    // 3. Tag lingkungan (`environments`: ANY cocok; tag tak dikenal fail-open ala Hermes).
+    if !cond.environments.is_empty() {
+        let any_env = cond.environments.iter().any(|tag| {
+            let t = tag.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "termux" | "android" => fctx.os_platform.eq_ignore_ascii_case("android"),
+                "cli" | "tui" | "plain" => fctx.surface.eq_ignore_ascii_case("cli"),
+                "telegram" => fctx.surface.eq_ignore_ascii_case("telegram"),
+                "web" => fctx.surface.eq_ignore_ascii_case("web"),
+                "git" => fctx.cwd.map(|d| d.join(".git").exists()).unwrap_or(false),
+                _ => true, // fail-open untuk tag lingkungan yang belum dikenal (parity Hermes)
+            }
+        });
+        if !any_env {
+            return false;
+        }
+    }
+    // 4. Variabel lingkungan wajib (`requires_env`).
+    if cond.requires_env.iter().any(|k| {
+        std::env::var(k.trim())
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    }) {
+        return false;
+    }
+    // 5. Biner CLI wajib di PATH (`requires_bins`).
+    if cond.requires_bins.iter().any(|b| !bin_exists_on_path(b)) {
+        return false;
+    }
+    // 6. Syarat & fallback tool / toolset (parity `_skill_should_show` Hermes).
+    if let Some(at) = fctx.available_tools {
+        if cond
+            .requires_tools
+            .iter()
+            .any(|t| !at.contains(t.trim()))
+        {
+            return false;
+        }
+        if cond
+            .fallback_for_tools
+            .iter()
+            .any(|t| at.contains(t.trim()))
+        {
+            return false;
+        }
+    }
+    if let Some(ats) = fctx.available_toolsets {
+        if cond
+            .requires_toolsets
+            .iter()
+            .any(|ts| !ats.contains(ts.trim()))
+        {
+            return false;
+        }
+        if cond
+            .fallback_for_toolsets
+            .iter()
+            .any(|ts| ats.contains(ts.trim()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Saring daftar skill sesuai `SkillFilterContext` (urutan deterministik terjaga).
+pub fn filter_skills_for_index(
+    skills: &[SkillInfo],
+    fctx: &SkillFilterContext<'_>,
+) -> Vec<SkillInfo> {
+    let mut out: Vec<SkillInfo> = skills
+        .iter()
+        .filter(|s| skill_matches_filter(s, fctx))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn render_skills_prompt_body(
+    skills: &[SkillInfo],
+    desc_max_chars: usize,
+    names_only_non_project: bool,
+) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut by_cat: BTreeMap<&str, Vec<&SkillInfo>> = BTreeMap::new();
+    for s in skills {
+        by_cat.entry(s.category.as_str()).or_default().push(s);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (cat, mut items) in by_cat {
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        let all_non_project = items.iter().all(|s| s.scope != "project");
+        if names_only_non_project && all_non_project {
+            let names: Vec<&str> = items.iter().map(|s| s.name.as_str()).collect();
+            lines.push(format!("  {cat} [nama saja]: {}", names.join(", ")));
+            continue;
+        }
+        if items.len() == 1 {
+            let s = items[0];
+            let desc = clip_skill_description_words(&s.summary, desc_max_chars);
+            let tag = if s.shadows_user_store() {
+                " [project]"
+            } else if s.scope == "project" {
+                " [project]"
+            } else {
+                ""
+            };
+            lines.push(format!("  - {}{tag}: {desc}", s.name));
+        } else {
+            lines.push(format!("  {cat}:"));
+            for s in items {
+                let desc = clip_skill_description_words(&s.summary, desc_max_chars);
+                let tag = if s.scope == "project" { " [project]" } else { "" };
+                lines.push(format!("    - {}{tag}: {desc}", s.name));
+            }
+        }
+    }
+    format!(
+        "{SKILLS_SCAN_DIRECTIVE}\n<available_skills>\n{}\n</available_skills>",
+        lines.join("\n")
+    )
+}
+
+/// Bangun blok `## Skills` beku untuk system prompt (adaptasi Hermes `build_skills_system_prompt`, `v0.5.74`):
+/// 1. Saring kondisi + daftar nonaktif TERLEBIH DAHULU.
+/// 2. Urutan 100% deterministik (per kategori & nama) agar prefiks prompt KV cache byte-identik.
+/// 3. Bila melebihi `max_tokens`, terapkan pemotongan deskripsi lebih rapat -> demote non-proyek ke `[nama saja]`
+///    SEBELUM memangkas jumlah skill (bawaan -> user -> proyek terakhir).
+pub fn format_skills_prompt_section(
+    skills: &[SkillInfo],
+    fctx: &SkillFilterContext<'_>,
+    max_tokens: usize,
+) -> String {
+    let filtered = filter_skills_for_index(skills, fctx);
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let est = |s: &str| s.chars().count().div_ceil(4);
+    let full = render_skills_prompt_body(&filtered, SKILL_PROMPT_DESC_MAX_CHARS, false);
+    if max_tokens == 0 || est(&full) <= max_tokens {
+        return full;
+    }
+    // Tahap 1 pagu: perketat pemotongan deskripsi (batas kata, 48 char) tanpa menghilangkan skill.
+    let tighter = render_skills_prompt_body(&filtered, 48, false);
+    if est(&tighter) <= max_tokens {
+        return tighter;
+    }
+    // Tahap 2 pagu (ala Hermes `compact_categories`): demote kategori non-proyek ke `[nama saja]`
+    // agar seluruh nama skill tetap terlihat oleh model.
+    let demoted = render_skills_prompt_body(&filtered, 48, true);
+    if est(&demoted) <= max_tokens {
+        return demoted;
+    }
+    // Tahap 3 pagu (katalog raksasa): pangkas bawaan -> user -> proyek terakhir.
+    let mut kept = filtered;
+    let trim_pass = |list: &mut Vec<SkillInfo>, pred: &dyn Fn(&SkillInfo) -> bool| {
+        while est(&render_skills_prompt_body(list, 48, true)) > max_tokens {
+            if let Some(pos) = list.iter().rposition(pred) {
+                list.remove(pos);
+            } else {
+                break;
+            }
+        }
+    };
+    trim_pass(&mut kept, &|s| s.scope != "project" && is_builtin_skill_name(&s.name));
+    trim_pass(&mut kept, &|s| s.scope != "project" && !is_builtin_skill_name(&s.name));
+    trim_pass(&mut kept, &|s| s.scope == "project");
+    render_skills_prompt_body(&kept, 48, true)
 }
 
 /// Format indeks skill dengan pengaman pagu token (Bagian 5 #6 v0.5.6):

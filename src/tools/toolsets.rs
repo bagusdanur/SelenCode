@@ -532,7 +532,7 @@ pub fn select_resume_initial_toolsets(
     {
         set.remove("verify");
     }
-    // Muat `skills_view` di resume bila prompt menyangkut debugging/TDD/review/desain/inspeksi/skill.
+    // Muat `skills_view` di resume bila prompt menyangkut kerja substantif/debugging/TDD/review/desain/UI/skill.
     if [
         "bug",
         "error",
@@ -544,6 +544,14 @@ pub fn select_resume_initial_toolsets(
         "review",
         "tinjau",
         "desain",
+        "design",
+        "frontend",
+        "tampilan",
+        "halaman",
+        "prd",
+        "fitur",
+        "buat ",
+        "bangun",
         "rencana",
         "inspeksi",
         "skill",

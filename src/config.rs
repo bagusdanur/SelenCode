@@ -394,17 +394,51 @@ impl AskCfg {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillsCfg {
     /// Override batas token indeks dinamis awal sesi khusus saat banyak skill terpasang
-    /// (default `None` = berbagi anggaran `tool_budget.dynamic_inject_max_tokens` yaitu 1.500 token).
+    /// (default `None` = menggunakan anggaran indeks skill bawaan 900 token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_max_tokens: Option<usize>,
     /// Daftar eksplisit nama skill yang dimuat otomatis di awal sesi (default kosong: TIDAK ada auto-load!).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_load: Vec<String>,
+    /// Daftar nama skill yang dinonaktifkan di semua permukaan (`v0.5.74`, setara `skills.disabled` Hermes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+    /// Daftar nama skill yang dinonaktifkan khusus per permukaan (`cli`, `telegram`, `web` —
+    /// `v0.5.74`, setara `skills.platform_disabled` Hermes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub platform_disabled: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl SkillsCfg {
     pub fn is_default(&self) -> bool {
-        self.index_max_tokens.is_none() && self.auto_load.is_empty()
+        self.index_max_tokens.is_none()
+            && self.auto_load.is_empty()
+            && self.disabled.is_empty()
+            && self.platform_disabled.is_empty()
+    }
+
+    /// Gabungkan daftar skill nonaktif global + khusus permukaan `surface` (huruf kecil, tertrim).
+    pub fn disabled_set_for_surface(&self, surface: &str) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self
+            .disabled
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let surf = surface.trim().to_ascii_lowercase();
+        if !surf.is_empty() {
+            for (k, vals) in &self.platform_disabled {
+                if k.trim().eq_ignore_ascii_case(&surf) {
+                    for v in vals {
+                        let clean = v.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            out.insert(clean);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1415,7 +1449,10 @@ pub fn validate_toml_keys(val: &toml::Value) -> Vec<ConfigWarning> {
                 "proactive_prune_min_reclaim_tokens",
             ],
         ),
-        ("skills", &["index_max_tokens", "auto_load"]),
+        (
+            "skills",
+            &["index_max_tokens", "auto_load", "disabled", "platform_disabled"],
+        ),
         ("fallback", &["models", "max_attempts"]),
         ("ask", &["timeout_secs"]),
         ("memory", &["max_memory_chars", "max_profile_chars"]),

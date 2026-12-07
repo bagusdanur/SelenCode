@@ -1757,11 +1757,32 @@ async fn run_turn_inner(
     // agar lantai token resume turun drastis sementara seluruh tool tetap dapat diaktifkan di giliran yang sama.
     let has_mcp = registry.names().iter().any(|n| n.starts_with("mcp__"));
     let installed_skills = crate::skills::list_skills(&ctx.cwd);
+    let surface_name = ctx.surface_name();
+    let os_platform = crate::skills::current_os_platform();
+    let available_tool_names: std::collections::HashSet<String> =
+        registry.names().into_iter().collect();
+    let available_toolset_names: std::collections::HashSet<String> =
+        crate::tools::toolsets::EXTENDED_TOOLSETS
+            .iter()
+            .map(|(name, _, _)| (*name).to_string())
+            .collect();
+    let disabled_skills = ctx.skills.disabled_set_for_surface(surface_name);
+    let skill_filter_ctx = crate::skills::SkillFilterContext {
+        os_platform,
+        surface: surface_name,
+        cwd: Some(&ctx.cwd),
+        available_tools: Some(&available_tool_names),
+        available_toolsets: Some(&available_toolset_names),
+        disabled: &disabled_skills,
+    };
+    let eligible_skills =
+        crate::skills::filter_skills_for_index(&installed_skills, &skill_filter_ctx);
     let lean_resume = ctx.is_resumed_session && !messages.is_empty();
-    // Perbaikan 2 (v0.5.11) + Perbaikan 1 (v0.5.13): klasifikasi jenis tugas di level harness
-    // untuk gerbang skill; instruksi eksplisit pengguna pada giliran berjalan selalu menang.
+    // Perbaikan 2 (v0.5.11) + Perbaikan 1 (v0.5.13) + v0.5.74: jaring pengaman sempit gerbang skill
+    // hanya untuk 2 disiplin inti (`systematic-debugging` & `test-driven-development`) dari daftar
+    // `eligible_skills` (menghormati daftar nonaktif & kondisi); instruksi opt-out pengguna selalu menang.
     let raw_required_skill = if mode == TurnMode::Execute && ctx.guard.enabled && !status_only_turn {
-        classify_required_skill_for_turn_raw(user_prompt, &installed_skills)
+        classify_required_skill_for_turn_raw(user_prompt, &eligible_skills)
     } else {
         None
     };
@@ -1784,7 +1805,7 @@ async fn run_turn_inner(
             mode,
         );
         if required_skill.is_some()
-            || crate::tools::toolsets::prompt_mentions_installed_skill(user_prompt, &installed_skills)
+            || crate::tools::toolsets::prompt_mentions_installed_skill(user_prompt, &eligible_skills)
         {
             s.insert("skills_view".to_string());
         }
@@ -1800,7 +1821,7 @@ async fn run_turn_inner(
     } else {
         let mut s =
             crate::tools::toolsets::select_initial_toolsets(user_prompt, &ctx.cwd, has_mcp, mode);
-        if !installed_skills.is_empty() && !skill_gate_opted_out {
+        if !eligible_skills.is_empty() && !skill_gate_opted_out {
             s.insert("skills_view".to_string());
         }
         if large_multistage_turn
@@ -1850,10 +1871,11 @@ async fn run_turn_inner(
             dynamic_snapshot.push_str(&hint);
             dynamic_snapshot.push('\n');
         }
-        let dyn_cap = ctx
+        let dyn_cap = ctx.tool_budget.dynamic_inject_max_tokens;
+        let skill_idx_budget = ctx
             .skills
             .index_max_tokens
-            .unwrap_or(ctx.tool_budget.dynamic_inject_max_tokens);
+            .unwrap_or(crate::skills::SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS);
         // Perbaikan 1 Lapis A2 (v0.5.8): peta folder kerja + simbol kunci (pagu ~300 token)
         // disiapkan oleh harness pada awal sesi baru bila `[context] folder_map = true`.
         if include_folder_map && ctx.context_cfg.folder_map {
@@ -1862,21 +1884,6 @@ async fn run_turn_inner(
                 dynamic_snapshot.push_str(&fmap);
                 dynamic_snapshot.push('\n');
             }
-        }
-        let include_full_skills_idx = !is_resume_call
-            || cur_active.contains("skills_view")
-            || cur_active.contains("skills_mem");
-        if include_full_skills_idx {
-            let skills_idx = crate::skills::format_skills_index_budgeted(&installed_skills, dyn_cap);
-            if !skills_idx.is_empty() {
-                dynamic_snapshot.push_str(&skills_idx);
-                dynamic_snapshot.push('\n');
-            }
-        } else if !installed_skills.is_empty() {
-            dynamic_snapshot.push_str(&format!(
-                "Skills terpasang ({}): aktifkan `skills_view`/`skills_mem` bila butuh.\n",
-                installed_skills.len()
-            ));
         }
         // Perbaikan 5 (v0.5.7) & Perbaikan 3 (v0.5.9): SATU sumber kebenaran memori persisten —
         // hanya snapshot beku wadah `memory` + `profile` yang dimuat 1x di awal sesi (tanpa store SQLite ganda).
@@ -1891,6 +1898,22 @@ async fn run_turn_inner(
             sys.push_str("\n--- Konteks Sesi (Snapshot Awal) ---\n");
             sys.push_str(&capped);
             sys.push('\n');
+        }
+        // v0.5.74 (Pemicu Skill ala Hermes — `agent/prompt_builder.py`):
+        // Indeks skill + perintah pindai berdiri ditanam langsung di prefiks sistem beku untuk SEMUA
+        // permukaan (CLI/TUI, Telegram, Web — sesi baru maupun resume), di luar `cap_dynamic_injection`
+        // agar tidak pernah terpotong oleh `folder_map`/`memory` dan tetap 100% byte-identik demi KV cache.
+        if !eligible_skills.is_empty() {
+            let skills_sec = crate::skills::format_skills_prompt_section(
+                &eligible_skills,
+                &skill_filter_ctx,
+                skill_idx_budget,
+            );
+            if !skills_sec.is_empty() {
+                sys.push('\n');
+                sys.push_str(&skills_sec);
+                sys.push('\n');
+            }
         }
         // Masalah 1 (v0.5.33): daftar berkas terlacak yang berubah/terhapus sejak terakhir dibaca
         // ditempatkan di luar `cap_dynamic_injection` agar tidak pernah terpotong.
@@ -1930,6 +1953,16 @@ async fn run_turn_inner(
                 continue;
             }
             if let Ok((info, content)) = crate::skills::load_skill(&ctx.cwd, trimmed) {
+                if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                    let _ = store.record_skill_load(
+                        sid,
+                        &info.name,
+                        "auto_load",
+                        surface_name,
+                        None,
+                        false,
+                    );
+                }
                 auto_loaded_skill_msgs.push(Message::text(
                     Role::User,
                     format!("[Skill auto_load: {}]\n{content}", info.name),
@@ -3486,6 +3519,16 @@ async fn run_turn_inner(
                         if !sv_out.contains("(Salinan kerja ringkas dari ") {
                             loaded_skills_full_in_turn.insert(req_low);
                         }
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let _ = store.record_skill_load(
+                                sid,
+                                req_sk,
+                                "gate",
+                                surface_name,
+                                None,
+                                false,
+                            );
+                        }
                         sv_out.push_str(
                             "\n\n[Gerbang Skill Harness] Aksi ubah berkas ditahan sebelum skill ini dimuat. \
                              Ikuti prosedur investigasi/tes di atas terlebih dahulu, lalu lanjutkan perubahan berkas.",
@@ -4449,19 +4492,33 @@ async fn run_turn_inner(
             // update_plan (Fase 6): checklist ditampilkan ke user setiap
             // berhasil diperbarui — polos dicetak, TUI jadi blok khusus.
             tool_calls_executed += 1;
-            if call.name == "skill_view" && !is_error && !content.contains("sudah dimuat") {
-                let no_ref = call
+            if call.name == "skill_view" && !is_error {
+                let is_dedup_hit = content.contains("sudah dimuat");
+                let ref_path = call
                     .args
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true);
-                if no_ref {
-                    if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
-                        let sk_low = sk.trim().to_ascii_lowercase();
-                        loaded_skills_in_turn.insert(sk_low.clone());
-                        if !content.contains("(Salinan kerja ringkas dari ") {
-                            loaded_skills_full_in_turn.insert(sk_low);
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(sk) = call.args.get("name").and_then(|v| v.as_str()) {
+                    let sk_clean = sk.trim();
+                    if !sk_clean.is_empty() {
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let _ = store.record_skill_load(
+                                sid,
+                                sk_clean,
+                                "skill_view",
+                                surface_name,
+                                ref_path,
+                                is_dedup_hit,
+                            );
+                        }
+                        if !is_dedup_hit && ref_path.is_none() {
+                            let sk_low = sk_clean.to_ascii_lowercase();
+                            loaded_skills_in_turn.insert(sk_low.clone());
+                            if !content.contains("(Salinan kerja ringkas dari ") {
+                                loaded_skills_full_in_turn.insert(sk_low);
+                            }
                         }
                     }
                 }
@@ -4914,6 +4971,16 @@ async fn run_turn_inner(
                             loaded_skills_in_turn.insert(req_low.clone());
                             if !sv_out.contains("(Salinan kerja ringkas dari ") {
                                 loaded_skills_full_in_turn.insert(req_low);
+                            }
+                            if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                                let _ = store.record_skill_load(
+                                    sid,
+                                    req_sk,
+                                    "gate",
+                                    surface_name,
+                                    None,
+                                    false,
+                                );
                             }
                             sv_out.push_str(
                                 "\n\n[Gerbang Skill Harness] Skill dimuat otomatis sebelum langkah edit. \

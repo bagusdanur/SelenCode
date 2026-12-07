@@ -2167,6 +2167,14 @@ impl Session {
         // Sisipkan sebagai pesan User (BUKAN System) agar prefix System Prompt statis tetap beku!
         let msg = Message::text(Role::User, msg_body);
         let _ = self.store.save_message(&self.session_id, &msg);
+        let _ = self.store.record_skill_load(
+            &self.session_id,
+            &info.name,
+            "slash_command",
+            self.ctx.surface_name(),
+            None,
+            false,
+        );
         self.messages.push(msg);
         let refs_note = if refs.is_empty() {
             String::new()

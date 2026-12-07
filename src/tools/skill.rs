@@ -68,7 +68,21 @@ impl Tool for SkillsList {
         if res.skills.is_empty() {
             return Ok("(belum ada skill terpasang di .selencode/skills atau folder pengguna)".into());
         }
-        Ok(format_skills_index(&res.skills))
+        let surface = ctx.surface_name();
+        let disabled = ctx.skills.disabled_set_for_surface(surface);
+        let fctx = crate::skills::SkillFilterContext {
+            os_platform: crate::skills::current_os_platform(),
+            surface,
+            cwd: Some(&ctx.cwd),
+            available_tools: None,
+            available_toolsets: None,
+            disabled: &disabled,
+        };
+        let filtered = crate::skills::filter_skills_for_index(&res.skills, &fctx);
+        if filtered.is_empty() {
+            return Ok("(tidak ada skill aktif yang cocok dengan platform/permukaan saat ini)".into());
+        }
+        Ok(format_skills_index(&filtered))
     }
 }
 
