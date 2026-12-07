@@ -415,8 +415,14 @@ impl ToolDedupCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopWarning {
     None,
-    /// Tool yang sama dipanggil berulang kali dengan argumen identik.
-    RepeatedCall { name: String, count: usize },
+    /// Tool yang sama dipanggil berulang kali dengan argumen identik (berjenjang ala `dsh`
+    /// `repeat-tool-reminder`: `args_preview = None` untuk pengingat halus tingkat awal,
+    /// `Some(preview)` untuk eskalasi rinci pada hitungan `>= 5`).
+    RepeatedCall {
+        name: String,
+        count: usize,
+        args_preview: Option<String>,
+    },
     /// pola terstruktur `tool_guardrails.py` (v0.5.14 Perbaikan 1 #4): panggilan `(tool, args, result)`
     /// identik berturut-turut sebanyak `>= 3` kali — langkah terbakar tanpa kemajuan.
     ConsecutiveIdenticalResult { name: String, count: usize },
@@ -424,13 +430,58 @@ pub enum LoopWarning {
     Stagnation { consecutive_errors: usize },
 }
 
+/// Format argumen JSON kanonik (kunci terurut) lalu potong aman di `max_chars` (ala `dsh` `previewArguments`, 500 char).
+pub fn preview_canonical_args(args: &Value, max_chars: usize) -> String {
+    fn sort_json(v: &Value) -> Value {
+        match v {
+            Value::Array(arr) => Value::Array(arr.iter().map(sort_json).collect()),
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = serde_json::Map::new();
+                for k in keys {
+                    if let Some(val) = map.get(k) {
+                        out.insert(k.clone(), sort_json(val));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    let canonical = serde_json::to_string(&sort_json(args)).unwrap_or_else(|_| "{}".to_string());
+    let total = canonical.chars().count();
+    if total <= max_chars || max_chars == 0 {
+        canonical
+    } else {
+        let head: String = canonical.chars().take(max_chars).collect();
+        format!("{head}… (+{} char)", total - max_chars)
+    }
+}
+
 impl LoopWarning {
     pub fn hint_message(&self) -> Option<String> {
         match self {
             Self::None => None,
-            Self::RepeatedCall { name, count } => Some(format!(
-                "[Self-Correction / Deteksi Loop] Kamu sudah memanggil tool `{name}` dengan argumen identik sebanyak {count} kali. \
-                 HENTIKAN pengulangan ini! Evaluasi ulang akar masalah, ganti pendekatan, atau jelaskan secara jujur ke user jika masalah tidak bisa diselesaikan."
+            Self::RepeatedCall {
+                name,
+                count,
+                args_preview: None,
+            } => Some(format!(
+                "[Pengingat Pengulangan — {count}×] Kamu mengulang panggilan `{name}` dengan argumen identik ({count} kali). \
+                 Analisis hasil sebelumnya terlebih dahulu: bila tugas belum selesai, ubah pendekatan atau argumen alih-alih mengulang panggilan yang sama."
+            )),
+            Self::RepeatedCall {
+                name,
+                count,
+                args_preview: Some(preview),
+            } => Some(format!(
+                "[Self-Correction / Deteksi Loop — {count}× beruntun]\n\
+                 - tool: {name}\n\
+                 - consecutive_calls: {count}\n\
+                 - arguments: {preview}\n\
+                 Pengulangan identik ini tidak membuat kemajuan. HENTIKAN pemanggilan dengan argumen persis ini; \
+                 pilih tindakan/argumen berbeda, atau selesaikan/laporkan kendala jujur bila bukti sudah cukup."
             )),
             Self::ConsecutiveIdenticalResult { name, count } => Some(format!(
                 "[PERINGATAN PENGULANGAN IDENTIK — {count}x beruntun] Panggilan `{name}` dengan argumen sama menghasilkan keluaran identik {count} kali berturut-turut. \
@@ -444,7 +495,8 @@ impl LoopWarning {
     }
 }
 
-/// Apakah tool ini merupakan poller/penunggu latar yang sah diulang (pengecualian poller terstruktur)?
+/// Apakah tool ini merupakan poller/penunggu latar yang sah diulang (pengecualian poller terstruktur
+/// + `restartCountAfter` ala `dsh` `repeat-tool-reminder`: suksesnya memutus rantai pengulangan).
 pub fn is_polling_tool(tool_name: &str, args: &Value) -> bool {
     match tool_name {
         "watch_job" => {
@@ -455,7 +507,7 @@ pub fn is_polling_tool(tool_name: &str, args: &Value) -> bool {
                 .to_ascii_lowercase();
             matches!(act.as_str(), "status" | "check" | "list" | "wait" | "poll")
         }
-        "background_status" | "process_status" => true,
+        "bg_status" | "bg_output" | "background_status" | "process_status" => true,
         _ => false,
     }
 }
@@ -604,6 +656,12 @@ impl LoopGuard {
                 self.consecutive_errors = 0;
                 self.no_progress_rounds = 0;
                 self.stagnated = false;
+                // `restartCountAfter` ala `dsh` `repeat-tool-reminder`: polling yang sukses
+                // mengamati perubahan status sehingga memutus rantai pengulangan sebelumnya.
+                self.last_call_fp = None;
+                self.last_result_fp = None;
+                self.consecutive_identical_call_streak = 0;
+                self.consecutive_identical_streak = 0;
                 if self.in_round {
                     self.round_had_success = true;
                 }
@@ -654,15 +712,29 @@ impl LoopGuard {
             self.consecutive_identical_streak = 1;
         }
 
+        let make_repeated = |count: usize| -> LoopWarning {
+            let escalated_tier = REPEAT_REMINDER_THRESHOLDS
+                .get(1)
+                .copied()
+                .unwrap_or(5);
+            let args_preview = if count >= escalated_tier {
+                Some(preview_canonical_args(args, 500))
+            } else {
+                None
+            };
+            LoopWarning::RepeatedCall {
+                name: tool_name.to_string(),
+                count,
+                args_preview,
+            }
+        };
+
         if gate_denial {
             // Penolakan gerbang harness TIDAK PERNAH dihitung sebagai stagnasi atau error model!
             // Hanya bila model berulang kali mengirim `(tool, canonical_args)` persis identik
-            // pada ambang advisory `[3, 5, 8]`, beri pengingat halus non-fatal.
+            // pada ambang advisory `[3, 5, 8]`, beri pengingat berjenjang non-fatal.
             if REPEAT_REMINDER_THRESHOLDS.contains(&self.consecutive_identical_call_streak) {
-                return LoopWarning::RepeatedCall {
-                    name: tool_name.to_string(),
-                    count: self.consecutive_identical_call_streak,
-                };
+                return make_repeated(self.consecutive_identical_call_streak);
             }
             return LoopWarning::None;
         }
@@ -700,10 +772,7 @@ impl LoopGuard {
                     };
                 }
                 if id_fail_now >= 2 {
-                    return LoopWarning::RepeatedCall {
-                        name: tool_name.to_string(),
-                        count: id_fail_now,
-                    };
+                    return make_repeated(id_fail_now);
                 }
                 return LoopWarning::None;
             }
@@ -726,10 +795,7 @@ impl LoopGuard {
             }
             // Hanya beri peringatan `RepeatedCall` bila argumen BENAR-BENAR IDENTIK gagal >= 2x!
             if id_fail_now >= 2 {
-                return LoopWarning::RepeatedCall {
-                    name: tool_name.to_string(),
-                    count: id_fail_now,
-                };
+                return make_repeated(id_fail_now);
             }
         } else {
             // Keberhasilan apa pun (termasuk di sela kegagalan) langsung membatalkan vonis stagnasi!
@@ -752,10 +818,7 @@ impl LoopGuard {
         // yang benar-benar identik (tetap mengecualikan kemajuan batch MCP yang hasilnya berbeda).
         if !distinct_mcp_progress && current_count >= MAX_IDENTICAL_CALLS {
             if !self.in_round || REPEAT_REMINDER_THRESHOLDS.contains(&current_count) {
-                return LoopWarning::RepeatedCall {
-                    name: tool_name.to_string(),
-                    count: current_count,
-                };
+                return make_repeated(current_count);
             }
         }
         LoopWarning::None

@@ -261,7 +261,10 @@ async fn m1_mid_session_non_resume_turn_detects_external_file_change() {
         ) -> Result<AssistantReply> {
             let sys: String = msgs
                 .iter()
-                .filter(|m| m.role == Role::System)
+                .filter(|m| {
+                    m.role == Role::System
+                        || m.plain_text().contains("[RUNTIME_CONTEXT")
+                })
                 .map(|m| m.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");

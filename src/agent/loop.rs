@@ -15,6 +15,7 @@ use super::context::{
     proactive_prune_pressure_threshold, prune_oversized_pending_tool_batch_with_archive,
     reanchor_current_turn_user_idx, session_archive_dir, should_use_lean_resume,
     spillover_if_needed, spillover_with_preview, strip_old_images_cache_stable,
+    RuntimeContextProjection, RuntimeContextSection, SkillCatalogProjection,
     DEFAULT_COMPACTION_THRESHOLD_PERCENT,
 };
 use crate::tool_display::{
@@ -2432,14 +2433,14 @@ async fn run_turn_inner(
         .unwrap_or_else(|| "ephemeral".to_string());
     let prune_dir = session_archive_dir("pruned", &sid_for_archive);
     let mut turn_tool_chars_used = 0usize;
-    // v0.5.76 (jaring pengaman patologi berbasis jendela model aktif, bukan pagu sempit 24k–60k):
-    // skalakan anggaran spillover agregat per giliran dari jendela konteks model aktif (min 120.000 char)
-    // agar sesi kerja normal tidak terpotong, sambil tetap menjaga perlindungan bom output patologis.
+    // v0.5.76 + v0.5.81 (adaptasi dsh `spill-policy`): jaring pengaman patologi per giliran
+    // membatasi akumulasi hasil alat non-`read_file` agar model jendela 1M tidak menumpuk
+    // ratusan ribu token mentah di dalam satu giliran (sebelumnya `context_limit * 2` = 2M char).
     let scaled_turn_budget = ctx
         .tool_budget
         .turn_budget_chars
-        .max(ctx.context_limit_tokens.saturating_mul(2))
-        .max(120_000);
+        .max(120_000)
+        .min(240_000);
     let mut last_step_deduped = 0usize;
     let mut last_announced_fallback_model: Option<String> = None;
     let mut unconfirmed_search_calls: usize = 0;
@@ -2496,22 +2497,27 @@ async fn run_turn_inner(
     let turn_requests_partial_stop = prompt_requests_partial_stop(user_prompt);
     let turn_requests_edit = mode == TurnMode::Execute && prompt_requests_file_change(user_prompt);
     // v0.5.49: bekukan blok rencana & direktif multi-tahap di awal giliran agar panggilan
-    // `update_plan` di tengah giliran TIDAK memutasi `Role::System` (pesan #0) yang selama ini
-    // menghanguskan 30–37K token prompt cache di setiap perubahan status tahap!
-    // Blok ini hanya disegarkan ulang apabila terjadi kompresi/overflow riwayat.
+    // `update_plan` di tengah giliran TIDAK memutasi `Role::System` (pesan #0).
+    // v0.5.81 (adaptasi dsh `runtime-context.ts` + `tool-skill`): perubahan `env_facts`,
+    // `active_plan`, maupun katalog skill diproyeksikan sebagai pesan `<system-reminder>`
+    // ber-digest dengan semantik `supersedes` di EKOR percakapan sehingga prefiks KV cache
+    // (`snapshot[0..N]`) tetap 100% byte-identik tanpa perlu workaround beku 12K token!
     let mut turn_frozen_plan_block: Option<String> = ctx
         .plan_state
         .lock()
         .ok()
         .and_then(|st| format_active_plan_for_injection(&st));
-    // v0.5.62 (Hermes prefix immutability): bekukan snapshot `env_facts` di awal giliran agar
-    // penemuan fakta baru di konteks panjang (>= 12K token, mis. `missing_cmd:perl` di 41K token)
-    // TIDAK menyisipkan blok baru di `snapshot[1]` yang memecah 39K+ token prompt cache!
-    let mut turn_frozen_env_facts: Option<String> = ctx
-        .env_facts
-        .lock()
-        .ok()
-        .and_then(|ef| ef.format_for_snapshot());
+    let mut runtime_ctx_proj = RuntimeContextProjection::from_messages(messages);
+    let initial_skill_catalog_digest: Option<String> = messages
+        .first()
+        .filter(|m| m.role == Role::System)
+        .map(|m| m.plain_text())
+        .and_then(|txt| {
+            extract_available_skills_block(&txt)
+                .map(SkillCatalogProjection::digest_catalog)
+        });
+    let mut skill_catalog_proj =
+        SkillCatalogProjection::from_messages_and_initial(messages, initial_skill_catalog_digest.clone());
     let turn_inject_multistage_directive =
         large_multistage_turn && turn_frozen_plan_block.is_none();
 
@@ -2732,6 +2738,69 @@ async fn run_turn_inner(
         let mut empty_attempt_sigs: Vec<(String, String, bool, bool)> = Vec::new();
         let empty_retry_limit = ctx.guard.empty_reply_max_retries;
         let mut call_reasoning: Option<(String, Option<String>)> = None;
+        // v0.5.81 (adaptasi dsh `runtime-context.ts` & `tool-skill`):
+        // 1. Proyeksikan fakta lingkungan (`env_facts`) & pembaruan rencana aktif ke pesan
+        //    `<system-reminder>` ber-digest (`supersedes`) di EKOR `messages` HANYA bila berubah —
+        //    tidak pernah memutasi `snapshot[0]`/`snapshot[1]` sehingga KV cache utuh 100%!
+        {
+            let mut durable_rt_sections: Vec<RuntimeContextSection> = Vec::new();
+            if let Some(ef_block) = ctx
+                .env_facts
+                .lock()
+                .ok()
+                .and_then(|ef| ef.format_for_snapshot())
+            {
+                durable_rt_sections.push(RuntimeContextSection {
+                    name: "env_facts".to_string(),
+                    text: format!("--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"),
+                });
+            }
+            let live_plan_block = ctx
+                .plan_state
+                .lock()
+                .ok()
+                .and_then(|st| format_active_plan_for_injection(&st));
+            if live_plan_block != turn_frozen_plan_block {
+                if let Some(ref pb) = live_plan_block {
+                    durable_rt_sections.push(RuntimeContextSection {
+                        name: "active_plan".to_string(),
+                        text: format!("--- Rencana Tahap Aktif (Diperbarui) ---\n{pb}"),
+                    });
+                }
+            }
+            if let Some(rt_msg) = runtime_ctx_proj.project(&durable_rt_sections) {
+                persist_message(ctx, &rt_msg);
+                messages.push(rt_msg);
+            }
+        }
+        // 2. Proyeksikan pembaruan katalog skill durable ber-digest bila isi `<available_skills>`
+        //    berubah di disk (mis. setelah `skill_create`/`skill_edit` atau pada resume sesi).
+        if step > 0 || (had_prior_messages && !lean_resume && initial_skill_catalog_digest.is_some()) {
+            let skill_idx_budget = ctx
+                .skills
+                .index_max_tokens
+                .unwrap_or(crate::skills::SKILL_PROMPT_INDEX_DEFAULT_BUDGET_TOKENS);
+            let live_installed = crate::skills::list_skills(&ctx.cwd);
+            let live_eligible =
+                crate::skills::filter_skills_for_index(&live_installed, &skill_filter_ctx);
+            let live_skills_sec = if live_eligible.is_empty() {
+                String::new()
+            } else {
+                crate::skills::format_skills_prompt_section(
+                    &live_eligible,
+                    &skill_filter_ctx,
+                    skill_idx_budget,
+                )
+            };
+            let live_catalog_body = extract_available_skills_block(&live_skills_sec)
+                .unwrap_or(live_skills_sec.as_str());
+            if !live_catalog_body.is_empty() || skill_catalog_proj.last_digest().is_some() {
+                if let Some(cat_msg) = skill_catalog_proj.project_update(live_catalog_body) {
+                    persist_message(ctx, &cat_msg);
+                    messages.push(cat_msg);
+                }
+            }
+        }
         let (reply, breakdown) = loop {
             // Perbaikan 1 (v0.5.7 & v0.5.11): untuk sesi RESUME, bangun snapshot ramping (system prompt
             // resume padat tanpa folder_map/katalog skill penuh + ringkas riwayat pra-resume) tanpa mengubah DB!
@@ -2769,23 +2838,16 @@ async fn run_turn_inner(
                 6,
                 2,
             );
-            // Suntikan kondisional snapshot-only (v0.5.37 + v0.5.51 Prompt Cache Boundary):
+            // Suntikan kondisional snapshot-only (v0.5.37 + v0.5.51 + v0.5.81):
             // - Bagian STABIL giliran (`extra_ws`, `turn_frozen_plan_block`, `pending_checkpoint`,
             //   `turn_inject_multistage_directive`, `status_only_turn`) tetap di prefiks `snapshot[0]`
             //   agar 100% byte-identik sepanjang giliran.
-            // - Bagian DINAMIS/VOLATILE per-langkah (`changed_files_sec`, `env_facts`) dipisahkan
-            //   ke pesan `Role::System` terpisah SETELAH batas cache (`snapshot[1]`), sehingga
-            //   penemuan fakta lingkungan / perubahan berkas di tengah giliran TIDAK PERNAH
-            //   memecahkan cache prefiks statis `snapshot[0]`!
+            // - Fakta dinamis durable (`env_facts`, `active_plan` berubah, katalog skill berubah)
+            //   sudah diproyeksikan di ekor `messages` via `RuntimeContextProjection`/`SkillCatalogProjection`.
+            // - Catatan efemeral `changed_files_sec` (pada non-lean_resume) ditempel di EKOR `snapshot`
+            //   sebagai `<system-reminder>` (`supersedes`) tanpa memutasi `snapshot[0]`/`snapshot[1]`
+            //   dan tanpa mencemari riwayat permanen `messages`!
             let mut cond_sections: Vec<String> = Vec::new();
-            let mut volatile_sections: Vec<String> = Vec::new();
-            if !lean_resume {
-                if let Some(ref sec) = changed_files_sec {
-                    volatile_sections.push(format!(
-                        "--- Perubahan Berkas Sejak Terakhir Dibaca ---\n{sec}"
-                    ));
-                }
-            }
             let extra_ws = ctx.extra_workspaces_snapshot();
             if !extra_ws.is_empty() {
                 let list: Vec<String> = extra_ws.iter().map(|p| p.display().to_string()).collect();
@@ -2800,28 +2862,6 @@ async fn run_turn_inner(
                     .lock()
                     .ok()
                     .and_then(|st| format_active_plan_for_injection(&st));
-                turn_frozen_env_facts = ctx
-                    .env_facts
-                    .lock()
-                    .ok()
-                    .and_then(|ef| ef.format_for_snapshot());
-            }
-            // v0.5.72 (latch env_facts): di bawah 12K token, perbarui `turn_frozen_env_facts`
-            // agar penemuan awal langsung masuk; begitu melewati 12K, BEKUKAN nilai terakhirnya
-            // (JANGAN kembali mundur ke snapshot kosong langkah 0 yang memutasi `snapshot[1]` dan
-            // memecah 18K+ token KV cache!).
-            if estimate_tokens(&snapshot) < 12_000 {
-                turn_frozen_env_facts = ctx
-                    .env_facts
-                    .lock()
-                    .ok()
-                    .and_then(|ef| ef.format_for_snapshot());
-            }
-            let ef_block_for_call = turn_frozen_env_facts.clone();
-            if let Some(ef_block) = ef_block_for_call {
-                volatile_sections.push(format!(
-                    "--- Fakta Lingkungan Sesi Terverifikasi ---\n{ef_block}"
-                ));
             }
             if let Some(ref plan_block) = turn_frozen_plan_block {
                 let mut sec = format!("--- Rencana Tahap Aktif ---\n{plan_block}");
@@ -2884,15 +2924,20 @@ async fn run_turn_inner(
                     snapshot.insert(0, Message::text(Role::System, extra_block));
                 }
             }
-            // Sisipkan konteks dinamis SETELAH batas prefiks statis (`snapshot[0]`, v0.5.51).
-            if !volatile_sections.is_empty() {
-                let dyn_block = volatile_sections.join("\n\n");
-                let pos = if snapshot.first().map(|m| m.role == Role::System).unwrap_or(false) {
-                    1
-                } else {
-                    0
-                };
-                snapshot.insert(pos, Message::text(Role::System, dyn_block));
+            // Sisipkan perubahan berkas efemeral di EKOR snapshot (`supersedes`, v0.5.81)
+            // agar prefiks KV cache `snapshot[0..N]` tetap utuh 100% dan `messages` tidak tercemar.
+            if !lean_resume {
+                if let Some(ref sec) = changed_files_sec {
+                    if !sec.trim().is_empty() {
+                        snapshot.push(Message::text(
+                            Role::User,
+                            format!(
+                                "<system-reminder>\n[RUNTIME_CONTEXT:ephemeral=changed_files]\nKonteks berkas terkini (menggantikan pembacaan sebelumnya / supersedes):\n\n--- Perubahan Berkas Sejak Terakhir Dibaca ---\n{}\n</system-reminder>",
+                                sec.trim()
+                            ),
+                        ));
+                    }
+                }
             }
             // PLAN_NOTE hanya disisipkan sementara pada snapshot giliran Plan (tidak
             // disimpan ke riwayat/DB) agar giliran Execute berikutnya tidak ikut
@@ -5885,9 +5930,15 @@ fn shape_tool_output(
             }
         }
         if char_len > cap {
-            if let Some(spilled) =
-                spillover_with_preview(session_id, call_id, tool_name, &redacted, cap, cap)
-            {
+            let preview_cap = cap.min(4_000);
+            if let Some(spilled) = spillover_with_preview(
+                session_id,
+                call_id,
+                tool_name,
+                &redacted,
+                cap,
+                preview_cap,
+            ) {
                 *turn_tool_chars_used += spilled.chars().count();
                 return spilled;
             }
@@ -5992,4 +6043,13 @@ fn extract_at_images(cwd: &std::path::Path, prompt: &str) -> (Vec<Block>, Vec<St
         }
     }
     (blocks, names)
+}
+
+/// Ekstrak blok `<available_skills>...</available_skills>` dari teks prompt sistem agar
+/// digest katalog skill awal cocok persis dengan digest katalog live dari `format_skills_prompt_section`.
+fn extract_available_skills_block(text: &str) -> Option<&str> {
+    let start = text.find("<available_skills>")?;
+    let end_rel = text[start..].find("</available_skills>")?;
+    let end = start + end_rel + "</available_skills>".len();
+    Some(&text[start..end])
 }

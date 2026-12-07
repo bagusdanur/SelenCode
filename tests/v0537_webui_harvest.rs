@@ -923,7 +923,10 @@ async fn m9_env_facts_remembers_not_git_repo_short_circuits_and_survives_resume(
                 1 => {
                     *self.seen_sys_step1.lock().unwrap() = msgs
                         .iter()
-                        .filter(|m| m.role == Role::System)
+                        .filter(|m| {
+                            m.role == Role::System
+                                || msg_text(m).contains("[RUNTIME_CONTEXT")
+                        })
                         .map(msg_text)
                         .collect::<Vec<_>>()
                         .join("\n");

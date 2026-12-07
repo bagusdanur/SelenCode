@@ -1272,33 +1272,245 @@ pub fn render_progress_bar(pct: u8, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-/// Pastikan riwayat `messages` tetap valid setelah giliran diinterupsi/dibatalkan
+/// Kode pemulihan resmi untuk panggilan tool yang terputus/crash sebelum hasilnya tercatat permanen
+/// (adaptasi DeepSeek Harness `packages/core/session/src/repair.ts::TOOL_OUTCOME_UNKNOWN`, v0.5.81).
+pub const TOOL_OUTCOME_UNKNOWN_CODE: &str = "TOOL_OUTCOME_UNKNOWN";
+
+/// Penanda pesan sintetis snapshot konteks runtime (`supersedes`, adaptasi DeepSeek Harness
+/// `packages/core/agent-loop/src/runtime-context.ts`, v0.5.81).
+pub const RUNTIME_CONTEXT_MARKER: &str = "<system-reminder>\n[RUNTIME_CONTEXT";
+
+/// Penanda pesan sintetis pembaruan katalog skill durable ber-digest (adaptasi DeepSeek Harness
+/// `packages/skill/tool-skill/src/index.ts`, v0.5.81).
+pub const SKILL_CATALOG_MARKER: &str = "<system-reminder>\n[SKILL_CATALOG";
+
+/// Hash deterministik FNV-1a 64-bit (16 karakter hex) untuk digest katalog skill & snapshot konteks runtime.
+pub fn stable_content_digest(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Satu bagian bernama dalam snapshot konteks runtime dinamis (`v0.5.81`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeContextSection {
+    pub name: String,
+    pub text: String,
+}
+
+fn escape_system_reminder_close(text: &str) -> String {
+    text.replace("</system-reminder>", "<\\/system-reminder>")
+        .replace("</SYSTEM-REMINDER>", "<\\/SYSTEM-REMINDER>")
+}
+
+fn extract_tagged_digest(text: &str, prefix: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix(prefix)?;
+    let rest = rest.strip_prefix(":digest=")?;
+    let end = rest.find(']')?;
+    let digest = rest[..end].trim();
+    if digest.is_empty() {
+        None
+    } else {
+        Some(digest.to_string())
+    }
+}
+
+/// Proyeksi snapshot konteks runtime ber-digest dengan semantik `supersedes` (adaptasi DeepSeek Harness
+/// `packages/core/agent-loop/src/runtime-context.ts`, v0.5.81):
+/// - Tidak pernah memutasi `messages[0]` (`Role::System`) maupun menyisipkan pesan di `snapshot[1]`
+///   sehingga prefiks KV cache tetap 100% byte-identik lintas seluruh langkah.
+/// - Hanya memancarkan pesan `<system-reminder>` baru di ekor percakapan apabila digest isi benar-benar berubah.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeContextProjection {
+    /// `None` = belum pernah dipublikasikan; `Some(d)` = digest terakhir (termasuk `"empty"` saat cleared).
+    last_digest: Option<String>,
+}
+
+impl RuntimeContextProjection {
+    /// Pulihkan digest terakhir dari riwayat pesan sesi (tahan resume & compaction).
+    pub fn from_messages(messages: &[Message]) -> Self {
+        let mut last_digest = None;
+        for m in messages.iter().rev() {
+            if m.role != Role::User {
+                continue;
+            }
+            let txt = m.plain_text();
+            if let Some(d) = extract_tagged_digest(&txt, RUNTIME_CONTEXT_MARKER) {
+                last_digest = Some(d);
+                break;
+            }
+        }
+        Self { last_digest }
+    }
+
+    pub fn last_digest(&self) -> Option<&str> {
+        self.last_digest.as_deref()
+    }
+
+    /// Bandingkan `sections` saat ini dengan snapshot terakhir; kembalikan `Some(Message)` HANYA jika berubah.
+    pub fn project(&mut self, sections: &[RuntimeContextSection]) -> Option<Message> {
+        if self.last_digest.is_none() && sections.is_empty() {
+            return None;
+        }
+        let digest = if sections.is_empty() {
+            "empty".to_string()
+        } else {
+            let mut key = String::new();
+            for s in sections {
+                key.push_str(&s.name);
+                key.push('\0');
+                key.push_str(s.text.trim());
+                key.push('\x1e');
+            }
+            stable_content_digest(&key)
+        };
+        if self.last_digest.as_deref() == Some(digest.as_str()) {
+            return None;
+        }
+        let had_prior = self.last_digest.is_some();
+        self.last_digest = Some(digest.clone());
+        let body = if sections.is_empty() {
+            "Konteks runtime sesi terkini: kosong. Snapshot konteks runtime sebelumnya tidak lagi berlaku (supersedes)."
+                .to_string()
+        } else {
+            let intro = if had_prior {
+                "Konteks runtime sesi terkini. Snapshot ini menggantikan versi konteks runtime sebelumnya (supersedes), termasuk yang tersimpan di ringkasan kompaksi:"
+            } else {
+                "Konteks runtime sesi terkini:"
+            };
+            let joined = sections
+                .iter()
+                .map(|s| escape_system_reminder_close(s.text.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            format!("{intro}\n\n{joined}")
+        };
+        Some(Message::text(
+            Role::User,
+            format!("<system-reminder>\n[RUNTIME_CONTEXT:digest={digest}]\n{body}\n</system-reminder>"),
+        ))
+    }
+}
+
+/// Proyeksi katalog skill durable ber-digest (adaptasi DeepSeek Harness `packages/skill/tool-skill/src/index.ts`, v0.5.81):
+/// - Menjaga `Role::System` (`messages[0]`) 100% statis/immutable.
+/// - Bila katalog `<available_skills>` berubah di tengah sesi (mis. setelah `skill_create`/`skill_edit`),
+///   memancarkan 1 pesan pembaruan durable ber-digest di ekor percakapan tanpa duplikasi jika digest sama.
+#[derive(Debug, Clone, Default)]
+pub struct SkillCatalogProjection {
+    last_digest: Option<String>,
+}
+
+impl SkillCatalogProjection {
+    pub fn digest_catalog(rendered_catalog: &str) -> String {
+        let trimmed = rendered_catalog.trim();
+        if trimmed.is_empty() {
+            "empty".to_string()
+        } else {
+            stable_content_digest(trimmed)
+        }
+    }
+
+    /// Pulihkan digest katalog terakhir dari pesan `[SKILL_CATALOG:digest=...]` terbaru di riwayat,
+    /// atau fallback ke digest `<available_skills>` awal yang tertanam di `messages[0]`.
+    pub fn from_messages_and_initial(
+        messages: &[Message],
+        initial_sys_catalog_digest: Option<String>,
+    ) -> Self {
+        for m in messages.iter().rev() {
+            if m.role != Role::User {
+                continue;
+            }
+            let txt = m.plain_text();
+            if let Some(d) = extract_tagged_digest(&txt, SKILL_CATALOG_MARKER) {
+                return Self {
+                    last_digest: Some(d),
+                };
+            }
+        }
+        Self {
+            last_digest: initial_sys_catalog_digest,
+        }
+    }
+
+    pub fn last_digest(&self) -> Option<&str> {
+        self.last_digest.as_deref()
+    }
+
+    /// Kembalikan pesan pembaruan katalog durable HANYA bila digest katalog berbeda dari publikasi terakhir.
+    pub fn project_update(&mut self, rendered_catalog: &str) -> Option<Message> {
+        let trimmed = rendered_catalog.trim();
+        if self.last_digest.is_none() && trimmed.is_empty() {
+            return None;
+        }
+        let digest = Self::digest_catalog(trimmed);
+        if self.last_digest.as_deref() == Some(digest.as_str()) {
+            return None;
+        }
+        let had_prior = self.last_digest.is_some();
+        self.last_digest = Some(digest.clone());
+        let body = if trimmed.is_empty() {
+            "Katalog skill sesi diperbarui (supersedes): tidak ada skill aktif yang tersedia saat ini."
+                .to_string()
+        } else if had_prior {
+            format!(
+                "Katalog skill sesi diperbarui (supersedes daftar skill sebelumnya):\n\n{}",
+                escape_system_reminder_close(trimmed)
+            )
+        } else {
+            format!(
+                "Katalog skill sesi tersedia:\n\n{}",
+                escape_system_reminder_close(trimmed)
+            )
+        };
+        Some(Message::text(
+            Role::User,
+            format!("<system-reminder>\n[SKILL_CATALOG:digest={digest}]\n{body}\n</system-reminder>"),
+        ))
+    }
+}
+
+/// Pastikan riwayat `messages` tetap valid setelah giliran diinterupsi/dibatalkan/crash
 /// di tengah eksekusi tool: bila pesan terakhir adalah `Assistant` dengan
-/// `ToolUse` yang belum punya `ToolResult`, sisipkan `ToolResult` sintetis
-/// agar provider (OpenAI / Anthropic / Gemini) tidak menolak giliran berikutnya (HTTP 400).
+/// `ToolUse` yang belum punya `ToolResult`, sisipkan `ToolResult` sintetis berlabel
+/// `TOOL_OUTCOME_UNKNOWN` agar provider tidak menolak giliran berikutnya (HTTP 400) DAN
+/// model sadar bahwa efek samping alat mungkin sudah atau belum terjadi sebelum mengulang mutasi.
 pub fn sanitize_interrupted_messages(messages: &mut Vec<Message>) -> Option<Message> {
+    sanitize_interrupted_messages_with_reason(messages, "dibatalkan/diinterupsi sebelum selesai")
+}
+
+/// Varian `sanitize_interrupted_messages` dengan alasan terputus eksplisit (interupsi, crash, atau fork).
+pub fn sanitize_interrupted_messages_with_reason(
+    messages: &mut Vec<Message>,
+    reason: &str,
+) -> Option<Message> {
     let last = messages.last()?;
     if last.role != Role::Assistant {
         return None;
     }
-    let dangling_ids: Vec<String> = last
+    let dangling: Vec<(String, String)> = last
         .content
         .iter()
         .filter_map(|b| match b {
-            Block::ToolUse { id, .. } => Some(id.clone()),
+            Block::ToolUse { id, name, .. } => Some((id.clone(), name.clone())),
             _ => None,
         })
         .collect();
-    if dangling_ids.is_empty() {
+    if dangling.is_empty() {
         return None;
     }
     let synthetic = Message {
         role: Role::Tool,
-        content: dangling_ids
+        content: dangling
             .into_iter()
-            .map(|id| Block::ToolResult {
+            .map(|(id, name)| Block::ToolResult {
                 id,
-                content: "[dibatalkan/diinterupsi oleh user sebelum selesai]".to_string(),
+                content: format!(
+                    "[{TOOL_OUTCOME_UNKNOWN_CODE}] Eksekusi alat `{name}` terputus ({reason}) sebelum hasilnya tercatat permanen. Efek samping pada berkas/server mungkin sudah atau belum terjadi — verifikasi keadaan nyata terlebih dahulu sebelum mengulang mutasi."
+                ),
                 is_error: true,
             })
             .collect(),
@@ -1509,8 +1721,34 @@ pub fn head_tail_truncate(text: &str, max_chars: usize) -> String {
     format!("{head}\n\n... [{omitted} karakter tengah dipotong (40% kepala / 60% ekor)] ...\n\n{tail}")
 }
 
-/// Spillover (Tahap 4): tulis hasil tool yang melampaui ambang `threshold_chars` utuh ke file
-/// arsip kerja sesi, lalu kembalikan pratinjau kepala/ekor (`preview_chars`) + path file arsipnya.
+/// Pangkas bagian tengah hasil tool secara deterministik (tanpa LLM) sambil mempertahankan
+/// kepala (`head_chars`) dan ekor (`tail_chars`) — adaptasi DeepSeek Harness
+/// `packages/compaction/compaction-tool-result-pruner` (`v0.5.81`).
+/// Mengembalikan `Some((pruned_text, omitted_chars))` jika panjang asli melampaui `head + tail + 80`.
+pub fn prune_tool_result_middle(
+    text: &str,
+    head_chars: usize,
+    tail_chars: usize,
+) -> Option<(String, usize)> {
+    let total = text.chars().count();
+    if total <= head_chars.saturating_add(tail_chars).saturating_add(80) {
+        return None;
+    }
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    let body = format!(
+        "{head}\n\n[... {omitted} karakter tengah hasil alat dipangkas ...]\n\n{tail}"
+    );
+    Some((body, omitted))
+}
+
+/// Spillover (Tahap 4 + v0.5.81): tulis hasil tool yang melampaui ambang `threshold_chars` utuh ke file
+/// arsip kerja sesi, lalu kembalikan pratinjau kepala/ekor (`preview_chars`) + jumlah baris/byte
+/// yang dipotong + penunjuk perintah baca offset/limit/grep ke berkas arsip penuh.
 pub fn spillover_with_preview(
     session_id: &str,
     call_id: &str,
@@ -1523,6 +1761,8 @@ pub fn spillover_with_preview(
     if total <= threshold_chars || threshold_chars == 0 {
         return None;
     }
+    let total_lines = redacted_content.lines().count().max(1);
+    let total_bytes = redacted_content.len();
     let dir = session_archive_dir("spillover", session_id);
     let _ = std::fs::create_dir_all(&dir);
     let safe_id: String = call_id
@@ -1542,11 +1782,12 @@ pub fn spillover_with_preview(
     } else {
         head_tail_truncate(redacted_content, preview_chars.max(400))
     };
+    let omitted_bytes = total_bytes.saturating_sub(preview.len());
+    let path_str = path.display().to_string();
     Some(format!(
-        "[Spillover `{tool_name}` ({total} char) — arsip penuh: {}]\n\
-         (Catatan: bagian tengah tidak ditampilkan; gunakan `search_text` atau `read_file` dengan `start_line`/`end_line` pada file asli/arsip bila mencari detail tertentu.)\n\
-         {preview}",
-        path.display()
+        "[Spillover `{tool_name}` ({total} char, {total_lines} baris, ~{omitted_bytes} byte tengah dipotong) — arsip penuh: {path_str}]\n\
+         (Detail lengkap tersimpan di arsip; gunakan `read_file(path=\"{path_str}\", start=1, end=200)` atau `search_text(path=\"{path_str}\", pattern=\"<kata_kunci>\")` bila perlu memeriksa bagian tengah.)\n\
+         {preview}"
     ))
 }
 
@@ -1772,6 +2013,8 @@ fn is_synthetic_user_message(m: &Message) -> bool {
         || trimmed.starts_with(STRUCTURED_SUMMARY_MARKER)
         || trimmed.starts_with("[Skill auto_load:")
         || trimmed.starts_with("[Koreksi Pengguna di Tengah Proses]")
+        || trimmed.starts_with(RUNTIME_CONTEXT_MARKER)
+        || trimmed.starts_with(SKILL_CATALOG_MARKER)
 }
 
 /// Pangkas payload `Block::Image` base64 dari pesan lama di luar `keep_recent_msgs` pesan terbaru
@@ -2350,19 +2593,49 @@ pub fn proactive_prune_context_with_archive_protecting_turn(
             let archive_path = archive_dir.join(fname);
             let orig = content.clone();
             let orig_chars = orig.chars().count();
-            let first_line: String = orig
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(PREVIEW_CHARS)
-                .collect();
-            planned_archives.push((archive_path.clone(), orig));
-            *content = format!(
-                "[Hasil {tool_name} diringkas ({orig_chars} char) — arsip: {}] {first_line}",
-                archive_path.display()
-            );
+            planned_archives.push((archive_path.clone(), orig.clone()));
+            // v0.5.81 (adaptasi `compaction-tool-result-pruner` dsh): pada prune normal (non-darurat),
+            // pangkas bagian tengah secara deterministik sambil mempertahankan kepala + ekor
+            // (agar error/exit summary di ekor tetap terbaca tanpa re-read arsip).
+            *content = if !force_emergency {
+                let (h, t) = if orig_chars >= 2_400 {
+                    (500, 400)
+                } else {
+                    (240, 180)
+                };
+                if let Some((mid_pruned, _omitted)) = prune_tool_result_middle(&orig, h, t) {
+                    format!(
+                        "[Hasil {tool_name} diringkas ({orig_chars} char) — arsip: {}]\n{mid_pruned}",
+                        archive_path.display()
+                    )
+                } else {
+                    let first_line: String = orig
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(PREVIEW_CHARS)
+                        .collect();
+                    format!(
+                        "[Hasil {tool_name} diringkas ({orig_chars} char) — arsip: {}] {first_line}",
+                        archive_path.display()
+                    )
+                }
+            } else {
+                let first_line: String = orig
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(PREVIEW_CHARS)
+                    .collect();
+                format!(
+                    "[Hasil {tool_name} diringkas ({orig_chars} char) — arsip: {}] {first_line}",
+                    archive_path.display()
+                )
+            };
             pruned_results += 1;
         }
     }

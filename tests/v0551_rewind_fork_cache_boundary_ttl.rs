@@ -156,7 +156,10 @@ async fn prompt_cache_boundary_keeps_static_system_prefix_byte_identical_across_
         ) -> anyhow::Result<AssistantReply> {
             let sys_list: Vec<String> = msgs
                 .iter()
-                .filter(|m| m.role == Role::System)
+                .filter(|m| {
+                    m.role == Role::System
+                        || m.plain_text().contains("[RUNTIME_CONTEXT")
+                })
                 .map(|m| m.plain_text())
                 .collect();
             self.captured.lock().unwrap().push(sys_list);
