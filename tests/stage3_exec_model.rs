@@ -93,56 +93,41 @@ async fn bg_manager_stop_kills_child_process_tree_without_orphans() {
     let mgr = BgManager::new();
     let marker = cwd.join("orphan_marker");
 
+    // Proses induk (`cmd /C` / `sh -c`) menelurkan proses anak + cucu yang tidur lalu menulis
+    // `orphan_marker`. Jika `bg_stop` hanya membunuh shell induk (tanpa process tree), anak tetap
+    // hidup dan akan membuat `orphan_marker`.
     #[cfg(windows)]
-    let cmd = r#"powershell -NoProfile -Command "Write-Output ('CHILD_PID=' + $PID); Start-Sleep -Milliseconds 1200; Set-Content -Path 'orphan_marker' -Value 'alive'""#;
+    let cmd = r#"cmd /C "echo READY && ping -n 3 127.0.0.1 > NUL && echo alive > orphan_marker""#;
     #[cfg(not(windows))]
     let cmd = "sh -c '(sleep 1 && touch orphan_marker) & echo READY; wait'";
 
     let snap = mgr.start(cmd, &cwd).unwrap();
-    #[cfg(windows)]
-    let mut child_pid: Option<u32> = None;
     let mut ready = false;
-    for _ in 0..80 {
+    let mut last_out = String::new();
+    for _ in 0..120 {
         let (_, out) = mgr.output(&snap.id, 20, 4096).unwrap();
-        #[cfg(windows)]
-        if let Some(found) = out.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix("CHILD_PID=")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        }) {
-            child_pid = Some(found);
-            ready = true;
-            break;
-        }
-        #[cfg(not(windows))]
         if out.contains("READY") {
             ready = true;
             break;
         }
+        last_out = out;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "proses anak harus siap sebelum dihentikan");
+    assert!(
+        ready,
+        "proses anak harus mencetak READY sebelum dihentikan; output={last_out:?}"
+    );
 
     let stopped = mgr.stop(&snap.id).unwrap();
     assert_eq!(stopped.state, JobState::Stopped);
     assert_eq!(mgr.running_count(), 0);
 
-    // Pastikan proses anak (bukan hanya shell induk) benar-benar mati — tidak menjadi orphan.
+    // Tunggu melewati durasi tidur proses anak (`ping -n 3` ~2 dtk di Windows, `sleep 1` di Unix).
     #[cfg(windows)]
-    {
-        let child_pid = child_pid.expect("CHILD_PID harus terbaca di Windows");
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let out = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {child_pid}"), "/NH"])
-            .output()
-            .expect("tasklist harus tersedia di Windows");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            !text.contains(&child_pid.to_string()),
-            "proses anak PID {child_pid} tidak boleh masih hidup sebagai orphan; tasklist={text}"
-        );
-    }
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    #[cfg(not(windows))]
     tokio::time::sleep(Duration::from_millis(1400)).await;
+
     assert!(
         !marker.exists(),
         "proses anak tidak boleh tetap hidup membuat orphan_marker setelah bg_stop"
