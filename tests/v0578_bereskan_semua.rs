@@ -129,7 +129,7 @@ fn brief1_cli_undo_shell_delete_run_resume_and_consistent_context_window() {
         api_key_env: String::new(),
         model: "oc/nemotron-3.5-super-vl-free".into(),
         models: vec!["oc/nemotron-3.5-super-vl-free".into()],
-        fallback: None,
+        fallback: Vec::new(),
         context_limit: None,
         price_in: None,
         price_out: None,
