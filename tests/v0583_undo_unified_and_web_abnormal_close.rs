@@ -477,6 +477,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
             auth_token: None,
             active_provider: "mock".into(),
             active_model: "mock-model".into(),
+            key_configured: true,
             models: Vec::new(),
         };
         let handle = start_web_server_with_config(
@@ -546,6 +547,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
             auth_token: None,
             active_provider: "mock".into(),
             active_model: "mock-model".into(),
+            key_configured: true,
             models: Vec::new(),
         };
         let handle = start_web_server_with_config(
@@ -596,6 +598,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
             auth_token: None,
             active_provider: "mock".into(),
             active_model: "mock-model".into(),
+            key_configured: true,
             models: Vec::new(),
         };
         let handle = start_web_server_with_config(
@@ -646,6 +649,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
             auth_token: None,
             active_provider: "mock".into(),
             active_model: "mock-model".into(),
+            key_configured: true,
             models: Vec::new(),
         };
         let handle = start_web_server_with_config(
