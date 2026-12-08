@@ -723,65 +723,51 @@ impl Session {
 
     pub(crate) fn handle_undo(&self) -> Result<String> {
         self.ctx.sandbox.check_write_allowed("undo", "workspace")?;
-        // v0.5.78 (Butir 1.1): SATU sumber kebenaran bersama dengan Panel Perubahan Web (`run_changes` / `run_change_files`)!
-        // Memulihkan berkas diubah, menghapus berkas baru (+ direktori kosong), DAN menghidupkan kembali
-        // berkas yang dihapus lewat `run_shell` secara byte-identik.
-        if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
-            if let Some(latest_run) = store.latest_unrestored_run_changes(sid)? {
-                let rep = store.restore_run_changes(&latest_run.run_id, Some(&self.ctx.cwd))?;
-                // Segarkan juga read_tracker memori untuk sesi aktif.
-                if let Ok(mut tr) = self.ctx.read_tracker.lock() {
-                    tr.clear();
-                }
-                let mut parts = Vec::new();
-                if !rep.restored_files.is_empty() {
-                    parts.push(format!("dipulihkan: {}", rep.restored_files.join(", ")));
-                }
-                if !rep.recreated_files.is_empty() {
-                    parts.push(format!("dihidupkan kembali: {}", rep.recreated_files.join(", ")));
-                }
-                if !rep.removed_files.is_empty() {
-                    parts.push(format!("dihapus kembali: {}", rep.removed_files.join(", ")));
-                }
-                let short_run: String = rep.run_id.chars().take(8).collect();
-                let detail = if parts.is_empty() {
-                    "folder dipulihkan ke snapshot sebelum run".to_string()
-                } else {
-                    parts.join(" · ")
-                };
+        // v0.5.83: SATU sumber kebenaran pemulihan untuk semua jalur (TUI, `selen run`, Plain REPL,
+        // Telegram, Web `/undo`, & Panel Perubahan Web): `run_changes` / `run_change_files` saja.
+        // Sumber kedua lama (`file_checkpoints` / fallback `undo_stack`) dipensiunkan agar
+        // berkas yang dihapus lewat `run_shell` (rm/mv/overwrite) selalu bangkit byte-identik
+        // dan `restored_at` selalu tercatat konsisten.
+        let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) else {
+            return Ok("# Undo\n! Tidak ada sesi tersimpan dengan catatan perubahan berkas (`run_changes`) untuk dipulihkan.".into());
+        };
+        if let Some(latest_run) = store.latest_unrestored_run_changes(sid)? {
+            let rep = store.restore_run_changes(&latest_run.run_id, Some(&self.ctx.cwd))?;
+            // Segarkan juga read_tracker memori untuk sesi aktif.
+            if let Ok(mut tr) = self.ctx.read_tracker.lock() {
+                tr.clear();
+            }
+            let remaining = store.unrestored_run_changes_count(sid).unwrap_or(0);
+            let mut parts = Vec::new();
+            if !rep.restored_files.is_empty() {
+                parts.push(format!("dipulihkan: {}", rep.restored_files.join(", ")));
+            }
+            if !rep.recreated_files.is_empty() {
+                parts.push(format!("dihidupkan kembali: {}", rep.recreated_files.join(", ")));
+            }
+            if !rep.removed_files.is_empty() {
+                parts.push(format!("dihapus kembali: {}", rep.removed_files.join(", ")));
+            }
+            let short_run: String = rep.run_id.chars().take(8).collect();
+            let detail = if parts.is_empty() {
+                "folder dipulihkan ke snapshot sebelum run".to_string()
+            } else {
+                parts.join(" · ")
+            };
+            return Ok(format!(
+                "# Undo Berhasil (Run {short_run})\n* dipulihkan | {detail} | byte-identik ke sebelum run · restored_at: {} · sisa run belum dipulihkan: {remaining}",
+                rep.restored_at
+            ));
+        }
+        if let Some(last_any) = store.latest_session_run_changes(sid)? {
+            if let Some(ts) = last_any.restored_at {
+                let short_run: String = last_any.run_id.chars().take(8).collect();
                 return Ok(format!(
-                    "# Undo Berhasil (Run {short_run})\n* dipulihkan | {detail} | byte-identik ke sebelum run"
+                    "# Undo\n! Tidak ada run baru untuk di-undo — run terakhir ({short_run}) sudah dipulihkan pada {ts}."
                 ));
             }
         }
-        let mut stack = self.ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
-        match stack.undo()? {
-            Some(msg) => Ok(format!(
-                "# Undo Berhasil\n* dipulihkan | {msg} | sisa undo: {}, redo: {}",
-                stack.undo_len(),
-                stack.redo_len()
-            )),
-            None => {
-                drop(stack);
-                if let (Some(store), Some(sid)) = (&self.ctx.store, &self.ctx.session_id) {
-                    if let Some(rep) = store.undo_last_file_checkpoint(sid, Some(&self.ctx.cwd))? {
-                        let mut parts = Vec::new();
-                        if !rep.restored.is_empty() {
-                            parts.push(format!("dipulihkan: {}", rep.restored.join(", ")));
-                        }
-                        if !rep.removed.is_empty() {
-                            parts.push(format!("dihapus (baru dibuat): {}", rep.removed.join(", ")));
-                        }
-                        return Ok(format!(
-                            "# Undo Checkpoint Disk Berhasil\n* {} | sisa checkpoint giliran: {}",
-                            parts.join("; "),
-                            rep.remaining_turns
-                        ));
-                    }
-                }
-                Ok("# Undo\n! Tidak ada perubahan file yang bisa di-undo di sesi ini.".into())
-            }
-        }
+        Ok("# Undo\n! Tidak ada perubahan berkas (`run_changes`) yang bisa di-undo di sesi ini.".into())
     }
 
     pub(crate) fn handle_redo(&self) -> Result<String> {

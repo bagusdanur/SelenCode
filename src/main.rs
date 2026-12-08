@@ -28,13 +28,67 @@ async fn main() -> Result<()> {
     let mut cli = Cli::parse();
     match cli.command.take() {
         Some(Commands::Run { prompt }) => {
-            let prompt = prompt.join(" ");
-            if prompt.trim().is_empty() {
+            let mut prompt = prompt.join(" ");
+            let trimmed = prompt.trim().to_string();
+            if trimmed.is_empty() {
                 anyhow::bail!("prompt kosong. Contoh: selen run \"jelaskan project ini\"");
             }
+            // v0.5.83 (Cacat 1): cegat perintah garis-miring harness di `selen run` & `selen run --plain`
+            // secara seragam dengan TUI & Plain REPL — perintah bawaan (`/undo`, `/diff`, dll.) dijalankan
+            // langsung oleh harness (0 panggilan LLM) dan perintah tak dikenal ditolak harness tanpa pernah
+            // diteruskan ke model sebagai prompt.
+            let parsed_cmd = selencode::repl::parse_slash_command(&trimmed);
+            let is_harness_cmd = match &parsed_cmd {
+                selencode::repl::SlashCommand::NotCommand => false,
+                selencode::repl::SlashCommand::Help => {
+                    println!(
+                        "{}",
+                        selencode::repl::strip_menu_markup(&selencode::repl::help_menu_markup())
+                    );
+                    return Ok(());
+                }
+                selencode::repl::SlashCommand::Exit => return Ok(()),
+                selencode::repl::SlashCommand::Plan => {
+                    println!("Mode plan sekali jalan: gunakan `selen run --plan \"<prompt>\"`.");
+                    return Ok(());
+                }
+                selencode::repl::SlashCommand::Unknown(name) => {
+                    let cwd_now = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    if let Some(exp) =
+                        selencode::custom_commands::expand_custom_command(&cwd_now, &trimmed)
+                    {
+                        println!("[perintah kustom /{} ({})]", exp.name, exp.scope);
+                        prompt = exp.prompt;
+                        false
+                    } else {
+                        anyhow::bail!(
+                            "Perintah '/{name}' tidak dikenal oleh harness (tidak diteruskan ke model). Ketik `selen run \"/help\"` untuk daftar perintah bawaan."
+                        );
+                    }
+                }
+                _ => true,
+            };
             // v0.5.78 (Butir 1.2): `selen run` di folder sama melanjutkan sesi terakhir secara bawaan
             // (gunakan `selen run --new` untuk memulai sesi baru yang bersih).
             let should_resume = !cli.new;
+            if is_harness_cmd {
+                let mut s = Session::build(
+                    cli.provider.as_deref(),
+                    cli.yes,
+                    should_resume,
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
+                match app::plain_runner::execute_single_shot_slash_command(&mut s, &trimmed).await? {
+                    app::plain_runner::SingleShotSlashOutcome::Handled => return Ok(()),
+                    app::plain_runner::SingleShotSlashOutcome::ExpandedPrompt(expanded) => {
+                        prompt = expanded;
+                    }
+                    app::plain_runner::SingleShotSlashOutcome::NotCommand => {}
+                }
+            }
             let mut s = Session::build(
                 cli.provider.as_deref(),
                 cli.yes,

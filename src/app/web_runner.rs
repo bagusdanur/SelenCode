@@ -597,15 +597,35 @@ pub(crate) async fn run_web_server_cli(
         None
     };
 
-    if let Some(rx) = quit_rx.as_mut() {
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                res?;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        if let Some(rx) = quit_rx.as_mut() {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => { res?; }
+                _ = sigterm.recv() => {}
+                _ = rx.recv() => {}
             }
-            _ = rx.recv() => {}
+        } else {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => { res?; }
+                _ = sigterm.recv() => {}
+            }
         }
-    } else {
-        tokio::signal::ctrl_c().await?;
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(rx) = quit_rx.as_mut() {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => {
+                    res?;
+                }
+                _ = rx.recv() => {}
+            }
+        } else {
+            tokio::signal::ctrl_c().await?;
+        }
     }
     println!("\nMenghentikan Selen Web UI...");
     handle.shutdown().await;

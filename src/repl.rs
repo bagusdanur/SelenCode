@@ -429,6 +429,11 @@ pub fn parse_slash_command(line: &str) -> SlashCommand {
     }
     let mut parts = line.splitn(2, char::is_whitespace);
     let head_raw = parts.next().unwrap_or("");
+    // Path berkas Unix multi-segmen (mis. `/etc/nginx/nginx.conf`, `/tmp/foo.txt`, `//komentar`)
+    // adalah teks/prompt biasa, BUKAN perintah garis-miring harness.
+    if head_raw.len() > 1 && head_raw[1..].contains('/') {
+        return SlashCommand::NotCommand;
+    }
     let head = head_raw.to_ascii_lowercase();
     let rest = parts
         .next()

@@ -2353,8 +2353,16 @@ async fn run_turn_inner(
     ctx.visual_review_screenshots
         .store(0, std::sync::atomic::Ordering::SeqCst);
     let undo_start_mark = ctx.undo_stack.lock().map(|st| st.undo_len()).unwrap_or(0);
-    let pre_run_snapshot = (mode == TurnMode::Execute)
-        .then(|| crate::run_changes::PreRunSnapshot::capture(&ctx.cwd));
+    let mut pre_run_guard = RunChangesDropGuard {
+        snapshot: (mode == TurnMode::Execute)
+            .then(|| crate::run_changes::PreRunSnapshot::capture(&ctx.cwd)),
+        store: ctx.store.clone(),
+        undo_stack: Arc::clone(&ctx.undo_stack),
+        last_run_changes: Arc::clone(&ctx.last_run_changes),
+        run_id: ctx.active_run_id.clone(),
+        session_id: ctx.session_id.clone(),
+        undo_start_mark,
+    };
     let mut loop_guard = if ctx.guard.enabled {
         LoopGuard::with_default_guards()
     } else {
@@ -4143,7 +4151,7 @@ async fn run_turn_inner(
                 }
             }
             let _ = (tool_calls_executed, skill_touched_in_turn);
-            finalize_turn_run_changes(ctx, pre_run_snapshot.as_ref(), undo_start_mark, &ui).await;
+            finalize_turn_run_changes(ctx, pre_run_guard.take_snapshot().as_ref(), undo_start_mark, &ui).await;
             if turn_llm_calls > 0 && have_usage {
                 let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
                 match &ui {
@@ -5799,7 +5807,7 @@ async fn run_turn_inner(
             }
         }
     }
-    finalize_turn_run_changes(ctx, pre_run_snapshot.as_ref(), undo_start_mark, &ui).await;
+    finalize_turn_run_changes(ctx, pre_run_guard.take_snapshot().as_ref(), undo_start_mark, &ui).await;
     if turn_llm_calls > 0 && have_usage {
         let usage_line = format_turn_usage_summary_line(turn_llm_calls, &turn_usage);
         match &ui {
@@ -5826,6 +5834,58 @@ fn calc_context_pct(tokens: usize, limit: usize) -> u8 {
         return 0;
     }
     ((tokens.saturating_mul(100) + limit - 1) / limit).min(100) as u8
+}
+
+/// Penjaga RAII (`v0.5.83`): memastikan snapshot `run_changes` tetap tersimpan ke SQLite
+/// meskipun giliran berakhir lebih awal karena error, pembatalan, atau abort paksa di Web,
+/// sehingga berkas yang sudah dimodifikasi/dihapus tetap dapat dipulihkan secara atomik.
+struct RunChangesDropGuard {
+    snapshot: Option<crate::run_changes::PreRunSnapshot>,
+    store: Option<Arc<crate::store::Store>>,
+    undo_stack: Arc<std::sync::Mutex<crate::tools::undo::UndoStack>>,
+    last_run_changes: Arc<std::sync::Mutex<Option<crate::run_changes::RunChangeSummary>>>,
+    run_id: Option<String>,
+    session_id: Option<String>,
+    undo_start_mark: usize,
+}
+
+impl RunChangesDropGuard {
+    fn take_snapshot(&mut self) -> Option<crate::run_changes::PreRunSnapshot> {
+        self.snapshot.take()
+    }
+}
+
+impl Drop for RunChangesDropGuard {
+    fn drop(&mut self) {
+        let Some(snap) = self.snapshot.take() else {
+            return;
+        };
+        let extra_snaps = self
+            .undo_stack
+            .lock()
+            .map(|st| st.first_before_snapshots_since(self.undo_start_mark))
+            .unwrap_or_default();
+        let run_id = self
+            .run_id
+            .clone()
+            .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4().simple()));
+        let sid = self.session_id.as_deref().unwrap_or("");
+        let turn_id = if let (Some(store), Some(s)) = (&self.store, self.session_id.as_deref()) {
+            store.latest_user_message_id(s).unwrap_or(0)
+        } else {
+            0
+        };
+        let record = snap.diff_against_disk(&run_id, sid, turn_id, &extra_snaps);
+        if record.file_count == 0 {
+            return;
+        }
+        if let Some(store) = &self.store {
+            let _ = store.save_run_changes(&record);
+        }
+        if let Ok(mut slot) = self.last_run_changes.lock() {
+            *slot = Some(record.to_summary());
+        }
+    }
 }
 
 /// Ringkasan 1 baris: ambil baris pertama non-kosong, potong di batas char.

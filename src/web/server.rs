@@ -493,7 +493,91 @@ pub async fn start_web_server_with_config(
     let join = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = &mut shutdown_rx => break,
+                _ = &mut shutdown_rx => {
+                    // v0.5.83 (Cacat 3): bila server dihentikan saat ada run web aktif,
+                    // tutup setiap run yang belum tuntas secara jujur dengan penutup sintetis
+                    // `[RUN_ENDED_ABNORMALLY]` di SQLite & frame SSE agar log tidak berakhir sunyi.
+                    let active_unfinished: Vec<Arc<ActiveRun>> = state
+                        .runs
+                        .lock()
+                        .ok()
+                        .map(|mut runs| {
+                            runs.drain()
+                                .map(|(_, r)| r)
+                                .filter(|r| !r.snap.lock().map(|s| s.finished).unwrap_or(true))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for ar in active_unfinished {
+                        ar.abort_exec.abort();
+                        if let Ok(mut g) = ar.abort_coord.lock() {
+                            if let Some(h) = g.take() {
+                                h.abort();
+                            }
+                        }
+                        let dur = ar.started_instant.elapsed().as_millis() as u64;
+                        let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
+                            if let Ok(mut s) = ar.snap.lock() {
+                                for ev in s.tool_events.iter_mut() {
+                                    if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                                        ev["status"] = json!("error");
+                                        ev["summary"] = json!("Server Selen Web dihentikan saat run berlangsung");
+                                    }
+                                }
+                                (
+                                    s.session_id.clone(),
+                                    s.text.clone(),
+                                    s.reasoning.clone(),
+                                    s.tool_events.clone(),
+                                    s.files.clone(),
+                                    s.improvements.clone(),
+                                )
+                            } else {
+                                (None, String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+                            };
+                        let am = persist_abnormal_web_run_close(
+                            &state.store,
+                            &ar,
+                            sid_opt.as_deref(),
+                            &partial_text,
+                            &reasoning,
+                            &closed_tools,
+                            &improvements_acc,
+                            &files_acc,
+                            dur,
+                            false,
+                            "server Selen Web dihentikan saat run masih berlangsung",
+                        );
+                        let mut payload = json!({
+                            "type": "error",
+                            "runId": ar.run_id,
+                            "abnormalEnd": true,
+                            "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
+                            "durationMs": dur,
+                            "message": "Server Selen Web dihentikan saat run masih berlangsung.",
+                            "assistantMessage": am
+                        });
+                        if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
+                            payload["sessionId"] = json!(sid);
+                            payload["dbSessionId"] = json!(sid);
+                        }
+                        if let Ok(mut s) = ar.snap.lock() {
+                            s.seq += 1;
+                            s.finished = true;
+                            s.approvals.clear();
+                            s.asks.clear();
+                            let f = BroadcastFrame {
+                                seq: s.seq,
+                                event: "error".into(),
+                                payload,
+                                terminal: true,
+                            };
+                            s.done_frame = Some(f.clone());
+                            let _ = ar.tx.send(f);
+                        }
+                    }
+                    break;
+                }
                 accepted = listener.accept() => {
                     let Ok((mut stream, peer_addr)) = accepted else { continue; };
                     let st = Arc::clone(&state);
@@ -742,6 +826,13 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .trim_end_matches("/changes")
                 .trim();
             handle_session_run_changes(id, state)
+        }
+        ("POST", p) if p.starts_with("/api/sessions/") && p.ends_with("/restore") => {
+            let id = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/restore")
+                .trim();
+            handle_session_restore(id, state)
         }
         ("GET", p) if p.starts_with("/api/sessions/") => {
             let id = p.trim_start_matches("/api/sessions/").trim();
@@ -1505,6 +1596,10 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
             );
         }
     };
+    execute_web_command_body(&body, state)
+}
+
+fn execute_web_command_body(body: &WebCommandBody, state: &SharedState) -> HttpResponse {
     let raw = body.command.trim();
     if !raw.starts_with('/') {
         return HttpResponse::json_status(
@@ -1798,7 +1893,7 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 return HttpResponse::ok_json(&json!({
                     "ok": false,
                     "command": "/undo",
-                    "reply": "Belum ada sesi tersimpan dengan checkpoint berkas disk untuk di-undo."
+                    "reply": "Belum ada sesi tersimpan dengan catatan perubahan berkas (`run_changes`) untuk di-undo."
                 }));
             };
             let Ok(Some(info)) = state.store.session_by_id(sid) else {
@@ -1814,45 +1909,158 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                     return HttpResponse::json_status(403, "Forbidden", &json!({"error": msg}));
                 }
             };
-            match state
-                .store
-                .undo_last_file_checkpoint(sid, Some(&allowed_ws))
-            {
-                Ok(Some(rep)) => {
-                    let mut parts = Vec::new();
-                    if !rep.restored.is_empty() {
-                        parts.push(format!("dipulihkan: {}", rep.restored.join(", ")));
+            // v0.5.83: SATU sumber kebenaran bersama Panel Perubahan Web & CLI/TUI (`run_changes` / `run_change_files`).
+            // Tidak lagi membaca `file_checkpoints` lama agar berkas yang dihapus lewat shell bangkit byte-identik
+            // dan `restored_at` selalu tercatat.
+            match state.store.latest_unrestored_run_changes(sid) {
+                Ok(Some(latest_run)) => {
+                    match state
+                        .store
+                        .restore_run_changes(&latest_run.run_id, Some(&allowed_ws))
+                    {
+                        Ok(rep) => {
+                            let remaining = state
+                                .store
+                                .unrestored_run_changes_count(sid)
+                                .unwrap_or(0);
+                            let updated_runs = state
+                                .store
+                                .list_session_run_changes(sid)
+                                .unwrap_or_default();
+                            let mut parts = Vec::new();
+                            if !rep.restored_files.is_empty() {
+                                parts.push(format!("dipulihkan: {}", rep.restored_files.join(", ")));
+                            }
+                            if !rep.recreated_files.is_empty() {
+                                parts.push(format!(
+                                    "dihidupkan kembali: {}",
+                                    rep.recreated_files.join(", ")
+                                ));
+                            }
+                            if !rep.removed_files.is_empty() {
+                                parts.push(format!(
+                                    "dihapus kembali (berkas baru): {}",
+                                    rep.removed_files.join(", ")
+                                ));
+                            }
+                            let short_run: String = rep.run_id.chars().take(8).collect();
+                            let summary = if parts.is_empty() {
+                                "Folder dipulihkan ke snapshot sebelum run.".to_string()
+                            } else {
+                                parts.join("\n- ")
+                            };
+                            HttpResponse::ok_json(&json!({
+                                "ok": true,
+                                "command": "/undo",
+                                "reloadSession": true,
+                                "restoredRunId": rep.run_id,
+                                "restoredAt": rep.restored_at,
+                                "remainingRuns": remaining,
+                                "report": rep,
+                                "runChanges": updated_runs,
+                                "reply": format!(
+                                    "**Run `{short_run}` dipulihkan byte-identik (`run_changes`):**\n- {summary}\n- `restored_at`: `{}` · Sisa run belum dipulihkan: `{remaining}`",
+                                    rep.restored_at
+                                )
+                            }))
+                        }
+                        Err(e) => HttpResponse::ok_json(&json!({
+                            "ok": false,
+                            "command": "/undo",
+                            "reply": format!("Gagal memulihkan perubahan run: {e}")
+                        })),
                     }
-                    if !rep.removed.is_empty() {
-                        parts.push(format!("dihapus (berkas baru): {}", rep.removed.join(", ")));
-                    }
-                    let summary = if parts.is_empty() {
-                        "Tidak ada berkas yang berubah di checkpoint terakhir.".to_string()
-                    } else {
-                        parts.join("\n- ")
-                    };
+                }
+                Ok(None) => {
+                    let already_msg = state
+                        .store
+                        .latest_session_run_changes(sid)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| {
+                            r.restored_at.map(|ts| {
+                                let short: String = r.run_id.chars().take(8).collect();
+                                format!(
+                                    "Tidak ada run baru untuk di-undo — run terakhir (`{short}`) sudah dipulihkan pada `{ts}`."
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            "Belum ada perubahan berkas (`run_changes`) yang tersimpan pada sesi ini."
+                                .to_string()
+                        });
                     HttpResponse::ok_json(&json!({
                         "ok": true,
                         "command": "/undo",
-                        "reply": format!(
-                            "**Checkpoint berkas disk dipulihkan:**\n- {summary}\n- Sisa checkpoint giliran: `{}`",
-                            rep.remaining_turns
-                        )
+                        "reply": already_msg
                     }))
                 }
-                Ok(None) => HttpResponse::ok_json(&json!({
-                    "ok": true,
-                    "command": "/undo",
-                    "reply": "Belum ada checkpoint berkas disk yang tersimpan pada sesi ini."
-                })),
                 Err(e) => HttpResponse::ok_json(&json!({
                     "ok": false,
                     "command": "/undo",
-                    "reply": format!("Gagal memulihkan checkpoint berkas: {e}")
+                    "reply": format!("Gagal membaca catatan perubahan sesi: {e}")
                 })),
             }
         }
         "/diff" => {
+            if let Some(sid) = clean_sid {
+                if let Ok(Some(run)) = state.store.latest_session_run_changes(sid) {
+                    if let Some(target_file) = arg {
+                        if let Ok(Some(diff)) = state.store.get_run_file_diff(&run.run_id, target_file) {
+                            let body_md = if diff.is_binary {
+                                format!(
+                                    "**Diff `{}` (`{}` · biner):** {} → {}",
+                                    diff.rel_path,
+                                    diff.status.as_str(),
+                                    crate::run_changes::format_human_bytes(diff.before_size),
+                                    crate::run_changes::format_human_bytes(diff.after_size)
+                                )
+                            } else {
+                                format!(
+                                    "**Diff `{}` (+{} −{}):**\n```diff\n{}\n```",
+                                    diff.rel_path, diff.added_lines, diff.removed_lines, diff.diff
+                                )
+                            };
+                            return HttpResponse::ok_json(&json!({
+                                "ok": true,
+                                "command": "/diff",
+                                "reply": body_md
+                            }));
+                        }
+                    }
+                    let short_run: String = run.run_id.chars().take(8).collect();
+                    let restored_tag = if run.restored_at.is_some() {
+                        " *(sudah dipulihkan)*"
+                    } else {
+                        ""
+                    };
+                    let mut lines = vec![format!(
+                        "**Perubahan Berkas Run `{short_run}`{restored_tag} ({} berkas · +{} −{}):**",
+                        run.file_count, run.added_lines, run.removed_lines
+                    )];
+                    for f in run.files.iter().take(20) {
+                        let sym = match f.status {
+                            crate::run_changes::FileChangeStatus::Added => "+",
+                            crate::run_changes::FileChangeStatus::Modified => "~",
+                            crate::run_changes::FileChangeStatus::Deleted => "−",
+                        };
+                        if f.is_binary {
+                            lines.push(format!("- `{sym}` `{}` *(biner)*", f.rel_path));
+                        } else {
+                            lines.push(format!(
+                                "- `{sym}` `{}` (+{} −{})",
+                                f.rel_path, f.added_lines, f.removed_lines
+                            ));
+                        }
+                    }
+                    lines.push("Ketik `/diff <path>` untuk diff satu berkas, atau `/undo` untuk memulihkan.".into());
+                    return HttpResponse::ok_json(&json!({
+                        "ok": true,
+                        "command": "/diff",
+                        "reply": lines.join("\n")
+                    }));
+                }
+            }
             let ws_raw = body
                 .cwd
                 .as_deref()
@@ -2097,10 +2305,10 @@ fn handle_web_command(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("-");
             let cp_count = clean_sid
-                .and_then(|sid| state.store.file_checkpoint_count(sid).ok())
+                .and_then(|sid| state.store.unrestored_run_changes_count(sid).ok())
                 .unwrap_or(0);
             let reply = format!(
-                "**Status SelenCode v{}:**\n- Provider / Model: `{prov}` / `{model}`\n- Reasoning Effort (`/think`): `{eff}`\n- Prompt Cache: {cache_str}\n- Checkpoint Disk (`/undo`): `{cp_count}` giliran tersimpan\n- Workspace: `{cwd_disp}`",
+                "**Status SelenCode v{}:**\n- Provider / Model: `{prov}` / `{model}`\n- Reasoning Effort (`/think`): `{eff}`\n- Prompt Cache: {cache_str}\n- Snapshot Run (`/undo`): `{cp_count}` run belum dipulihkan\n- Workspace: `{cwd_disp}`",
                 env!("CARGO_PKG_VERSION")
             );
             HttpResponse::ok_json(&json!({
@@ -3280,6 +3488,30 @@ fn handle_run_file_diff(req: &HttpRequest, run_id: &str, state: &SharedState) ->
     }
 }
 
+/// `POST /api/sessions/:id/restore` — pulihkan run perubahan terbaru yang belum dipulihkan pada sesi (`v0.5.83`).
+fn handle_session_restore(session_id: &str, state: &SharedState) -> HttpResponse {
+    if session_id.trim().is_empty() {
+        return HttpResponse::json_status(
+            400,
+            "Bad Request",
+            &json!({ "error": "sessionId wajib diisi" }),
+        );
+    }
+    match state.store.latest_unrestored_run_changes(session_id) {
+        Ok(Some(latest)) => handle_run_restore(&latest.run_id, state),
+        Ok(None) => HttpResponse::json_status(
+            404,
+            "Not Found",
+            &json!({ "error": "Tidak ada run perubahan belum dipulihkan pada sesi ini" }),
+        ),
+        Err(e) => HttpResponse::json_status(
+            500,
+            "Internal Server Error",
+            &json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
 /// `POST /api/runs/:runId/restore` — pulihkan seluruh berkas pada run ke snapshot sebelum run (`v0.5.77`).
 fn handle_run_restore(run_id: &str, state: &SharedState) -> HttpResponse {
     if run_id.trim().is_empty() {
@@ -3854,7 +4086,108 @@ async fn handle_chat_stream(
             return;
         }
     }
-    let effective_prompt = format_web_attachments_prompt(&body.attachments, &text);
+    let clean_sid = body
+        .session_id
+        .filter(|s| !s.trim().is_empty() && !s.starts_with("draft-"));
+
+    // v0.5.83 (Cacat 1): cegat perintah garis-miring harness pada `/api/chat/stream` juga,
+    // sehingga `/undo` maupun perintah tak dikenal seperti `/ngawur` yang dikirim langsung ke
+    // endpoint chat stream TIDAK PERNAH bocor ke model LLM.
+    let mut effective_prompt = format_web_attachments_prompt(&body.attachments, &text);
+    if body.attachments.is_empty()
+        && text.starts_with('/')
+        && !matches!(
+            crate::repl::parse_slash_command(&text),
+            crate::repl::SlashCommand::NotCommand
+        )
+    {
+        if let Some(exp) = crate::custom_commands::expand_custom_command(&cwd, &text) {
+            effective_prompt = exp.prompt;
+        } else {
+            let cmd_body = WebCommandBody {
+                command: text.clone(),
+                session_id: clean_sid.clone(),
+                cwd: Some(cwd.to_string_lossy().to_string()),
+                cache_rem_secs: None,
+            };
+            let cmd_resp = execute_web_command_body(&cmd_body, &state);
+            let parsed: Value = serde_json::from_slice(&cmd_resp.body).unwrap_or_else(|_| {
+                json!({
+                    "ok": false,
+                    "reply": "Perintah harness ditolak."
+                })
+            });
+            let cmd_ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reply_text = parsed
+                .get("reply")
+                .or_else(|| parsed.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Perintah garis-miring tidak dikenal oleh harness (tidak diteruskan ke model).")
+                .to_string();
+            let run_id = format!("cmd-{}", uuid::Uuid::new_v4().simple());
+            let sid_str = clean_sid.clone().unwrap_or_default();
+            let run_changes_opt = if !sid_str.is_empty() {
+                state
+                    .store
+                    .latest_session_run_changes(&sid_str)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let Ok(mut sse) = SseWriter::start(stream).await else {
+                return;
+            };
+            let _ = sse
+                .send_event(
+                    "run_start",
+                    &json!({
+                        "type": "run_start",
+                        "runId": run_id,
+                        "sessionId": sid_str,
+                        "dbSessionId": sid_str,
+                        "commandPreview": text,
+                        "cwd": cwd.to_string_lossy().to_string(),
+                        "harnessCommand": true,
+                        "source": "selen"
+                    }),
+                )
+                .await;
+            let asst_msg = json!({
+                "id": format!("asst-cmd-{}", uuid::Uuid::new_v4().simple()),
+                "role": "assistant",
+                "content": reply_text,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "model": "harness",
+                "provider": "harness",
+                "status": if cmd_ok { "ok" } else { "error" },
+                "harnessCommand": true,
+                "durationMs": 0,
+                "exitCode": if cmd_ok { 0 } else { 1 },
+                "runChanges": run_changes_opt
+            });
+            let _ = sse
+                .send_event(
+                    "done",
+                    &json!({
+                        "type": "done",
+                        "runId": run_id,
+                        "sessionId": sid_str,
+                        "dbSessionId": sid_str,
+                        "text": reply_text,
+                        "assistantMessage": asst_msg,
+                        "harnessCommand": true,
+                        "ok": cmd_ok,
+                        "runChanges": run_changes_opt,
+                        "exitCode": if cmd_ok { 0 } else { 1 },
+                        "durationMs": 0
+                    }),
+                )
+                .await;
+            let _ = sse.finish().await;
+            return;
+        }
+    }
 
     let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
     let approval_mode_str = if body
@@ -3885,10 +4218,6 @@ async fn handle_chat_stream(
     let (app_tx, mut app_rx) = mpsc::channel::<ApprovalRequest>(16);
     let (ask_tx, mut ask_rx) = mpsc::channel::<crate::tools::ask::AskUserRequest>(8);
     let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
-
-    let clean_sid = body
-        .session_id
-        .filter(|s| !s.trim().is_empty() && !s.starts_with("draft-"));
 
     let chat_req = WebChatRequest {
         run_id: run_id.clone(),
@@ -4353,36 +4682,68 @@ async fn handle_chat_stream(
                         }
                         Some(WebStreamEvent::Error { message }) => {
                             let (human_msg, raw_detail) = format_human_provider_error(&message);
+                            let dur = coord_run.started_instant.elapsed().as_millis() as u64;
                             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
-                            let sid_opt = if let Ok(mut s) = coord_run.snap.lock() {
-                                let snap = &mut *s;
-                                for ev in snap.tool_events.iter_mut() {
-                                    if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
-                                        ev["status"] = json!("error");
-                                        snap.seq += 1;
-                                        closed_frames.push(BroadcastFrame {
-                                            seq: snap.seq,
-                                            event: "tool_event".into(),
-                                            payload: json!({
-                                                "type": "tool_event",
-                                                "runId": coord_run.run_id,
-                                                "event": ev.clone()
-                                            }),
-                                            terminal: false,
-                                        });
+                            let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
+                                if let Ok(mut s) = coord_run.snap.lock() {
+                                    let snap = &mut *s;
+                                    for ev in snap.tool_events.iter_mut() {
+                                        if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                                            ev["status"] = json!("error");
+                                            snap.seq += 1;
+                                            closed_frames.push(BroadcastFrame {
+                                                seq: snap.seq,
+                                                event: "tool_event".into(),
+                                                payload: json!({
+                                                    "type": "tool_event",
+                                                    "runId": coord_run.run_id,
+                                                    "event": ev.clone()
+                                                }),
+                                                terminal: false,
+                                            });
+                                        }
                                     }
-                                }
-                                snap.session_id.clone()
-                            } else {
-                                None
-                            };
+                                    (
+                                        snap.session_id.clone(),
+                                        snap.text.clone(),
+                                        snap.reasoning.clone(),
+                                        snap.tool_events.clone(),
+                                        snap.files.clone(),
+                                        snap.improvements.clone(),
+                                    )
+                                } else {
+                                    (None, String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+                                };
                             for cf in closed_frames {
                                 let _ = coord_run.tx.send(cf);
                             }
+                            let asst_msg = persist_abnormal_web_run_close(
+                                &coord_state.store,
+                                &coord_run,
+                                sid_opt.as_deref(),
+                                &partial_text,
+                                &reasoning,
+                                &closed_tools,
+                                &improvements_acc,
+                                &files_acc,
+                                dur,
+                                false,
+                                &human_msg,
+                            );
+                            let run_changes_opt = coord_state
+                                .store
+                                .get_run_change_summary(&coord_run.run_id)
+                                .ok()
+                                .flatten();
                             let mut payload = json!({
                                 "type": "error",
                                 "runId": coord_run.run_id,
-                                "message": human_msg
+                                "abnormalEnd": true,
+                                "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
+                                "durationMs": dur,
+                                "message": human_msg,
+                                "assistantMessage": asst_msg,
+                                "runChanges": run_changes_opt
                             });
                             if let Some(raw) = raw_detail {
                                 payload["rawDetail"] = json!(raw);
@@ -4605,15 +4966,70 @@ async fn handle_chat_stream(
         }
 
         if !emitted_terminal {
-            let sid_opt = coord_run
-                .snap
-                .lock()
+            let dur = coord_run.started_instant.elapsed().as_millis() as u64;
+            let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
+            let (sid_opt, partial_text, reasoning, closed_tools, files_acc, improvements_acc) =
+                if let Ok(mut s) = coord_run.snap.lock() {
+                    let snap = &mut *s;
+                    for ev in snap.tool_events.iter_mut() {
+                        if ev.get("status").and_then(|v| v.as_str()) == Some("running") {
+                            ev["status"] = json!("error");
+                            ev["summary"] = json!("Terputus sebelum mengirim sinyal selesai");
+                            snap.seq += 1;
+                            closed_frames.push(BroadcastFrame {
+                                seq: snap.seq,
+                                event: "tool_event".into(),
+                                payload: json!({
+                                    "type": "tool_event",
+                                    "runId": coord_run.run_id,
+                                    "event": ev.clone()
+                                }),
+                                terminal: false,
+                            });
+                        }
+                    }
+                    (
+                        snap.session_id.clone(),
+                        snap.text.clone(),
+                        snap.reasoning.clone(),
+                        snap.tool_events.clone(),
+                        snap.files.clone(),
+                        snap.improvements.clone(),
+                    )
+                } else {
+                    (None, String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+            for cf in closed_frames {
+                let _ = coord_run.tx.send(cf);
+            }
+            let reason = "executor berakhir sebelum mengirim sinyal selesai (terputus, panik, atau proses berhenti mendadak)";
+            let asst_msg = persist_abnormal_web_run_close(
+                &coord_state.store,
+                &coord_run,
+                sid_opt.as_deref(),
+                &partial_text,
+                &reasoning,
+                &closed_tools,
+                &improvements_acc,
+                &files_acc,
+                dur,
+                false,
+                reason,
+            );
+            let run_changes_opt = coord_state
+                .store
+                .get_run_change_summary(&coord_run.run_id)
                 .ok()
-                .and_then(|s| s.session_id.clone());
+                .flatten();
             let mut payload = json!({
                 "type": "error",
                 "runId": coord_run.run_id,
-                "message": "Run berakhir sebelum mengirim sinyal selesai."
+                "abnormalEnd": true,
+                "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
+                "durationMs": dur,
+                "message": "Run berakhir tidak normal sebelum mengirim sinyal selesai.",
+                "assistantMessage": asst_msg,
+                "runChanges": run_changes_opt
             });
             if let Some(sid) = sid_opt {
                 payload["sessionId"] = json!(sid);
@@ -5380,6 +5796,98 @@ fn is_assistant_reply_already_persisted(
     }
 }
 
+/// Kode penutup sintetis untuk run Web yang berakhir secara abnormal (`v0.5.83`, Cacat 3),
+/// sejalan dengan filosofi `TOOL_OUTCOME_UNKNOWN` agar sesi tidak pernah berakhir dalam keheningan.
+pub const RUN_ENDED_ABNORMALLY_CODE: &str = "RUN_ENDED_ABNORMALLY";
+
+/// Tutup run web yang berakhir tidak normal secara jujur di SQLite (`v0.5.83`, Cacat 3):
+/// 1. Bila masih ada panggilan tool menggantung (`Block::ToolUse` tanpa `ToolResult`), tulis dulu
+///    penutup sintetis `TOOL_OUTCOME_UNKNOWN` ke SQLite.
+/// 2. Simpan pesan penutup sintetis `Role::Assistant` bertanda `[RUN_ENDED_ABNORMALLY]` beserta
+///    sebab yang diketahui harness (dan pertahankan keluaran parsial bila sudah sempat teralirkan).
+/// 3. Kembalikan objek JSON `assistantMessage` untuk frame SSE `error` & respons HTTP.
+#[allow(clippy::too_many_arguments)]
+fn persist_abnormal_web_run_close(
+    store: &Store,
+    ar: &ActiveRun,
+    sid_opt: Option<&str>,
+    partial_text: &str,
+    reasoning: &str,
+    tool_events: &[Value],
+    improvements: &[Value],
+    files: &[Value],
+    dur_ms: u64,
+    cancelled: bool,
+    reason: &str,
+) -> Value {
+    let clean_partial = strip_web_step_markers(partial_text);
+    let clean_reason = reason.trim();
+    let reason_disp = if clean_reason.is_empty() {
+        "sebab tidak dilaporkan oleh executor"
+    } else {
+        clean_reason
+    };
+    let footer = if cancelled {
+        format!(
+            "> **[{RUN_ENDED_ABNORMALLY_CODE}]** Dibatalkan oleh pengguna — run dihentikan paksa sebelum tuntas ({reason_disp}). Efek samping pada berkas/server mungkin sudah sebagian terjadi; periksa keadaan nyata workspace atau gunakan `/undo` / Panel Perubahan."
+        )
+    } else {
+        format!(
+            "> **[{RUN_ENDED_ABNORMALLY_CODE}]** Run berakhir tidak normal sebelum sinyal selesai tercatat ({reason_disp}). Efek samping pada berkas/server mungkin sudah sebagian terjadi; periksa keadaan nyata workspace atau gunakan `/undo` / Panel Perubahan."
+        )
+    };
+    let persisted_text = if !clean_partial.trim().is_empty() {
+        format!("{}\n\n{}", clean_partial.trim_end(), footer)
+    } else {
+        footer
+    };
+
+    if let Some(sid) = sid_opt.filter(|x| !x.trim().is_empty()) {
+        if let Ok(mut msgs) = store.load_messages(sid) {
+            if let Some(syn_tool_close) =
+                crate::agent::context::sanitize_interrupted_messages_with_reason(&mut msgs, reason_disp)
+            {
+                let _ = store.save_message(sid, &syn_tool_close);
+            }
+            let already_has_abnormal_close = msgs.last().is_some_and(|m| {
+                m.role == Role::Assistant
+                    && m.content.iter().any(|b| match b {
+                        crate::providers::Block::Text(t) => t.contains(RUN_ENDED_ABNORMALLY_CODE),
+                        _ => false,
+                    })
+            });
+            if !already_has_abnormal_close {
+                let _ = store.save_message(sid, &Message::text(Role::Assistant, &persisted_text));
+            }
+        }
+    }
+
+    let run_changes_opt = store.get_run_change_summary(&ar.run_id).ok().flatten();
+    let mut msg = json!({
+        "id": format!("asst-abnormal-{}", uuid::Uuid::new_v4().simple()),
+        "role": "assistant",
+        "content": persisted_text,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "model": ar.model,
+        "provider": ar.provider,
+        "planMode": ar.plan_mode,
+        "status": if cancelled { "cancelled" } else { "error" },
+        "cancelled": cancelled,
+        "abnormalEnd": true,
+        "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
+        "abnormalReason": reason_disp,
+        "durationMs": dur_ms,
+        "toolEvents": tool_events,
+        "improvements": improvements,
+        "files": files,
+        "runChanges": run_changes_opt
+    });
+    if !reasoning.trim().is_empty() {
+        msg["reasoning"] = json!(reasoning);
+    }
+    msg
+}
+
 fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
     let removed = state
         .runs
@@ -5560,55 +6068,42 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
                 let _ = ar.tx.send(cf);
             }
 
-            // B2: simpan keluaran parsial assistant yang sudah teralirkan ke SQLite dengan penanda
-            // pembatalan yang menempel di akhir (BUKAN mengganti/menghapus pekerjaan parsial!).
-            let clean_partial = strip_web_step_markers(&partial_text);
-            let assistant_msg: Option<Value> = if !clean_partial.trim().is_empty() {
-                let persisted_text = format!(
-                    "{}\n\n> *[Dibatalkan oleh pengguna]*",
-                    clean_partial.trim_end()
-                );
-                if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
-                    let _ = state
-                        .store
-                        .save_message(sid, &Message::text(Role::Assistant, &persisted_text));
-                }
-                let mut msg = json!({
-                    "id": format!("asst-cancel-{}", uuid::Uuid::new_v4().simple()),
-                    "role": "assistant",
-                    "content": persisted_text,
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                    "model": ar.model,
-                    "provider": ar.provider,
-                    "planMode": ar.plan_mode,
-                    "status": "cancelled",
-                    "cancelled": true,
-                    "durationMs": dur,
-                    "toolEvents": closed_tools,
-                    "improvements": improvements_acc,
-                    "files": files_acc
-                });
-                if !reasoning.trim().is_empty() {
-                    msg["reasoning"] = json!(reasoning);
-                }
-                Some(msg)
-            } else {
-                None
-            };
+            // B2 + v0.5.83 (Cacat 3): SELALU simpan penutup sintetis jujur `[RUN_ENDED_ABNORMALLY]`
+            // ke SQLite (serta tutup dangling ToolUse dengan `TOOL_OUTCOME_UNKNOWN`) meskipun
+            // keluaran parsial masih kosong (mis. run dibunuh paksa saat sibuk di loop tool).
+            let assistant_msg = persist_abnormal_web_run_close(
+                &state.store,
+                &ar,
+                sid_opt.as_deref(),
+                &partial_text,
+                &reasoning,
+                &closed_tools,
+                &improvements_acc,
+                &files_acc,
+                dur,
+                true,
+                "dihentikan paksa lewat pembatalan run",
+            );
 
+            let run_changes_opt = state
+                .store
+                .get_run_change_summary(&ar.run_id)
+                .ok()
+                .flatten();
             let mut payload = json!({
                 "type": "error",
                 "runId": ar.run_id,
                 "cancelled": true,
+                "abnormalEnd": true,
+                "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
                 "durationMs": dur,
-                "message": "Dibatalkan oleh pengguna."
+                "message": "Dibatalkan oleh pengguna.",
+                "assistantMessage": assistant_msg.clone(),
+                "runChanges": run_changes_opt
             });
             if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
                 payload["sessionId"] = json!(sid);
                 payload["dbSessionId"] = json!(sid);
-            }
-            if let Some(am) = &assistant_msg {
-                payload["assistantMessage"] = am.clone();
             }
             let frame = if let Ok(mut s) = ar.snap.lock() {
                 s.seq += 1;
@@ -5636,14 +6131,15 @@ fn handle_cancel(run_id: &str, state: &SharedState) -> HttpResponse {
             let mut resp_json = json!({
                 "ok": true,
                 "cancelled": true,
-                "durationMs": dur
+                "abnormalEnd": true,
+                "abnormalCode": RUN_ENDED_ABNORMALLY_CODE,
+                "durationMs": dur,
+                "assistantMessage": assistant_msg,
+                "runChanges": run_changes_opt
             });
             if let Some(sid) = sid_opt.as_deref().filter(|x| !x.is_empty()) {
                 resp_json["sessionId"] = json!(sid);
                 resp_json["dbSessionId"] = json!(sid);
-            }
-            if let Some(am) = assistant_msg {
-                resp_json["assistantMessage"] = am;
             }
             HttpResponse::ok_json(&resp_json)
         }

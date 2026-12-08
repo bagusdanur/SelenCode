@@ -9,6 +9,301 @@ use selencode::repl::{
 };
 use selencode::tui::app::{SetupResult, SETUP_PRESETS};
 use std::io::Write;
+/// Hasil pencegatan perintah garis-miring harness untuk mode sekali jalan (`selen run` / `selen run --plain`).
+pub(crate) enum SingleShotSlashOutcome {
+    /// Perintah harness sudah dijalankan langsung oleh harness (0 panggilan LLM).
+    Handled,
+    /// Perintah kustom `.selencode/commands/<nama>.md` diekspansi menjadi prompt LLM.
+    ExpandedPrompt(String),
+    /// Bukan perintah garis-miring — teruskan sebagai prompt LLM normal.
+    NotCommand,
+}
+
+/// Jalankan perintah garis-miring harness pada mode `selen run` / `selen run --plain` (`v0.5.83`).
+/// Menjamin perintah bawaan (termasuk `/undo`, `/diff`, `/usage`, `/doctor`, dll.) dijalankan
+/// oleh harness secara deterministik dan perintah tak dikenal ditolak harness tanpa pernah
+/// menyentuh model LLM.
+pub(crate) async fn execute_single_shot_slash_command(
+    s: &mut Session,
+    raw_line: &str,
+) -> Result<SingleShotSlashOutcome> {
+    let line = raw_line.trim();
+    match parse_slash_command(line) {
+        SlashCommand::NotCommand => Ok(SingleShotSlashOutcome::NotCommand),
+        SlashCommand::Exit => Ok(SingleShotSlashOutcome::Handled),
+        SlashCommand::Help => {
+            println!("{}", strip_menu_markup(&help_menu_markup()));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Plan => {
+            println!("Mode plan sekali jalan: gunakan `selen run --plan \"<prompt>\"`.");
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Stop => {
+            println!("Tidak ada task latar belakang yang berjalan pada mode `selen run`.");
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Details => {
+            println!("Perintah /details hanya berlaku pada mode TUI.");
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Setup => {
+            anyhow::bail!("Wizard /setup bersifat interaktif — jalankan `selen` (tanpa subperintah `run`) untuk membuka /setup.");
+        }
+        SlashCommand::Model(None) => {
+            s.print_models();
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Model(Some(arg)) => {
+            let card = if let ModelAction::FetchList(filter) = parse_model_action(&arg) {
+                s.fetch_remote_models_menu(filter.as_deref()).await?
+            } else {
+                s.apply_model_arg(&arg)?
+            };
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Models(filter) => {
+            let card = s.fetch_remote_models_menu(filter.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Provider(arg) => {
+            let card = s.handle_provider(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Telegram(arg) => {
+            let card = s.handle_telegram(arg.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::InlineShell(cmd) => {
+            let card = s.handle_inline_shell(&cmd).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Undo => {
+            let card = s.handle_undo()?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Diff(arg) => {
+            let card = s.handle_diff(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Todo => {
+            println!("{}", strip_menu_markup(&s.handle_todo()));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Redo => {
+            let card = s.handle_redo()?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Checkpoint(arg) => {
+            let card = s.handle_checkpoint(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Rollback(arg) => {
+            let card = s.handle_rollback(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Worktree(arg) => {
+            let card = s.handle_worktree(arg.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Mcp => {
+            println!("{}", strip_menu_markup(&s.handle_mcp_status()));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Doctor => {
+            println!("{}", strip_menu_markup(&s.handle_doctor()));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Verify(arg) => {
+            let card = s.handle_verify(arg.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Index(arg) => {
+            let card = s.handle_index(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Jobs(arg) => {
+            let card = s.handle_jobs(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Route(arg) => {
+            let card = s.handle_route(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Lsp(arg) => {
+            let card = s.handle_lsp(arg.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Task(arg) => {
+            let (card, resume_prompt) = s.handle_task(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            if let Some(prompt) = resume_prompt {
+                return Ok(SingleShotSlashOutcome::ExpandedPrompt(prompt));
+            }
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Memory(arg) => {
+            let card = s.handle_memory(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Skills(arg) => {
+            let card = s.handle_skills(arg.as_deref()).await?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Review(arg) => {
+            let card = s.handle_review(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Cron(arg) => {
+            let card = s.handle_cron(arg.as_deref(), None)?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Watch(arg) => {
+            let card = s.handle_watch(arg.as_deref(), None)?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Usage => {
+            let card = s.handle_usage()?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Search(arg) => {
+            let card = s.handle_search(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Skill(arg) => {
+            let card = s.handle_use_skill(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Learn(arg) => {
+            let card = s.handle_learn_skill(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Init => {
+            let card = s.handle_init()?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Export(arg) => {
+            let card = s.handle_export(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Approve(arg) => {
+            let card = s.handle_approve(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Sandbox(arg) => {
+            let card = s.handle_sandbox(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Cd(arg) => {
+            let card = s.handle_cd(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Workspace(arg) => {
+            let card = s.handle_workspace(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Env(arg) => {
+            let card = s.handle_env(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Think(arg) => {
+            let card = s.handle_think(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Rewind(arg) => {
+            let card = s.handle_rewind(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Fork(arg) => {
+            let card = s.handle_fork(arg.as_deref())?;
+            println!("{}", strip_menu_markup(&card));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::New => {
+            let sid = s.reset_session()?;
+            let cwd_str = s.ctx.cwd.to_string_lossy().to_string();
+            let _ = s.store.set_cli_last_session(
+                &cwd_str,
+                selencode::store::Store::SESSION_POINTER_NEW,
+            );
+            println!("{}", strip_menu_markup(&s.new_session_card(&sid)));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Compact => {
+            println!("{}", strip_menu_markup(&s.compact_now_smart().await));
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Sessions => {
+            s.print_sessions()?;
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Resume(arg) => {
+            match s.handle_resume(arg.as_deref())? {
+                super::commands::ResumeOutcome::Menu(card) => {
+                    println!("{}", strip_menu_markup(&card));
+                }
+                super::commands::ResumeOutcome::Switched(data) => {
+                    let cwd_str = s.ctx.cwd.to_string_lossy().to_string();
+                    let _ = s.store.set_cli_last_session(&cwd_str, &data.session_id);
+                    println!(
+                        "Melanjutkan sesi: \"{}\" ({}) — {} pesan dimuat.",
+                        data.title,
+                        data.session_id.chars().take(10).collect::<String>(),
+                        data.total_messages
+                    );
+                }
+            }
+            Ok(SingleShotSlashOutcome::Handled)
+        }
+        SlashCommand::Unknown(name) => {
+            if let Some(exp) =
+                selencode::custom_commands::expand_custom_command(&s.ctx.cwd, line)
+            {
+                println!("[perintah kustom /{} ({})]", exp.name, exp.scope);
+                Ok(SingleShotSlashOutcome::ExpandedPrompt(exp.prompt))
+            } else {
+                anyhow::bail!(
+                    "Perintah '/{name}' tidak dikenal oleh harness (tidak diteruskan ke model). Ketik `selen run \"/help\"` untuk daftar perintah bawaan."
+                )
+            }
+        }
+    }
+}
+
 fn run_plain_setup_wizard(s: &mut Session) -> Result<()> {
     let stdin = std::io::stdin();
     let prompt_line = |label: &str, default_val: &str| -> Result<String> {

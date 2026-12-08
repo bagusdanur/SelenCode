@@ -2420,8 +2420,9 @@ impl Store {
     }
 
     /// Ambil run perubahan berkas paling baru yang BELUM dipulihkan (`restored_at IS NULL`) untuk satu sesi (`v0.5.78`).
-    /// Dipakai oleh `/undo` CLI agar menggunakan satu sumber kebenaran yang identik dengan panel web
-    /// (termasuk memulihkan berkas yang dihapus lewat `run_shell` secara byte-identik).
+    /// Dipakai oleh `/undo` (CLI, TUI, Telegram, & Web) agar seluruh jalur pemulihan membaca
+    /// satu sumber kebenaran yang identik dengan panel web (`run_changes` / `run_change_files`),
+    /// termasuk memulihkan berkas yang dihapus lewat `run_shell` secara byte-identik.
     pub fn latest_unrestored_run_changes(
         &self,
         session_id: &str,
@@ -2439,6 +2440,17 @@ impl Store {
             Some(rid) => self.get_run_change_summary(&rid),
             None => Ok(None),
         }
+    }
+
+    /// Jumlah run perubahan berkas yang masih dapat dipulihkan (`restored_at IS NULL`) pada satu sesi (`v0.5.83`).
+    pub fn unrestored_run_changes_count(&self, session_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("mutex store poisoned");
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM run_changes WHERE session_id = ?1 AND restored_at IS NULL",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
     }
 
     /// Hitung unified diff untuk satu berkas (`rel_path`) di dalam `run_id`.
