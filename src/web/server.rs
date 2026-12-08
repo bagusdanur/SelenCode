@@ -2018,7 +2018,10 @@ fn execute_web_command_body(body: &WebCommandBody, state: &SharedState) -> HttpR
                             } else {
                                 format!(
                                     "**Diff `{}` (+{} −{}):**\n```diff\n{}\n```",
-                                    diff.rel_path, diff.added_lines, diff.removed_lines, diff.diff
+                                    diff.rel_path,
+                                    diff.added_lines,
+                                    diff.removed_lines,
+                                    diff.diff.as_deref().unwrap_or("")
                                 )
                             };
                             return HttpResponse::ok_json(&json!({
