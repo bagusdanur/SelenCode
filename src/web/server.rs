@@ -5832,7 +5832,7 @@ fn persist_abnormal_web_run_close(
     };
     let footer = if cancelled {
         format!(
-            "> **[{RUN_ENDED_ABNORMALLY_CODE}]** Dibatalkan oleh pengguna — run dihentikan paksa sebelum tuntas ({reason_disp}). Efek samping pada berkas/server mungkin sudah sebagian terjadi; periksa keadaan nyata workspace atau gunakan `/undo` / Panel Perubahan."
+            "> **[{RUN_ENDED_ABNORMALLY_CODE}]** *[Dibatalkan oleh pengguna]* — run dihentikan paksa sebelum tuntas ({reason_disp}). Efek samping pada berkas/server mungkin sudah sebagian terjadi; periksa keadaan nyata workspace atau gunakan `/undo` / Panel Perubahan."
         )
     } else {
         format!(
