@@ -57,8 +57,10 @@ async fn persistent_file_checkpoints_record_and_undo_restores_disk_state() {
 
     let reg = default_registry();
     let ctx = Ctx::new(ws.clone(), true).with_store(store.clone(), sid.clone());
+    // v0.5.83: sumber tunggal pemulihan adalah `run_changes` / `PreRunSnapshot` (`file_checkpoints` dipensiunkan).
+    let snap = selencode::run_changes::PreRunSnapshot::capture(&ws);
 
-    // Edit app.txt 2x dalam giliran yang sama (checkpoint wajib menyimpan kondisi SEBELUM edit ke-1!)
+    // Edit app.txt 2x dalam giliran yang sama (snapshot wajib menyimpan kondisi SEBELUM edit ke-1!)
     reg.get("edit_file")
         .unwrap()
         .run(
@@ -87,19 +89,26 @@ async fn persistent_file_checkpoints_record_and_undo_restores_disk_state() {
 
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "versi-edit-2\nbaris-2\n");
     assert!(ws.join("created.txt").is_file());
-    assert_eq!(store.file_checkpoint_count(&sid).unwrap(), 1);
+    let rec = snap.diff_against_disk("run-v0555-1", &sid, 1, &[]);
+    store.save_run_changes(&rec).unwrap();
+    assert_eq!(store.unrestored_run_changes_count(&sid).unwrap(), 1);
+    // Pastikan `file_checkpoints` lama tidak lagi ditulis oleh tool berkas.
+    assert_eq!(store.file_checkpoint_count(&sid).unwrap(), 0);
 
-    // /undo wajib memulihkan app.txt ke "versi-awal" DAN menghapus created.txt!
-    let rep = store
-        .undo_last_file_checkpoint(&sid, Some(&ws))
+    // /undo wajib memulihkan app.txt ke "versi-awal" DAN menghapus created.txt lewat `run_changes`!
+    let latest = store
+        .latest_unrestored_run_changes(&sid)
         .unwrap()
-        .expect("checkpoint giliran 1 wajib tersedia");
-    assert!(rep.restored.iter().any(|p| p == "app.txt"));
-    assert!(rep.removed.iter().any(|p| p == "created.txt"));
-    assert_eq!(rep.remaining_turns, 0);
+        .expect("run perubahan giliran 1 wajib tersedia");
+    let rep = store
+        .restore_run_changes(&latest.run_id, Some(&ws))
+        .unwrap();
+    assert!(rep.restored_files.iter().any(|p| p == "app.txt"));
+    assert!(rep.removed_files.iter().any(|p| p == "created.txt"));
+    assert_eq!(store.unrestored_run_changes_count(&sid).unwrap(), 0);
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "versi-awal\nbaris-2\n");
     assert!(!ws.join("created.txt").exists());
-    assert!(store.undo_last_file_checkpoint(&sid, Some(&ws)).unwrap().is_none());
+    assert!(store.latest_unrestored_run_changes(&sid).unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -241,10 +250,10 @@ async fn web_api_streams_reasoning_sse_and_serves_new_zero_token_commands() {
 
     let target_file = ws.join("notes.txt");
     std::fs::write(&target_file, "sebelum-edit\n").unwrap();
-    store
-        .record_file_checkpoint(&sid, &target_file, "notes.txt", Some(b"sebelum-edit\n"))
-        .unwrap();
+    let snap = selencode::run_changes::PreRunSnapshot::capture(&ws);
     std::fs::write(&target_file, "sesudah-edit\n").unwrap();
+    let rec = snap.diff_against_disk("run-v0555-web", &sid, 1, &[]);
+    store.save_run_changes(&rec).unwrap();
 
     struct MockReasoningExec;
     #[async_trait]
