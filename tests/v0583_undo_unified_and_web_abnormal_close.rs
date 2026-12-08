@@ -512,14 +512,14 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
         assert!(body_c.contains(RUN_ENDED_ABNORMALLY_CODE));
 
         let msgs = store.load_messages(&sid).unwrap();
-        let all_json = serde_json::to_string(&msgs).unwrap();
+        let all_txt = format!("{msgs:?}");
         assert!(
-            all_json.contains(TOOL_OUTCOME_UNKNOWN_CODE),
-            "dangling ToolUse harus ditutup dengan TOOL_OUTCOME_UNKNOWN: {all_json}"
+            all_txt.contains(TOOL_OUTCOME_UNKNOWN_CODE),
+            "dangling ToolUse harus ditutup dengan TOOL_OUTCOME_UNKNOWN: {all_txt}"
         );
         let last = msgs.last().expect("pesan penutup wajib ada di SQLite");
         assert_eq!(last.role, Role::Assistant);
-        let last_txt = serde_json::to_string(&last.content).unwrap();
+        let last_txt = format!("{:?}", last.content);
         assert!(
             last_txt.contains(RUN_ENDED_ABNORMALLY_CODE),
             "penutup sintetis [RUN_ENDED_ABNORMALLY] wajib tersimpan di SQLite: {last_txt}"
@@ -572,7 +572,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
         let msgs = store.load_messages(&sid).unwrap();
         let last = msgs.last().expect("penutup sintetis wajib tertulis di SQLite");
         assert_eq!(last.role, Role::Assistant);
-        let txt = serde_json::to_string(&last.content).unwrap();
+        let txt = format!("{:?}", last.content);
         assert!(txt.contains("Teks parsial sebelum executor mati mendadak."));
         assert!(txt.contains(RUN_ENDED_ABNORMALLY_CODE));
 
@@ -623,7 +623,7 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
         let msgs = store.load_messages(&sid).unwrap();
         let last = msgs.last().expect("penutup sintetis wajib tertulis di SQLite");
         assert_eq!(last.role, Role::Assistant);
-        let txt = serde_json::to_string(&last.content).unwrap();
+        let txt = format!("{:?}", last.content);
         assert!(txt.contains(RUN_ENDED_ABNORMALLY_CODE));
         assert!(txt.contains("503"));
 
@@ -675,11 +675,11 @@ async fn v0583_web_abnormal_end_persists_synthetic_closing_and_tool_outcome_unkn
         handle.shutdown().await;
 
         let msgs = store.load_messages(&sid).unwrap();
-        let all_json = serde_json::to_string(&msgs).unwrap();
-        assert!(all_json.contains(TOOL_OUTCOME_UNKNOWN_CODE));
+        let all_txt = format!("{msgs:?}");
+        assert!(all_txt.contains(TOOL_OUTCOME_UNKNOWN_CODE));
         let last = msgs.last().expect("penutup sintetis saat shutdown wajib ada");
         assert_eq!(last.role, Role::Assistant);
-        let txt = serde_json::to_string(&last.content).unwrap();
+        let txt = format!("{:?}", last.content);
         assert!(txt.contains(RUN_ENDED_ABNORMALLY_CODE));
         assert!(txt.contains("Server Selen Web dihentikan") || txt.contains("server Selen Web dihentikan"));
     }
