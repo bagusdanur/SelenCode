@@ -259,6 +259,7 @@ async fn v0583_web_undo_restore_and_chat_stream_slash_interception_share_run_cha
         auth_token: None,
         active_provider: "mock".into(),
         active_model: "mock-model".into(),
+        key_configured: true,
         models: Vec::new(),
     };
     let handle = start_web_server_with_config(
@@ -418,7 +419,7 @@ impl WebChatExecutor for AbnormalWebExec {
                         content: vec![Block::ToolUse {
                             id: "call_hang_1".into(),
                             name: "run_shell".into(),
-                            input: json!({ "command": "node server.js" }),
+                            args: json!({ "command": "node server.js" }),
                         }],
                     },
                 );
