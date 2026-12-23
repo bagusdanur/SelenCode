@@ -50,6 +50,10 @@ pub fn is_secret_file(path: &Path) -> bool {
     }
     name == ".env"
         || name.starts_with(".env.")
+        || name.ends_with(".env")
+        || name == ".git-credentials"
+        || name == ".credentials"
+        || name == "web_token"
         || name.ends_with(".key")
         || name.ends_with(".pem")
         || name.ends_with(".p12")

@@ -4110,9 +4110,37 @@ async fn run_turn_inner(
                 if !footer_lines.is_empty() {
                     let footer = format!("\n\n{}", footer_lines.join("\n"));
                     last_text.push_str(&footer);
-                    let note_msg = Message::text(Role::Assistant, footer.trim().to_string());
-                    persist_message(ctx, &note_msg);
-                    messages.push(note_msg);
+                    let mut merged_in_mem = false;
+                    if let Some(last_msg) = messages.last_mut() {
+                        if last_msg.role == Role::Assistant {
+                            match last_msg.content.last_mut() {
+                                Some(Block::Text(t)) => t.push_str(&footer),
+                                _ => last_msg.content.push(Block::Text(footer.trim().to_string())),
+                            }
+                            merged_in_mem = true;
+                        }
+                    }
+                    let merged_in_db = if merged_in_mem {
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            store
+                                .append_text_to_last_assistant_message(sid, &footer)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !merged_in_mem {
+                        let note_msg = Message::text(Role::Assistant, footer.trim().to_string());
+                        persist_message(ctx, &note_msg);
+                        messages.push(note_msg);
+                    } else if !merged_in_db {
+                        if let (Some(store), Some(sid)) = (&ctx.store, &ctx.session_id) {
+                            let note_msg = Message::text(Role::Assistant, footer.trim().to_string());
+                            let _ = store.save_message(sid, &note_msg);
+                        }
+                    }
                     match &ui {
                         Some(tx) => {
                             let _ = tx.send(UiEvent::Token(footer)).await;

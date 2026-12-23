@@ -55,6 +55,19 @@ const IGNORED_DIRS: &[&str] = &[
     ".turbo",
     ".idea",
     ".vscode",
+    ".9router",
+    ".hermes",
+    ".config",
+    ".pm2",
+    ".npm",
+    ".npm-global",
+    ".local",
+    ".ssh",
+    ".gnupg",
+    ".cargo",
+    ".rustup",
+    "backups",
+    "deploy-backups",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,9 +442,13 @@ fn is_ephemeral_db_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     file_name == "selen.db"
+        || file_name == "selencode.db"
         || file_name.ends_with(".db-wal")
         || file_name.ends_with(".db-shm")
         || file_name.ends_with(".db-journal")
+        || file_name.ends_with(".sqlite-wal")
+        || file_name.ends_with(".sqlite-shm")
+        || file_name.ends_with(".sqlite-journal")
 }
 
 fn normalize_rel_path(p: &Path) -> String {

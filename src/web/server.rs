@@ -112,6 +112,12 @@ pub enum WebStreamEvent {
     Error {
         message: String,
     },
+    Info {
+        message: String,
+    },
+    ModelUsed {
+        model: String,
+    },
 }
 
 #[async_trait]
@@ -230,6 +236,7 @@ struct RunSnapshot {
     /// Daftar path berkas unik yang benar-benar ditulis/diubah via `write_file`/`edit_file`/`lsp_rename`
     /// selama run ini berlangsung (v0.5.71 — agar `fileCount` di `/api/runs/active` akurat >= 1).
     written_files: Vec<String>,
+    actual_model: Option<String>,
     approvals: Vec<PendingApprovalEntry>,
     asks: Vec<PendingAskEntry>,
     finished: bool,
@@ -1073,6 +1080,26 @@ fn short_model_label(raw: &str) -> String {
         .to_string()
 }
 
+fn effective_active_provider_model(state: &SharedState) -> (String, String) {
+    if let Ok(cfg) = state.app_config.lock() {
+        let prov = if !cfg.default_provider.trim().is_empty()
+            && cfg.providers.contains_key(&cfg.default_provider)
+        {
+            cfg.default_provider.clone()
+        } else {
+            state.cfg.active_provider.clone()
+        };
+        let model = cfg
+            .providers
+            .get(&prov)
+            .map(|p| p.model.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| state.cfg.active_model.clone());
+        return (prov, model);
+    }
+    (state.cfg.active_provider.clone(), state.cfg.active_model.clone())
+}
+
 fn persist_app_config(state: &SharedState, cfg: &Config) -> Result<()> {
     if let Some(path) = &state.config_path {
         config::save_to(cfg, path)?;
@@ -1147,13 +1174,14 @@ async fn handle_get_models(req: &HttpRequest, state: &SharedState) -> HttpRespon
         }
     }
     if catalog.is_empty() {
+        let (_, eff_active_model) = effective_active_provider_model(state);
         for m in &state.cfg.models {
             catalog.push(json!({
                 "id": m.id,
                 "label": short_model_label(&m.id),
                 "provider": eff_prov,
                 "model": m.id,
-                "isDefault": m.id == state.cfg.active_model
+                "isDefault": m.id == eff_active_model
             }));
         }
     }
@@ -4207,14 +4235,21 @@ async fn handle_chat_stream(
     let auto_approve = approval_mode_str == "auto";
     let started = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339();
+    let (cfg_prov, cfg_model) = effective_active_provider_model(state);
     let eff_model = body
         .model
-        .clone()
-        .unwrap_or_else(|| state.cfg.active_model.clone());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(cfg_model);
     let eff_provider = body
         .provider
-        .clone()
-        .unwrap_or_else(|| state.cfg.active_provider.clone());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(cfg_prov);
     let prompt_preview: String = text.chars().take(240).collect();
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<WebStreamEvent>(128);
@@ -4288,6 +4323,7 @@ async fn handle_chat_stream(
             improvements: Vec::new(),
             files: Vec::new(),
             written_files: Vec::new(),
+            actual_model: None,
             approvals: Vec::new(),
             asks: Vec::new(),
             finished: false,
@@ -4595,7 +4631,7 @@ async fn handle_chat_stream(
                             let dur = coord_run.started_instant.elapsed().as_millis() as u64;
                             // B1: pastikan TIDAK ada satu pun entri `tool_events` yang tersisa berstatus `running` saat giliran tuntas.
                             let mut closed_frames: Vec<BroadcastFrame> = Vec::new();
-                            let (tool_events_acc, improvements_acc, files_acc) =
+                            let (tool_events_acc, improvements_acc, files_acc, actual_model_opt) =
                                 if let Ok(mut s) = coord_run.snap.lock() {
                                     let snap = &mut *s;
                                     for ev in snap.tool_events.iter_mut() {
@@ -4614,9 +4650,14 @@ async fn handle_chat_stream(
                                             });
                                         }
                                     }
-                                    (snap.tool_events.clone(), snap.improvements.clone(), snap.files.clone())
+                                    (
+                                        snap.tool_events.clone(),
+                                        snap.improvements.clone(),
+                                        snap.files.clone(),
+                                        snap.actual_model.clone(),
+                                    )
                                 } else {
-                                    (Vec::new(), Vec::new(), Vec::new())
+                                    (Vec::new(), Vec::new(), Vec::new(), None)
                                 };
                             for cf in closed_frames {
                                 let _ = coord_run.tx.send(cf);
@@ -4626,12 +4667,13 @@ async fn handle_chat_stream(
                                 .get_run_change_summary(&coord_run.run_id)
                                 .ok()
                                 .flatten();
+                            let served_model = actual_model_opt.unwrap_or_else(|| coord_run.model.clone());
                             let asst_msg = json!({
                                 "id": format!("asst-{}", uuid::Uuid::new_v4().simple()),
                                 "role": "assistant",
                                 "content": final_text,
                                 "timestamp": chrono::Utc::now().to_rfc3339(),
-                                "model": coord_run.model,
+                                "model": served_model,
                                 "provider": coord_run.provider,
                                 "planMode": coord_run.plan_mode,
                                 "status": "ok",
@@ -4779,6 +4821,31 @@ async fn handle_chat_stream(
                             let _ = coord_run.tx.send(frame);
                             emitted_terminal = true;
                             break;
+                        }
+                        Some(WebStreamEvent::Info { message }) => {
+                            let payload = json!({
+                                "type": "raw_log",
+                                "runId": coord_run.run_id,
+                                "stream": "info",
+                                "chunk": message
+                            });
+                            let seq = if let Ok(mut s) = coord_run.snap.lock() {
+                                s.seq += 1;
+                                s.seq
+                            } else {
+                                0
+                            };
+                            let _ = coord_run.tx.send(BroadcastFrame {
+                                seq,
+                                event: "raw_log".into(),
+                                payload,
+                                terminal: false,
+                            });
+                        }
+                        Some(WebStreamEvent::ModelUsed { model }) => {
+                            if let Ok(mut s) = coord_run.snap.lock() {
+                                s.actual_model = Some(model);
+                            }
                         }
                         None => {
                             // Z1: begitu kanal `ev_tx` tertutup (executor selesai, kembali lebih awal,

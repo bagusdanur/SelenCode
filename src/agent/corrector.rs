@@ -1280,6 +1280,20 @@ fn is_single_verification_shell_cmd(part: &str) -> bool {
         if is_pure_import_probe {
             return false;
         }
+        let has_explicit_test_or_check_signal = lower.contains("assert")
+            || lower.contains("unittest")
+            || lower.contains("pytest")
+            || lower.contains("test")
+            || lower.contains("py_compile")
+            || lower.contains("ruff")
+            || lower.contains("mypy")
+            || lower.contains("validate");
+        let is_git_inspection_wrapper = lower.contains("git")
+            && (lower.contains("status") || lower.contains("diff") || lower.contains("log"))
+            && !has_explicit_test_or_check_signal;
+        if is_git_inspection_wrapper {
+            return false;
+        }
         let runs_script_or_eval = lower.contains(".py")
             || lower.contains(".js")
             || lower.contains(".mjs")

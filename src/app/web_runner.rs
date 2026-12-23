@@ -106,6 +106,9 @@ impl WebChatExecutor for NativeWebExecutor {
             .filter(|s| !s.is_empty())
         {
             Some(existing) => {
+                let _ = self
+                    .store
+                    .update_session_provider(existing, &prov_name, &pcfg.model);
                 let mut loaded = self.store.load_messages(existing).unwrap_or_default();
                 if let Some(syn) = sanitize_interrupted_messages(&mut loaded) {
                     let _ = self.store.save_message(existing, &syn);
@@ -166,7 +169,7 @@ impl WebChatExecutor for NativeWebExecutor {
         ctx.skills = cfg_snap.skills.clone();
         ctx.auto_skills = cfg_snap.agent.auto_skills;
         ctx.self_correct = cfg_snap.agent.self_correct;
-        ctx.router_telemetry = Some(telemetry);
+        ctx.router_telemetry = Some(Arc::clone(&telemetry));
         ctx.memory_cfg = cfg_snap.memory.clone();
         ctx.is_resumed_session = is_resumed;
         ctx.context_cfg = cfg_snap.context.clone();
@@ -260,6 +263,11 @@ impl WebChatExecutor for NativeWebExecutor {
                                     .send(WebStreamEvent::Error { message: msg })
                                     .await;
                             }
+                            Some(UiEvent::Info(msg)) => {
+                                let _ = forward_events
+                                    .send(WebStreamEvent::Info { message: msg })
+                                    .await;
+                            }
                             Some(_) => {}
                             None => {
                                 ui_done = true;
@@ -303,6 +311,16 @@ impl WebChatExecutor for NativeWebExecutor {
 
         match turn_res {
             Ok(final_text) => {
+                if let Some(served) = telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.last_served_model.clone())
+                    .filter(|m| !m.trim().is_empty() && m != &pcfg.model)
+                {
+                    let _ = events
+                        .send(WebStreamEvent::ModelUsed { model: served })
+                        .await;
+                }
                 // Z1 (v0.5.69): kirim `Done` SEGERA setelah giliran utama tuntas agar siklus hidup
                 // run langsung ditutup, `/api/runs/active` kosong dalam milidetik, dan pemilih model
                 // bebas. Selena Improvement (`run_background_review`) dijalankan benar-benar di latar

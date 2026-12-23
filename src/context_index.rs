@@ -85,6 +85,7 @@ impl RepoIndex {
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
+            .require_git(false)
             .max_depth(Some(12))
             .filter_entry(|e| {
                 if e.depth() == 0 {
@@ -114,6 +115,18 @@ impl RepoIndex {
                             | ".cache"
                             | ".local"
                             | ".selencode"
+                            | ".9router"
+                            | ".hermes"
+                            | ".config"
+                            | ".pm2"
+                            | ".npm"
+                            | ".npm-global"
+                            | ".ssh"
+                            | ".gnupg"
+                            | ".cargo"
+                            | ".rustup"
+                            | "backups"
+                            | "deploy-backups"
                     );
                 }
                 true
@@ -169,6 +182,10 @@ impl RepoIndex {
             };
             if bytes.contains(&0) {
                 continue; // lewati file biner
+            }
+            // Lewati bundel minified (baris sangat panjang dengan hampir tanpa newline)
+            if bytes.len() > 8192 && bytes.iter().filter(|&&b| b == b'\n').count() <= 3 {
+                continue;
             }
             let text = String::from_utf8_lossy(&bytes);
             let ext = Path::new(&rel_str)
@@ -473,6 +490,10 @@ pub fn format_hits_for_prompt(hits: &[ContextHit], max_bytes: usize) -> String {
 }
 
 fn is_indexable_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    if low.ends_with(".min.js") || low.ends_with(".min.css") || low.ends_with(".bundle.js") {
+        return false;
+    }
     let ext = Path::new(rel)
         .extension()
         .and_then(|e| e.to_str())

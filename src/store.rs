@@ -1192,6 +1192,53 @@ impl Store {
         Ok(())
     }
 
+    /// Tempelkan teks penutup tambahan (mis. footer status verifikasi) ke pesan assistant
+    /// terakhir milik `session_id` agar tidak menciptakan bubble/baris assistant kedua.
+    pub fn append_text_to_last_assistant_message(
+        &self,
+        session_id: &str,
+        suffix: &str,
+    ) -> Result<bool> {
+        let clean_suffix = crate::security::redact_secrets(suffix);
+        if clean_suffix.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.materialize_if_pending(&conn, session_id)?;
+        let last_row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT id, content FROM messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                rusqlite::params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((msg_id, raw_json)) = last_row else {
+            return Ok(false);
+        };
+        let mut blocks = blocks_from_json(&raw_json)?;
+        match blocks.last_mut() {
+            Some(Block::Text(t)) => t.push_str(&clean_suffix),
+            _ => blocks.push(Block::Text(clean_suffix.trim_start_matches('\n').to_string())),
+        }
+        let updated_json = blocks_to_json(&blocks);
+        conn.execute(
+            "UPDATE messages SET content = ?2 WHERE id = ?1",
+            rusqlite::params![msg_id, updated_json],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            rusqlite::params![msg_id],
+        );
+        let searchable = extract_searchable_text_from_blocks(&blocks);
+        if !searchable.is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO messages_fts (session_id, message_id, role, content_text) VALUES (?1, ?2, 'assistant', ?3)",
+                rusqlite::params![session_id, msg_id, searchable],
+            );
+        }
+        Ok(true)
+    }
+
     /// Ganti isi tabel `messages` (dan sinkronkan `messages_fts`) milik `session_id` secara
     /// atomik dengan generasi riwayat hasil compaction/prune (port Hermes `commit_compaction`,
     /// v0.5.41) agar `selen resume` berikutnya tidak memuat ulang ribuan pesan mentah dan tidak
