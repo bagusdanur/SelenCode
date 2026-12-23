@@ -53,6 +53,9 @@ const IGNORED_DIRS: &[&str] = &[
     ".cache",
     ".parcel-cache",
     ".turbo",
+    ".ruff_cache",
+    ".worktrees",
+    "chrome_cdp_profile",
     ".idea",
     ".vscode",
     ".9router",
@@ -449,6 +452,7 @@ fn is_ephemeral_db_file(rel: &str) -> bool {
         || file_name.ends_with(".sqlite-wal")
         || file_name.ends_with(".sqlite-shm")
         || file_name.ends_with(".sqlite-journal")
+        || file_name.ends_with(".log")
 }
 
 fn normalize_rel_path(p: &Path) -> String {

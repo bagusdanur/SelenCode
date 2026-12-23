@@ -1201,6 +1201,8 @@ struct ModelsPostBody {
     #[serde(default)]
     provider: Option<String>,
     model: String,
+    #[serde(default, alias = "sessionId")]
+    session_id: Option<String>,
 }
 
 fn handle_post_models(req: &HttpRequest, state: &SharedState) -> HttpResponse {
@@ -1252,9 +1254,17 @@ fn handle_post_models(req: &HttpRequest, state: &SharedState) -> HttpResponse {
         "select" => {
             pcfg.model = model.clone();
             if !pcfg.models.iter().any(|m| m == &model) {
-                pcfg.models.push(model);
+                pcfg.models.push(model.clone());
             }
             cfg.default_provider = target_prov.clone();
+            if let Some(sid) = body
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("draft-"))
+            {
+                let _ = state.store.update_session_provider(sid, &target_prov, &model);
+            }
         }
         "save" => {
             if !pcfg.models.iter().any(|m| m == &model) {
@@ -4235,7 +4245,7 @@ async fn handle_chat_stream(
     let auto_approve = approval_mode_str == "auto";
     let started = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339();
-    let (cfg_prov, cfg_model) = effective_active_provider_model(state);
+    let (cfg_prov, cfg_model) = effective_active_provider_model(&state);
     let eff_model = body
         .model
         .as_deref()
